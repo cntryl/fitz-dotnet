@@ -32,30 +32,31 @@ static class LeaseScope
     {
         await using var leaseScope = lease.ConfigureAwait(false);
         using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        return await RunWithLifecycleAsync(lease, ttl, callback, time, lifecycle, ct).ConfigureAwait(false);
+    }
 
-        // Connection loss must cancel the callback even while it runs synchronously, so a
-        // watcher on the thread pool cancels the token rather than the renewal loop below.
+    static async Task<T> RunWithLifecycleAsync<T>(
+        LeaseHandle lease,
+        TimeSpan ttl,
+        Func<LeaseAuthority, CancellationToken, ValueTask<T>> callback,
+        TimeProvider time,
+        CancellationTokenSource lifecycle,
+        CancellationToken ct
+    )
+    {
+        // Keep the lease alive and watch for connection loss before invoking a callback
+        // that might run synchronously before yielding.
         using var connectionLossWatch = new ConnectionLossWatch(lease.ConnectionLost, lifecycle);
-        var callbackTask = Start(callback, new LeaseAuthority(lease.FencingToken), lifecycle.Token);
-
-        var (leaseLoss, cancellationError) = await KeepRenewedAsync(lease, ttl, callbackTask, lifecycle, time, ct).ConfigureAwait(false);
-        var watchCancellationError = await connectionLossWatch.StopAsync().ConfigureAwait(false);
-
-        if (leaseLoss is null && lease.ConnectionLost.IsCompleted)
-        {
-            leaseLoss = LeaseLost();
-            cancellationError = await CancelAsync(lifecycle).ConfigureAwait(false);
-        }
-
-
-        cancellationError ??= watchCancellationError;
+        using var renewalStop = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token);
+        var renewal = KeepRenewedAsync(lease, ttl, lifecycle, time, ct, renewalStop.Token);
 
         T? value = default;
         Exception? callbackError = null;
+        (LeaseException? LeaseLoss, Exception? CancellationError) renewalOutcome;
 
         try
         {
-            value = await callbackTask.ConfigureAwait(false);
+            value = await callback(new LeaseAuthority(lease.FencingToken), lifecycle.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (lifecycle.IsCancellationRequested)
         {
@@ -65,8 +66,22 @@ static class LeaseScope
         {
             callbackError = error;
         }
+        finally
+        {
+            await renewalStop.CancelAsync().ConfigureAwait(false);
+            renewalOutcome = await renewal.ConfigureAwait(false);
+        }
 
+        var (leaseLoss, cancellationError) = renewalOutcome;
+        var watchCancellationError = await connectionLossWatch.StopAsync().ConfigureAwait(false);
 
+        if (leaseLoss is null && lease.ConnectionLost.IsCompleted)
+        {
+            leaseLoss = LeaseLost();
+            cancellationError = await CancelAsync(lifecycle).ConfigureAwait(false);
+        }
+
+        cancellationError ??= watchCancellationError;
         var releaseError = leaseLoss is null ? await ReleaseAsync(lease, time).ConfigureAwait(false) : null;
 
         ct.ThrowIfCancellationRequested();
@@ -87,38 +102,26 @@ static class LeaseScope
         return value!;
     }
 
-    static Task<T> Start<T>(Func<LeaseAuthority, CancellationToken, ValueTask<T>> callback, LeaseAuthority authority, CancellationToken ct)
-    {
-        try
-        {
-            return callback(authority, ct).AsTask();
-        }
-        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-        {
-            return Task.FromException<T>(error);
-        }
-    }
-
     // Renews until the callback finishes, the caller cancels, or ownership is lost. On loss,
     // invalidates the handle and cancels the callback's token.
     static async Task<(LeaseException? LeaseLoss, Exception? CancellationError)> KeepRenewedAsync(
         LeaseHandle lease,
         TimeSpan ttl,
-        Task callbackTask,
         CancellationTokenSource lifecycle,
         TimeProvider time,
-        CancellationToken ct
+        CancellationToken ct,
+        CancellationToken stop
     )
     {
         var schedule = LeaseRenewalSchedule.For(ttl);
         var lastRenewal = time.GetTimestamp();
 
-        while (!callbackTask.IsCompleted)
+        while (!stop.IsCancellationRequested)
         {
-            var delay = Task.Delay(schedule.Interval, time, lifecycle.Token);
-            var completed = await Task.WhenAny(callbackTask, lease.ConnectionLost, delay).ConfigureAwait(false);
+            var delay = Task.Delay(schedule.Interval, time, stop);
+            await Task.WhenAny(lease.ConnectionLost, delay).ConfigureAwait(false);
 
-            if (ct.IsCancellationRequested || lease.ConnectionLost.IsCompleted || completed == callbackTask)
+            if (ct.IsCancellationRequested || stop.IsCancellationRequested || lease.ConnectionLost.IsCompleted)
                 return default;
 
 
