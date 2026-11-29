@@ -1,4 +1,5 @@
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -89,9 +90,24 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
 
 
         using var writer = new BinaryBufferWriter();
-        writer.WriteString(route);
-        writer.WriteLengthPrefixed(body.Span);
-        await _send(MessageTypes.NoticePublish, writer.WrittenMemory, ct).ConfigureAwait(false);
+        using var activity = FitzDiagnostics.StartMessaging("send", route);
+
+        try
+        {
+            writer.WriteString(route);
+            writer.WriteLengthPrefixed(body.Span);
+            await _send(MessageTypes.NoticePublish, writer.WrittenMemory, ct).ConfigureAwait(false);
+            activity?.SetTag("messaging.message.body.size", body.Length);
+            FitzDiagnostics.MessagingSent.Add(1,
+                new KeyValuePair<string, object?>("messaging.destination.name", route),
+                new KeyValuePair<string, object?>("messaging.operation.type", "send"));
+            FitzDiagnostics.Finish(activity, "success");
+        }
+        catch (Exception exception)
+        {
+            FitzDiagnostics.Finish(activity, "error", exception);
+            throw;
+        }
     }
 
     /// <inheritdoc />
