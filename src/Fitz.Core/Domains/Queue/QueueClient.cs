@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -121,46 +123,66 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
 
         using var writer = new BinaryBufferWriter();
-        writer.WriteString(route);
-        writer.WriteLengthPrefixed(body.Span);
+        using var activity = FitzDiagnostics.StartMessaging("send", route);
+        var started = Stopwatch.GetTimestamp();
 
-        var delaySeconds = delay is { } configuredDelay ? WireDuration.ToSeconds(configuredDelay, nameof(delay)) : 0;
-        writer.WriteU8((byte)(delaySeconds > 0 ? 1 : 0));
-
-        if (delaySeconds > 0)
+        try
         {
-            writer.WriteU64(delaySeconds);
+            writer.WriteString(route);
+            writer.WriteLengthPrefixed(body.Span);
+
+            var delaySeconds = delay is { } configuredDelay ? WireDuration.ToSeconds(configuredDelay, nameof(delay)) : 0;
+            writer.WriteU8((byte)(delaySeconds > 0 ? 1 : 0));
+
+            if (delaySeconds > 0)
+            {
+                writer.WriteU64(delaySeconds);
+            }
+
+
+            ReadOnlyMemory<byte> response;
+
+            if (configuredTtlHours is { } ttlHours)
+            {
+                if (_supportsCapability?.Invoke(1) != true || _requestWithFlags is null)
+                    throw new NotSupportedException("Queue TTL capability was not negotiated.");
+
+                var ttl = new byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ttl, ttlHours);
+                var extended = ExtensionCodec.Encode(writer.WrittenMemory.Span, 1, ttl);
+                response = await _requestWithFlags(MessageTypes.QueueEnqueue, extended, ExtensionCodec.PresentFlag, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                response = await _request(MessageTypes.QueueEnqueue, writer.WrittenMemory, ct).ConfigureAwait(false);
+            }
+
+            var reader = QueueWireHelpers.ReadSuccess(response, "ENQUEUE");
+
+            var result = reader.IsEof ? 0UL : reader.ReadU64();
+
+            if (!reader.IsEof)
+            {
+                throw new QueueException("ENQUEUE response has trailing bytes", "ENQUEUE_INVALID_RESPONSE");
+            }
+
+
+            activity?.SetTag("messaging.message.body.size", body.Length);
+            FitzDiagnostics.MessagingSent.Add(1,
+                new KeyValuePair<string, object?>("messaging.destination.name", route),
+                new KeyValuePair<string, object?>("messaging.operation.type", "send"));
+            FitzDiagnostics.MessagingDuration.Record(
+                Stopwatch.GetElapsedTime(started).TotalSeconds,
+                new KeyValuePair<string, object?>("messaging.destination.name", route),
+                new KeyValuePair<string, object?>("messaging.operation.type", "send"));
+            FitzDiagnostics.Finish(activity, "success");
+            return result;
         }
-
-
-        ReadOnlyMemory<byte> response;
-
-        if (configuredTtlHours is { } ttlHours)
+        catch (Exception exception)
         {
-            if (_supportsCapability?.Invoke(1) != true || _requestWithFlags is null)
-                throw new NotSupportedException("Queue TTL capability was not negotiated.");
-
-            var ttl = new byte[4];
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ttl, ttlHours);
-            var extended = ExtensionCodec.Encode(writer.WrittenMemory.Span, 1, ttl);
-            response = await _requestWithFlags(MessageTypes.QueueEnqueue, extended, ExtensionCodec.PresentFlag, ct).ConfigureAwait(false);
+            FitzDiagnostics.Finish(activity, "error", exception);
+            throw;
         }
-        else
-        {
-            response = await _request(MessageTypes.QueueEnqueue, writer.WrittenMemory, ct).ConfigureAwait(false);
-        }
-
-        var reader = QueueWireHelpers.ReadSuccess(response, "ENQUEUE");
-
-        var result = reader.IsEof ? 0UL : reader.ReadU64();
-
-        if (!reader.IsEof)
-        {
-            throw new QueueException("ENQUEUE response has trailing bytes", "ENQUEUE_INVALID_RESPONSE");
-        }
-
-
-        return result;
     }
 
     /// <inheritdoc />
