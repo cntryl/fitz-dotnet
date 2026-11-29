@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 4.5.1
+
 - Expose concrete Stream area and realm watermarks, area and realm pattern heads,
   and the broker offsets assigned to each commit notification.
 - Detect possible Stream notification gaps from selector sequences and restored
@@ -10,6 +12,8 @@
   capability 3 is negotiated and read-only transactions as a compatibility fallback.
 - Expose broker registration capacities advertised during HELLO and report
   negotiated KV batch and Stream gap-sequence capabilities.
+- Start managed lease renewal before invoking callbacks, so synchronous callback
+  work cannot delay the renewal loop.
 
 ## 4.5.0
 
