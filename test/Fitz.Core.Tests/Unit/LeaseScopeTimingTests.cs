@@ -11,6 +11,39 @@ public sealed class LeaseScopeTimingTests
     static readonly TimeSpan RenewalBudget = TimeSpan.FromSeconds(5);
 
     [Fact]
+    public async Task ShouldRenewGivenSynchronousWorkWhenCallbackHasNotYielded()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var broker = new FakeLeaseBroker(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(Renewed()));
+        await using var leases = broker.CreateClient(time);
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = Task.Run(() => leases.WithLeaseAsync(Route, Ttl, (_, ct) =>
+        {
+            entered.SetResult();
+            release.Wait(ct);
+            return ValueTask.FromResult(42);
+        }));
+
+        // Act
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            time.Advance(RenewalInterval);
+            await broker.WaitForRenewalsAsync(1);
+        }
+        finally
+        {
+            release.Set();
+            await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        // Assert
+        Assert.Equal(1, broker.Renewals);
+    }
+
+    [Fact]
     public async Task ShouldRenewOncePerIntervalGivenManualClockWhenCallbackOutlivesInterval()
     {
         // Arrange
