@@ -92,9 +92,7 @@ static class StreamWireHelpers
         {
             if (reader.RemainingBytes == 12)
             {
-                var data = ReadLengthPrefixedData(reader, "SUBSCRIBE");
-
-                if (!data.IsEmpty)
+                if (reader.ReadU32() != 0)
                     throw new StreamException("SUBSCRIBE response contains unexpected data", "SUBSCRIBE_INVALID_RESPONSE");
             }
 
@@ -105,10 +103,8 @@ static class StreamWireHelpers
         }
         else if (!reader.IsEof)
         {
-            // Keep accepting the empty length-prefixed extension tolerated by older SDKs.
-            var data = ReadLengthPrefixedData(reader, "SUBSCRIBE");
-
-            if (!data.IsEmpty)
+            // The stream ACK keeps its zero data-length field, even when no sequence is present.
+            if (reader.RemainingBytes != 4 || reader.ReadU32() != 0)
                 throw new StreamException("SUBSCRIBE response contains unexpected data", "SUBSCRIBE_INVALID_RESPONSE");
         }
 
