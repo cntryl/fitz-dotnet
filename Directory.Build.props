@@ -44,6 +44,7 @@
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <DebugType>portable</DebugType>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>branding/cntryl-cat-stack-black.png</PackageIcon>
     <PackageTags>fitz distributed-systems kv queue rpc lease notice stream schedule</PackageTags>
     <!-- Points at the changelog as tagged for this exact version, so it never goes stale. -->
     <PackageReleaseNotes>See https://github.com/cntryl/fitz-dotnet/blob/v$(PackageVersion)/CHANGELOG.md</PackageReleaseNotes>
@@ -55,6 +56,7 @@
 
   <ItemGroup Condition="'$(IsPackable)' != 'false'">
     <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildThisFileDirectory)branding/cntryl-cat-stack-black.png" Pack="true" PackagePath="branding/" Visible="false" />
     <PackageReference Include="Microsoft.SourceLink.GitHub" PrivateAssets="All" />
   </ItemGroup>
 </Project>
