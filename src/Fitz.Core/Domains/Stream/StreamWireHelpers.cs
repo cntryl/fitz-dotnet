@@ -77,7 +77,7 @@ static class StreamWireHelpers
         return sessionId;
     }
 
-    internal static ulong ReadSubscriptionId(ReadOnlyMemory<byte> response)
+    internal static StreamSubscriptionAck ReadSubscriptionAck(ReadOnlyMemory<byte> response, bool expectSequence)
     {
         var reader = ReadSuccess(response, "SUBSCRIBE");
 
@@ -86,12 +86,28 @@ static class StreamWireHelpers
 
         var subscriptionId = reader.ReadU64();
 
-        if (!reader.IsEof)
+        ulong? nextSequence = null;
+
+        if (expectSequence)
         {
-            _ = ReadLengthPrefixedData(reader, "SUBSCRIBE");
+            if (reader.RemainingBytes != 8)
+                throw new StreamException("SUBSCRIBE response missing next sequence", "SUBSCRIBE_INVALID_RESPONSE");
+
+            nextSequence = reader.ReadU64();
+        }
+        else if (!reader.IsEof)
+        {
+            // Keep accepting the empty length-prefixed extension tolerated by older SDKs.
+            var data = ReadLengthPrefixedData(reader, "SUBSCRIBE");
+
+            if (!data.IsEmpty)
+                throw new StreamException("SUBSCRIBE response contains unexpected data", "SUBSCRIBE_INVALID_RESPONSE");
         }
 
-        return subscriptionId;
+        if (!reader.IsEof)
+            throw new StreamException("SUBSCRIBE response has trailing bytes", "SUBSCRIBE_INVALID_RESPONSE");
+
+        return new StreamSubscriptionAck(subscriptionId, nextSequence);
     }
 
     internal static ReadOnlyMemory<byte> ReadOptionalPayload(ReadOnlyMemory<byte> response, string operation)
@@ -361,52 +377,116 @@ static class StreamWireHelpers
         return reader.ReadMemory(payloadLengthInt);
     }
 
-    // Reads the top-level commit offset. last_resource_offset wins over first_resource_offset
-    // wherever each appears in the object; nested objects are ignored.
-    internal static (ulong Offset, StreamCommitOffsetStatus Status) ParseCommitOffset(ReadOnlySpan<byte> payload)
+    // Reads only known top-level fields; nested objects remain opaque.
+    internal static StreamCommitNotificationMetadata ParseCommitNotification(ReadOnlySpan<byte> payload)
     {
-        OffsetField last = default;
-        OffsetField first = default;
+        OffsetField lastResource = default;
+        OffsetField firstResource = default;
+        OffsetField firstArea = default;
+        OffsetField lastArea = default;
+        OffsetField firstRealm = default;
+        OffsetField lastRealm = default;
+        OffsetField firstGlobal = default;
+        OffsetField lastGlobal = default;
+        OffsetField sequence = default;
 
         try
         {
             var reader = new Utf8JsonReader(payload, isFinalBlock: true, state: default);
 
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
-                return (0, StreamCommitOffsetStatus.Malformed);
+                return StreamCommitNotificationMetadata.Malformed;
 
 
             while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
             {
-                var isLast = reader.ValueTextEquals("last_resource_offset"u8);
-                var isFirst = !isLast && reader.ValueTextEquals("first_resource_offset"u8);
+                var property = reader.ValueTextEquals("last_resource_offset"u8) ? 0
+                    : reader.ValueTextEquals("first_resource_offset"u8) ? 1
+                    : reader.ValueTextEquals("first_area_offset"u8) ? 2
+                    : reader.ValueTextEquals("last_area_offset"u8) ? 3
+                    : reader.ValueTextEquals("first_realm_offset"u8) ? 4
+                    : reader.ValueTextEquals("last_realm_offset"u8) ? 5
+                    : reader.ValueTextEquals("first_global_offset"u8) ? 6
+                    : reader.ValueTextEquals("last_global_offset"u8) ? 7
+                    : reader.ValueTextEquals("seq"u8) ? 8
+                    : -1;
 
                 if (!reader.Read())
-                    return (0, StreamCommitOffsetStatus.Malformed);
+                    return StreamCommitNotificationMetadata.Malformed;
 
 
-                if (isLast)
-                    last = OffsetField.Read(ref reader);
-                else if (isFirst)
-                    first = OffsetField.Read(ref reader);
-                else
+                if (property < 0)
+                {
                     reader.Skip();
+                    continue;
+                }
+
+                var field = OffsetField.Read(ref reader);
+
+                switch (property)
+                {
+                    case 0:
+                        lastResource = field;
+                        break;
+                    case 1:
+                        firstResource = field;
+                        break;
+                    case 2:
+                        firstArea = field;
+                        break;
+                    case 3:
+                        lastArea = field;
+                        break;
+                    case 4:
+                        firstRealm = field;
+                        break;
+                    case 5:
+                        lastRealm = field;
+                        break;
+                    case 6:
+                        firstGlobal = field;
+                        break;
+                    case 7:
+                        lastGlobal = field;
+                        break;
+                    case 8:
+                        sequence = field;
+                        break;
+                }
             }
         }
         catch (JsonException)
         {
-            return (0, StreamCommitOffsetStatus.Malformed);
+            return StreamCommitNotificationMetadata.Malformed;
         }
 
 
-        var chosen = last.Seen ? last : first;
+        var chosen = lastResource.Seen ? lastResource : firstResource;
+        var status = !chosen.Seen
+            ? StreamCommitOffsetStatus.Absent
+            : chosen.Valid
+                ? StreamCommitOffsetStatus.Present
+                : StreamCommitOffsetStatus.Malformed;
 
-        if (!chosen.Seen)
-            return (0, StreamCommitOffsetStatus.Absent);
-
-
-        return chosen.Valid ? (chosen.Value, StreamCommitOffsetStatus.Present) : (0, StreamCommitOffsetStatus.Malformed);
+        return new StreamCommitNotificationMetadata(
+            status == StreamCommitOffsetStatus.Present ? chosen.Value : 0,
+            status,
+            ReadOffset(firstArea),
+            ReadOffset(lastArea),
+            ReadOffset(firstRealm),
+            ReadOffset(lastRealm),
+            ReadOffset(firstGlobal),
+            ReadOffset(lastGlobal),
+            ReadOffset(sequence));
     }
+
+    internal static (ulong Offset, StreamCommitOffsetStatus Status) ParseCommitOffset(ReadOnlySpan<byte> payload)
+    {
+        var metadata = ParseCommitNotification(payload);
+        return (metadata.Offset, metadata.OffsetStatus);
+    }
+
+    static ulong? ReadOffset(OffsetField field) => field.Seen && field.Valid ? field.Value : null;
 
     readonly record struct OffsetField(bool Seen, bool Valid, ulong Value)
     {
@@ -435,4 +515,29 @@ static class StreamWireHelpers
 
     static BinaryBufferReader ReadSuccess(ReadOnlyMemory<byte> response, string operation) =>
         ResponseEnvelope.ReadSuccess(response, operation, Failure);
+}
+
+readonly record struct StreamSubscriptionAck(ulong SubscriptionId, ulong? NextSequence);
+
+readonly record struct StreamCommitNotificationMetadata(
+    ulong Offset,
+    StreamCommitOffsetStatus OffsetStatus,
+    ulong? FirstAreaOffset,
+    ulong? LastAreaOffset,
+    ulong? FirstRealmOffset,
+    ulong? LastRealmOffset,
+    ulong? FirstGlobalOffset,
+    ulong? LastGlobalOffset,
+    ulong? Sequence)
+{
+    internal static StreamCommitNotificationMetadata Malformed { get; } = new(
+        0,
+        StreamCommitOffsetStatus.Malformed,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null);
 }

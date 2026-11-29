@@ -46,6 +46,9 @@ public interface IFitzClient : IAsyncDisposable
     /// <summary>Numeric capabilities negotiated for the current live session; empty while disconnected.</summary>
     IReadOnlyList<uint> CapabilityIds { get; }
 
+    /// <summary>Configured broker registration capacities for the current live session, or <see langword="null"/> when undisclosed or disconnected.</summary>
+    ServerLimits? ServerLimits => null;
+
     /// <summary>
     /// The current connection lifecycle state.
     /// </summary>

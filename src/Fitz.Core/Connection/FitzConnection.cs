@@ -101,14 +101,14 @@ sealed class FitzConnection : IAsyncDisposable
     /// <summary>
     /// Validates the broker HELLO and completes authentication for its transport generation.
     /// </summary>
-    ValueTask ApplyHelloAsync(ReadOnlyMemory<byte> payload, uint capabilityMask, ITransport sessionTransport)
+    ValueTask ApplyHelloAsync(ReadOnlyMemory<byte> payload, uint capabilityMask, ServerLimits? serverLimits, ITransport sessionTransport)
     {
         if (!ServerCapabilities.TryParse(payload.Span, out var capabilities))
         {
             throw new ProtocolException("HELLO payload is truncated or contains invalid negotiated limits.");
         }
 
-        capabilities = capabilities with { CapabilityMask = capabilityMask };
+        capabilities = capabilities with { CapabilityMask = capabilityMask, ServerLimits = serverLimits };
 
         TaskCompletionSource<bool>? authentication;
         lock (_gate)
@@ -135,6 +135,7 @@ sealed class FitzConnection : IAsyncDisposable
             ["max_message_bytes"] = capabilities.MaxMessageBytes,
             ["max_in_flight"] = capabilities.MaxInFlightRequests,
             ["session_id"] = capabilities.SessionId,
+            ["registration_limits_available"] = capabilities.ServerLimits is not null,
         });
         return ValueTask.CompletedTask;
     }
@@ -1115,7 +1116,7 @@ sealed class FitzConnection : IAsyncDisposable
 
             if (frame.MessageType == MessageTypes.Hello)
             {
-                await ApplyHelloAsync(frame.Payload, decoded.CapabilityMask, sessionTransport).ConfigureAwait(false);
+                await ApplyHelloAsync(frame.Payload, decoded.CapabilityMask, decoded.ServerLimits, sessionTransport).ConfigureAwait(false);
                 return;
             }
 

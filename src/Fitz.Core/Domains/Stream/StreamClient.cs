@@ -24,6 +24,9 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     readonly TimeProvider _time;
     readonly SubscriptionTable<StreamCommitEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
+    readonly object _sequenceGate = new();
+    readonly Dictionary<string, StreamNotificationSequenceState> _sequenceByPattern = [with(StringComparer.Ordinal)];
+    readonly Dictionary<ulong, StreamNotificationSequenceState> _sequenceById = [];
     bool _disposed;
 
     internal StreamClient(FitzConnection connection)
@@ -341,7 +344,12 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     public async Task<StreamMetadata> MetadataAsync(string route, CancellationToken ct = default)
     {
         ThrowIfDisposed();
-        ValidateExactStreamRoute(route);
+
+        if (!RouteValidation.IsStreamSelector(route))
+            throw new ArgumentException($"selector '{route}' must be a valid three-segment Stream selector", nameof(route));
+
+        var patternScope = MetadataPatternScope(route);
+        var isPattern = route.Contains('*', StringComparison.Ordinal);
 
         using var writer = new BinaryBufferWriter();
         writer.WriteString(route);
@@ -354,10 +362,38 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
         if (data.IsEmpty)
         {
-            return new StreamMetadata(0, 0, 0);
+            return new StreamMetadata(0, 0, 0)
+            {
+                Scope = isPattern ? patternScope : StreamMetadataScope.Resource,
+                IsSupported = !isPattern,
+            };
         }
 
         var inner = new BinaryBufferReader(data);
+
+        if (isPattern)
+        {
+            if (inner.RemainingBytes != 9)
+                throw new StreamException("METADATA pattern response must contain a scope and next offset", "METADATA_INVALID_RESPONSE");
+
+            var scope = inner.ReadU8() switch
+            {
+                1 => StreamMetadataScope.Area,
+                2 => StreamMetadataScope.Realm,
+                var value => throw new StreamException($"METADATA pattern response has invalid scope {value}", "METADATA_INVALID_RESPONSE"),
+            };
+            var nextOffset = inner.ReadU64();
+
+            if (patternScope != StreamMetadataScope.Unknown && scope != patternScope)
+                throw new StreamException("METADATA pattern response scope does not match the selector", "METADATA_INVALID_RESPONSE");
+
+            return new StreamMetadata(0, 0, 0)
+            {
+                Scope = scope,
+                NextOffset = nextOffset,
+            };
+        }
+
         var firstOffset = StreamWireHelpers.ReadOptionalU64(inner, "METADATA", "first offset") ?? 0;
         var lastOffset = StreamWireHelpers.ReadOptionalU64(inner, "METADATA", "last offset") ?? 0;
 
@@ -377,15 +413,20 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             throw new StreamException("METADATA response missing metadata payload", "METADATA_INVALID_RESPONSE");
         }
 
-        _ = inner.ReadU64();
-        _ = inner.ReadU64();
+        var areaWatermark = inner.ReadU64();
+        var realmWatermark = inner.ReadU64();
 
         if (!inner.IsEof)
         {
             throw new StreamException("METADATA response has trailing bytes", "METADATA_INVALID_RESPONSE");
         }
 
-        return new StreamMetadata(firstOffset, lastOffset, recordCount);
+        return new StreamMetadata(firstOffset, lastOffset, recordCount)
+        {
+            Scope = StreamMetadataScope.Resource,
+            AreaWatermark = areaWatermark,
+            RealmWatermark = realmWatermark,
+        };
     }
 
     /// <inheritdoc />
@@ -421,13 +462,46 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         }
     }
 
+    static StreamMetadataScope MetadataPatternScope(string selector)
+    {
+        var segments = selector["stream://".Length..].Split('/');
+
+        if (segments.Length == 2 && segments[1] == "**")
+            return StreamMetadataScope.Realm;
+
+        if (segments.Length == 3 && segments[0] != "*" && segments[1] == "*" && segments[2] == "*")
+            return StreamMetadataScope.Realm;
+
+        if (segments.Length == 3 && segments[0] != "*" && segments[1] != "*" && segments[2] == "*")
+            return StreamMetadataScope.Area;
+
+        return StreamMetadataScope.Unknown;
+    }
+
     async Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
 
         var response = await session.RequestAsync(_request, MessageTypes.StreamSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
-        return StreamWireHelpers.ReadSubscriptionId(response);
+        var trackSequence = _connection?.Capabilities.SupportsCapability(4) == true;
+        var ack = StreamWireHelpers.ReadSubscriptionAck(response, trackSequence);
+
+        lock (_sequenceGate)
+        {
+            var restored = _sequenceByPattern.TryGetValue(pattern, out var state);
+            state ??= new StreamNotificationSequenceState();
+
+            if (state.SubscriptionId is { } previousId)
+                _sequenceById.Remove(previousId);
+
+            state.Register(ack.NextSequence, trackSequence, restored);
+            state.SubscriptionId = ack.SubscriptionId;
+            _sequenceByPattern[pattern] = state;
+            _sequenceById[ack.SubscriptionId] = state;
+        }
+
+        return ack.SubscriptionId;
     }
 
     async Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
@@ -437,9 +511,18 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
         var response = await session.RequestAsync(_request, MessageTypes.StreamUnsubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
         StreamWireHelpers.EnsureSuccessStatusOnly(response, "UNSUBSCRIBE");
+
+        lock (_sequenceGate)
+        {
+            if (_sequenceByPattern.TryGetValue(pattern, out var state) && state.SubscriptionId == subscriptionId)
+            {
+                _sequenceByPattern.Remove(pattern);
+                _sequenceById.Remove(subscriptionId);
+            }
+        }
     }
 
-    static DecodedNotification<StreamCommitEvent>? DecodeNotification(ReadOnlyMemory<byte> payload)
+    DecodedNotification<StreamCommitEvent>? DecodeNotification(ReadOnlyMemory<byte> payload)
     {
         var reader = new BinaryBufferReader(payload);
         var subscriptionId = reader.ReadU64();
@@ -451,12 +534,83 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             return null;
 
 
-        var commitOffset = StreamWireHelpers.ParseCommitOffset(body);
-        var notification = new StreamCommitEvent(route, commitOffset.Offset)
+        var metadata = StreamWireHelpers.ParseCommitNotification(body);
+        var sequenceNegotiated = _connection?.Capabilities.SupportsCapability(4) == true;
+        StreamNotificationGap? gap = null;
+
+        if (sequenceNegotiated)
         {
-            CommitOffsetStatus = commitOffset.Status,
+            lock (_sequenceGate)
+            {
+                if (_sequenceById.TryGetValue(subscriptionId, out var state))
+                    gap = state.Observe(metadata.Sequence);
+            }
+        }
+
+        var notification = new StreamCommitEvent(route, metadata.Offset)
+        {
+            CommitOffsetStatus = metadata.OffsetStatus,
+            FirstAreaOffset = metadata.FirstAreaOffset,
+            LastAreaOffset = metadata.LastAreaOffset,
+            FirstRealmOffset = metadata.FirstRealmOffset,
+            LastRealmOffset = metadata.LastRealmOffset,
+            FirstGlobalOffset = metadata.FirstGlobalOffset,
+            LastGlobalOffset = metadata.LastGlobalOffset,
+            Sequence = sequenceNegotiated ? metadata.Sequence : null,
+            NotificationGap = gap,
         };
         return new DecodedNotification<StreamCommitEvent>(subscriptionId, route, notification);
+    }
+
+    sealed class StreamNotificationSequenceState
+    {
+        ulong? _expected;
+        ulong? _previousExpected;
+        bool _enabled;
+        bool _reconnected;
+
+        internal ulong? SubscriptionId { get; set; }
+
+        internal void Register(ulong? nextSequence, bool enabled, bool restored)
+        {
+            _previousExpected = _expected;
+            _enabled = enabled;
+            _expected = enabled ? nextSequence : null;
+            _reconnected = enabled && restored;
+        }
+
+        internal StreamNotificationGap? Observe(ulong? received)
+        {
+            if (!_enabled)
+                return null;
+
+            if (received is not { } sequence)
+            {
+                var reason = _reconnected
+                    ? StreamNotificationGapReason.Reconnected
+                    : StreamNotificationGapReason.MissingSequence;
+                var expected = _reconnected ? _previousExpected : _expected;
+                _reconnected = false;
+                return new StreamNotificationGap(reason, expected, null);
+            }
+
+            if (_reconnected)
+            {
+                _reconnected = false;
+                SetNext(sequence);
+                return new StreamNotificationGap(StreamNotificationGapReason.Reconnected, _previousExpected, sequence);
+            }
+
+            StreamNotificationGap? gap = null;
+
+            if (_expected is { } expectedSequence && expectedSequence != sequence)
+                gap = new StreamNotificationGap(StreamNotificationGapReason.SequenceDiscontinuity, expectedSequence, sequence);
+
+            SetNext(sequence);
+            return gap;
+        }
+
+        void SetNext(ulong sequence) => _expected = sequence == ulong.MaxValue ? null : sequence + 1;
     }
 
     static void ValidateExactStreamRoute(string route)

@@ -92,6 +92,9 @@ static class MessageTypes
     /// <summary>Deletes committed Kv data within a selector.</summary>
     public const ushort KvDrop = 112;
 
+    /// <summary>Reads keys across multiple KV resources from one family snapshot.</summary>
+    public const ushort KvGetBatch = 113;
+
     /// <summary>
     /// Appends a message to a queue, optionally with a whole-second delivery delay.
     /// </summary>

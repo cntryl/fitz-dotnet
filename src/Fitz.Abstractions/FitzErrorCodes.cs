@@ -15,6 +15,9 @@ public static class FitzErrorCodes
     /// </summary>
     public const uint KvIsolationConflict = 1053;
 
+    /// <summary>The first value in a KV GET_BATCH response exceeded the negotiated frame limit.</summary>
+    public const uint KvReadResponseTooLarge = 1058;
+
     /// <summary>
     /// The KV backend was unavailable or failed to service the request.
     /// </summary>

@@ -6,7 +6,7 @@ namespace Cntryl.Fitz.Protocol;
 static class ExtensionCodec
 {
     internal const byte PresentFlag = 4;
-    internal static ReadOnlySpan<byte> ClientCapabilities => [0, 2, 0, 0, 0, 1, 0, 0, 0, 2];
+    internal static ReadOnlySpan<byte> ClientCapabilities => [0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4];
 
     internal static byte[] Encode(ReadOnlySpan<byte> core, ushort fieldId, ReadOnlySpan<byte> value)
     {
@@ -23,7 +23,7 @@ static class ExtensionCodec
         return result;
     }
 
-    internal static (ReadOnlyMemory<byte> Core, uint CapabilityMask) Decode(Frame frame)
+    internal static (ReadOnlyMemory<byte> Core, uint CapabilityMask, ServerLimits? ServerLimits) Decode(Frame frame)
     {
         var handshake = frame.MessageType == MessageTypes.Hello;
 
@@ -32,7 +32,7 @@ static class ExtensionCodec
             if (handshake)
                 throw new ProtocolException("HELLO requires explicit capability extensions.");
 
-            return (frame.Payload, 0);
+            return (frame.Payload, 0, null);
         }
 
         var payload = frame.Payload.Span;
@@ -48,6 +48,8 @@ static class ExtensionCodec
         var coreEnd = 4 + (int)coreLength;
         var cursor = coreEnd;
         var capabilitiesSeen = false;
+        var limitsSeen = false;
+        ServerLimits? serverLimits = null;
         uint mask = 0;
 
         while (cursor < payload.Length)
@@ -85,9 +87,23 @@ static class ExtensionCodec
 
                     previous = capability;
 
-                    if (capability is 1 or 2)
+                    if (capability is >= 1 and <= 4)
                         mask |= 1u << (int)capability;
                 }
+            }
+
+            if (handshake && id == 2)
+            {
+                if (limitsSeen || length != 24)
+                    throw new ProtocolException("Duplicate or invalid registration limits extension.");
+
+                limitsSeen = true;
+                var value = payload.Slice(cursor, (int)length);
+                serverLimits = new ServerLimits(
+                    BinaryPrimitives.ReadUInt32BigEndian(value),
+                    BinaryPrimitives.ReadUInt32BigEndian(value[4..]),
+                    BinaryPrimitives.ReadUInt64BigEndian(value[8..]),
+                    BinaryPrimitives.ReadUInt64BigEndian(value[16..]));
             }
 
             cursor += (int)length;
@@ -97,6 +113,6 @@ static class ExtensionCodec
         if (handshake && !capabilitiesSeen)
             throw new ProtocolException("HELLO capability list is missing.");
 
-        return (frame.Payload.Slice(4, (int)coreLength), mask);
+        return (frame.Payload.Slice(4, (int)coreLength), mask, serverLimits);
     }
 }

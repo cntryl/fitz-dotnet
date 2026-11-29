@@ -148,6 +148,78 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<KvGetResult>> GetBatchAsync(
+        IReadOnlyList<KvGetBatchRequest> requests,
+        CancellationToken ct = default
+    )
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(requests);
+
+        if (requests.Count == 0)
+            return Array.Empty<KvGetResult>();
+
+        for (var index = 0; index < requests.Count; index++)
+        {
+            var request = requests[index] ?? throw new ArgumentException("Batch requests cannot contain null items.", nameof(requests));
+
+            if (string.IsNullOrWhiteSpace(request.Route) || !RouteValidation.IsFixedRoute(request.Route, "kv", 3))
+                throw new ArgumentException($"route '{request.Route}' must be kv://{{realm}}/{{area}}/{{resource}}", nameof(requests));
+        }
+
+        if (_connection?.Capabilities.SupportsCapability(3) != true)
+            return await ReadBatchFallbackAsync(requests, ct).ConfigureAwait(false);
+
+        var results = new KvGetResult[requests.Count];
+        var start = 0;
+
+        while (start < requests.Count)
+        {
+            var end = start + Math.Min(1024, requests.Count - start);
+            var offset = start;
+
+            while (offset < end)
+            {
+                var response = await ReadBatchPageAsync(requests, offset, end - offset, ct).ConfigureAwait(false);
+                var reader = KvWireHelpers.ReadSuccess(response, "GET_BATCH");
+
+                if (reader.RemainingBytes < 4)
+                    throw KvWireHelpers.InvalidResponse("GET_BATCH", "response missing returned count");
+
+                var returned = reader.ReadU32();
+
+                if (returned == 0 || returned > end - offset)
+                    throw KvWireHelpers.InvalidResponse("GET_BATCH", $"returned invalid item count {returned}");
+
+                for (var index = 0u; index < returned; index++)
+                {
+                    if (reader.RemainingBytes < 5)
+                        throw KvWireHelpers.InvalidResponse("GET_BATCH", "response truncated before an item");
+
+                    var found = reader.ReadU8();
+                    var valueLength = reader.ReadU32();
+
+                    if (found > 1 || valueLength > int.MaxValue || valueLength > reader.RemainingBytes || (found == 0 && valueLength != 0))
+                        throw KvWireHelpers.InvalidResponse("GET_BATCH", "response contains an invalid item");
+
+                    results[offset + (int)index] = found == 0
+                        ? KvNotFound.Instance
+                        : new KvFound(reader.ReadBytes((int)valueLength));
+                }
+
+                if (!reader.IsEof)
+                    throw KvWireHelpers.InvalidResponse("GET_BATCH", "response has trailing bytes");
+
+                offset += (int)returned;
+            }
+
+            start = end;
+        }
+
+        return Array.AsReadOnly(results);
+    }
+
+    /// <inheritdoc />
     public Task<KvSubscription> SubscribeAsync(
         string pattern,
         CancellationToken ct = default
@@ -203,6 +275,48 @@ sealed class KvClient : IKvClient, IAsyncDisposable
         var response = await session.RequestAsync(_request, MessageTypes.KvSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
         var reader = ReadSubscriptionResponse(response, "SUBSCRIBE", expectedBytes: 8);
         return reader.ReadU64();
+    }
+
+    async Task<ReadOnlyMemory<byte>> ReadBatchPageAsync(
+        IReadOnlyList<KvGetBatchRequest> requests,
+        int start,
+        int count,
+        CancellationToken ct
+    )
+    {
+        using var writer = new BinaryBufferWriter();
+        writer.WriteU32((uint)count);
+
+        for (var index = start; index < start + count; index++)
+        {
+            var request = requests[index];
+            writer.WriteString(request.Route);
+            writer.WriteLengthPrefixed(request.Key.Span);
+        }
+
+        if (_retryRequest is null)
+            return await _request(MessageTypes.KvGetBatch, writer.WrittenMemory, ct).ConfigureAwait(false);
+
+        return await _retryRequest(RetryOperations.KvGetBatch, MessageTypes.KvGetBatch, writer.WrittenMemory, ct).ConfigureAwait(false);
+    }
+
+    async Task<IReadOnlyList<KvGetResult>> ReadBatchFallbackAsync(IReadOnlyList<KvGetBatchRequest> requests, CancellationToken ct)
+    {
+        var results = new KvGetResult[requests.Count];
+
+        for (var index = 0; index < requests.Count; index++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var transaction = await BeginAsync(requests[index].Route, KvMode.ReadOnly, ct).ConfigureAwait(false);
+
+            await using (transaction.ConfigureAwait(false))
+            {
+                results[index] = await transaction.GetAsync(requests[index].Key, ct).ConfigureAwait(false);
+                await transaction.RollbackAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        return Array.AsReadOnly(results);
     }
 
     async Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Expose concrete Stream area and realm watermarks, area and realm pattern heads,
+  and the broker offsets assigned to each commit notification.
+- Detect possible Stream notification gaps from selector sequences and restored
+  subscriptions, with a typed signal on the next delivered commit event.
+- Add batched KV reads across resources, using the broker's family snapshot when
+  capability 3 is negotiated and read-only transactions as a compatibility fallback.
+- Expose broker registration capacities advertised during HELLO and report
+  negotiated KV batch and Stream gap-sequence capabilities.
+
 ## 4.5.0
 
 - Add scoped `Kv.DropAsync` and `Stream.DropAsync` with explicit Buffered or Sync
