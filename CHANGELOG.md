@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Document the `Cntryl.Fitz` OpenTelemetry activity source and meter registration,
+  and the W3C trace propagation and privacy expectations.
+
 ## 4.5.1
 
 - Expose concrete Stream area and realm watermarks, area and realm pattern heads,
