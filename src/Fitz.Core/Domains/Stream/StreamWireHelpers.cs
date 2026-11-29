@@ -90,6 +90,14 @@ static class StreamWireHelpers
 
         if (expectSequence)
         {
+            if (reader.RemainingBytes == 12)
+            {
+                var data = ReadLengthPrefixedData(reader, "SUBSCRIBE");
+
+                if (!data.IsEmpty)
+                    throw new StreamException("SUBSCRIBE response contains unexpected data", "SUBSCRIBE_INVALID_RESPONSE");
+            }
+
             if (reader.RemainingBytes != 8)
                 throw new StreamException("SUBSCRIBE response missing next sequence", "SUBSCRIBE_INVALID_RESPONSE");
 
