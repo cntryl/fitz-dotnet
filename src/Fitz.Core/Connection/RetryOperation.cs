@@ -31,6 +31,7 @@ sealed record RetryOperation(
 static class RetryOperations
 {
     internal static readonly RetryOperation KvGet = new("kv", "get", RetryClass.ReplayableRead);
+    internal static readonly RetryOperation KvGetBatch = new("kv", "get_batch", RetryClass.ReplayableRead);
     internal static readonly RetryOperation KvScan = new("kv", "scan", RetryClass.ReplayableRead);
     internal static readonly RetryOperation StreamRead = new("stream", "read", RetryClass.ReplayableRead);
     internal static readonly RetryOperation StreamLast = new("stream", "last", RetryClass.ReplayableRead);

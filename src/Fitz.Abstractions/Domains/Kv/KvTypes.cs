@@ -107,6 +107,11 @@ public sealed record KvPair(ReadOnlyMemory<byte> Key, ReadOnlyMemory<byte> Value
 /// <summary>A page returned by KV SCAN.</summary>
 public sealed record KvScanResult(IReadOnlyList<KvPair> Pairs, bool HasMore);
 
+/// <summary>A key lookup in a batch KV read.</summary>
+/// <param name="Route">Concrete <c>kv://</c> resource route.</param>
+/// <param name="Key">Key bytes to read.</param>
+public sealed record KvGetBatchRequest(string Route, ReadOnlyMemory<byte> Key);
+
 /// <summary>
 /// Query parameters for KV scan operations.
 /// </summary>

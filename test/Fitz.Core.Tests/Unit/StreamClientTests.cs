@@ -815,7 +815,11 @@ public sealed class StreamClientTests
         var metadata = await stream.MetadataAsync("stream://prod/app/events");
 
         // Assert
-        Assert.Equal(new StreamMetadata(10, 42, 33), metadata);
+        Assert.Equal(new StreamMetadata(10, 42, 33)
+        {
+            AreaWatermark = 100,
+            RealmWatermark = 200,
+        }, metadata);
     }
 
     [Fact]

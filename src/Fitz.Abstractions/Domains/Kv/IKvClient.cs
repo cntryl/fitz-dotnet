@@ -30,6 +30,46 @@ public interface IKvClient
         CancellationToken ct = default
     );
 
+    /// <summary>Reads keys from multiple concrete resources in request order.</summary>
+    /// <param name="requests">The route and key for each lookup. Empty input returns an empty list.</param>
+    /// <param name="ct">Cancellation token for the requests.</param>
+    /// <returns>One found or missing result for each input item, in the same order.</returns>
+    /// <remarks>
+    /// <para>Fitz uses one broker snapshot when capability 3 is negotiated. Requests larger than 1,024
+    /// items are split, and a truncated response prefix is retried separately; each request has its own snapshot.</para>
+    /// <para>Without capability 3, this default implementation reads each item in its own read-only transaction.
+    /// That fallback does not provide a cross-resource snapshot. Check <see cref="IFitzClient.CapabilityIds"/>
+    /// to choose behavior explicitly.</para>
+    /// </remarks>
+    async Task<IReadOnlyList<KvGetResult>> GetBatchAsync(
+        IReadOnlyList<KvGetBatchRequest> requests,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+
+        if (requests.Count == 0)
+            return Array.Empty<KvGetResult>();
+
+        var results = new KvGetResult[requests.Count];
+
+        for (var index = 0; index < requests.Count; index++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var request = requests[index] ?? throw new ArgumentException("Batch requests cannot contain null items.", nameof(requests));
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.Route);
+            var transaction = await BeginAsync(request.Route, KvMode.ReadOnly, ct).ConfigureAwait(false);
+
+            await using (transaction.ConfigureAwait(false))
+            {
+                results[index] = await transaction.GetAsync(request.Key, ct).ConfigureAwait(false);
+                await transaction.RollbackAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        return Array.AsReadOnly(results);
+    }
+
     /// <summary>
     /// Subscribes to key changes on routes matching a pattern.
     /// </summary>

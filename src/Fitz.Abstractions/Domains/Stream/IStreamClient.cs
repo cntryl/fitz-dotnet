@@ -47,9 +47,9 @@ public interface IStreamClient
     /// <summary>
     /// Reads stream metadata, including the current sequence position.
     /// </summary>
-    /// <param name="route">Concrete route to inspect.</param>
+    /// <param name="route">A concrete route, an area selector ending in <c>/*</c>, or a realm selector ending in <c>/*/*</c> or <c>/**</c>.</param>
     /// <param name="ct">Cancellation token for the request.</param>
-    /// <returns>The stream's current metadata.</returns>
+    /// <returns>The stream's current metadata, including watermarks or the pattern's exclusive next offset.</returns>
     Task<StreamMetadata> MetadataAsync(string route, CancellationToken ct = default);
 
     /// <summary>

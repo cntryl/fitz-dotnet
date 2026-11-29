@@ -11,7 +11,8 @@ sealed record ServerCapabilities(
     ulong SessionId)
 {
     internal uint CapabilityMask { get; init; }
-    internal bool SupportsCapability(uint id) => id is 1 or 2 && (CapabilityMask & (1u << (int)id)) != 0;
+    internal ServerLimits? ServerLimits { get; init; }
+    internal bool SupportsCapability(uint id) => id is >= 1 and <= 4 && (CapabilityMask & (1u << (int)id)) != 0;
     public static ServerCapabilities None { get; } = new(0, 0, 1024 * 1024, 256, 0);
 
     /// <summary>Parses the frozen HELLO core; optional values belong in registered extensions.</summary>

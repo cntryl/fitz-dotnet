@@ -223,6 +223,34 @@ public sealed class InMemoryKvClient : IKvClient
         }
     }
 
+    /// <inheritdoc />
+    public Task<IReadOnlyList<KvGetResult>> GetBatchAsync(
+        IReadOnlyList<KvGetBatchRequest> requests,
+        CancellationToken ct = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        ct.ThrowIfCancellationRequested();
+        var results = new KvGetResult[requests.Count];
+
+        lock (_gate)
+        {
+            for (var index = 0; index < requests.Count; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var request = requests[index] ?? throw new ArgumentException("Batch requests cannot contain null items.", nameof(requests));
+                ArgumentException.ThrowIfNullOrWhiteSpace(request.Route);
+                ValidateRoute(request.Route);
+                results[index] = _routes.TryGetValue(request.Route, out var state) &&
+                    state.Values.TryGetValue(request.Key.ToArray(), out var value)
+                        ? new KvFound(value.ToArray())
+                        : KvNotFound.Instance;
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<KvGetResult>>(Array.AsReadOnly(results));
+    }
+
     /// <summary>Returns a sorted, deeply cloned snapshot of committed route contents.</summary>
     /// <param name="route">Exact KV route.</param>
     public IReadOnlyList<KvPair> Snapshot(string route)
