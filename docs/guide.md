@@ -542,6 +542,22 @@ Lifecycle events cover connect, authentication rejection, connection loss, recon
 timeout, and queue saturation. Instrumentation is guarded, so a throwing logger cannot corrupt
 connection state. The client also emits standard `System.Diagnostics` activities.
 
+Subscribe the `Cntryl.Fitz` activity source and meter from your OpenTelemetry providers:
+
+```csharp
+using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+    .AddSource("Cntryl.Fitz")
+    .Build();
+
+using var meterProvider = Sdk.CreateMeterProviderBuilder()
+    .AddMeter("Cntryl.Fitz")
+    .Build();
+```
+
+When configured in the application, W3C trace propagation is also the Fitz default convention:
+propagate `traceparent`, `tracestate`, and configured baggage when publishing or requesting work,
+extract it when consuming work, and never record message bodies or non-trace headers.
+
 If you supply a custom `ITransport` via `ClientConfig.TransportFactory`, override
 `ITransport.TransportName` with a constant so it is labelled in telemetry; it defaults to
 `"custom"` rather than inspecting the runtime type.
