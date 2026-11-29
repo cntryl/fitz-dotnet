@@ -32,7 +32,7 @@ public sealed record StreamCommitEvent(string Route, ulong CommitOffset)
     public ulong? Sequence { get; init; }
 
     /// <summary>A typed indication that this notification may follow missed notifications.</summary>
-    public StreamNotificationGap? NotificationGap { get; init; }
+    public StreamNotificationGap? NotificationGap { get; set; }
 }
 
 /// <summary>Explains why a Stream notification may follow missed notifications.</summary>

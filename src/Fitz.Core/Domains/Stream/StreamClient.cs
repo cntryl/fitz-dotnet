@@ -27,6 +27,9 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     readonly object _sequenceGate = new();
     readonly Dictionary<string, StreamNotificationSequenceState> _sequenceByPattern = [with(StringComparer.Ordinal)];
     readonly Dictionary<ulong, StreamNotificationSequenceState> _sequenceById = [];
+    readonly HashSet<string> _registeringPatterns = [with(StringComparer.Ordinal)];
+    readonly Dictionary<ulong, Queue<StreamCommitEvent>> _pendingSequenceNotifications = [];
+    long _pendingSequenceNotificationCount;
     bool _disposed;
 
     internal StreamClient(FitzConnection connection)
@@ -483,25 +486,83 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
 
-        var response = await session.RequestAsync(_request, MessageTypes.StreamSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
         var trackSequence = _connection?.Capabilities.SupportsCapability(4) == true;
-        var ack = StreamWireHelpers.ReadSubscriptionAck(response, trackSequence);
 
+        if (trackSequence)
+        {
+            BeginSequenceRegistration(pattern);
+        }
+
+        try
+        {
+            var response = await session.RequestAsync(_request, MessageTypes.StreamSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
+            var ack = StreamWireHelpers.ReadSubscriptionAck(response, trackSequence);
+
+            if (trackSequence)
+            {
+                CompleteSequenceRegistration(pattern, ack);
+            }
+
+            return ack.SubscriptionId;
+        }
+        finally
+        {
+            if (trackSequence)
+            {
+                EndSequenceRegistration(pattern);
+            }
+        }
+    }
+
+    void BeginSequenceRegistration(string pattern)
+    {
+        lock (_sequenceGate)
+        {
+            if (_sequenceByPattern.TryGetValue(pattern, out var state) && state.SubscriptionId is { } previousId)
+            {
+                _sequenceById.Remove(previousId);
+            }
+
+            _registeringPatterns.Add(pattern);
+        }
+    }
+
+    void CompleteSequenceRegistration(string pattern, StreamSubscriptionAck ack)
+    {
         lock (_sequenceGate)
         {
             var restored = _sequenceByPattern.TryGetValue(pattern, out var state);
             state ??= new StreamNotificationSequenceState();
-
-            if (state.SubscriptionId is { } previousId)
-                _sequenceById.Remove(previousId);
-
-            state.Register(ack.NextSequence, trackSequence, restored);
+            state.Register(ack.NextSequence, enabled: true, restored);
             state.SubscriptionId = ack.SubscriptionId;
             _sequenceByPattern[pattern] = state;
             _sequenceById[ack.SubscriptionId] = state;
-        }
 
-        return ack.SubscriptionId;
+            if (_pendingSequenceNotifications.Remove(ack.SubscriptionId, out var notifications))
+            {
+                _pendingSequenceNotificationCount -= notifications.Count;
+
+                foreach (var notification in notifications)
+                {
+                    notification.NotificationGap = state.Observe(notification.Sequence);
+                }
+            }
+        }
+    }
+
+    void EndSequenceRegistration(string pattern)
+    {
+        lock (_sequenceGate)
+        {
+            _registeringPatterns.Remove(pattern);
+
+            if (_registeringPatterns.Count == 0)
+            {
+                _pendingSequenceNotifications.Clear();
+                _pendingSequenceNotificationCount = 0;
+            }
+
+        }
     }
 
     async Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
@@ -536,16 +597,6 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
         var metadata = StreamWireHelpers.ParseCommitNotification(body);
         var sequenceNegotiated = _connection?.Capabilities.SupportsCapability(4) == true;
-        StreamNotificationGap? gap = null;
-
-        if (sequenceNegotiated)
-        {
-            lock (_sequenceGate)
-            {
-                if (_sequenceById.TryGetValue(subscriptionId, out var state))
-                    gap = state.Observe(metadata.Sequence);
-            }
-        }
 
         var notification = new StreamCommitEvent(route, metadata.Offset)
         {
@@ -557,9 +608,59 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             FirstGlobalOffset = metadata.FirstGlobalOffset,
             LastGlobalOffset = metadata.LastGlobalOffset,
             Sequence = sequenceNegotiated ? metadata.Sequence : null,
-            NotificationGap = gap,
         };
+
+        if (sequenceNegotiated)
+        {
+            lock (_sequenceGate)
+            {
+                if (_sequenceById.TryGetValue(subscriptionId, out var state))
+                {
+                    notification.NotificationGap = state.Observe(metadata.Sequence);
+                }
+                else if (IsRegisteringRoute(route))
+                {
+                    BufferPendingSequenceNotification(subscriptionId, notification);
+                }
+            }
+        }
+
         return new DecodedNotification<StreamCommitEvent>(subscriptionId, route, notification);
+    }
+
+    bool IsRegisteringRoute(string route)
+    {
+        foreach (var pattern in _registeringPatterns)
+        {
+            if (RouteValidation.MatchesPattern(route, pattern))
+            {
+                return true;
+            }
+
+        }
+
+        return false;
+    }
+
+    void BufferPendingSequenceNotification(ulong subscriptionId, StreamCommitEvent notification)
+    {
+        var limit = (long)_subscriptions.BufferCapacity * MaxConcurrentSubscriptionChanges;
+
+        if (_pendingSequenceNotificationCount >= limit)
+        {
+            // The subscription activation buffer has the same bound and will fail the
+            // activation rather than deliver an event whose sequence could not be tracked.
+            return;
+        }
+
+        if (!_pendingSequenceNotifications.TryGetValue(subscriptionId, out var notifications))
+        {
+            notifications = new Queue<StreamCommitEvent>();
+            _pendingSequenceNotifications.Add(subscriptionId, notifications);
+        }
+
+        notifications.Enqueue(notification);
+        _pendingSequenceNotificationCount++;
     }
 
     sealed class StreamNotificationSequenceState
