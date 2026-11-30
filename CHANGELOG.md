@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 4.5.3
+
+- Add messaging tracing spans for queue, notice, and schedule operations.
+- Add the black cat NuGet package icon.
+
+## 4.5.2
 
 - Document the `Cntryl.Fitz` OpenTelemetry activity source and meter registration,
   and the W3C trace propagation and privacy expectations.
