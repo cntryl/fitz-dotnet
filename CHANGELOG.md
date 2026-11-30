@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add messaging tracing spans for queue, notice, and schedule operations.
 - Document the `Cntryl.Fitz` OpenTelemetry activity source and meter registration,
   and the W3C trace propagation and privacy expectations.
 
