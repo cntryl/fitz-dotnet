@@ -247,7 +247,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             }
 
             call.MarkSent();
-            ThrowIfDisposed();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
             using var connectionClosedRegistration = connectionClosedToken.CanBeCanceled
                 ? connectionClosedToken.Register(static state => ((SubscriptionChannel<RpcResponseFrame>)state!).Dispose(), channel)
@@ -321,7 +321,16 @@ sealed class RpcClient : IRpcClient, IDisposable
     )
     {
         using var writer = RpcWire.EncodeRequest(correlationBytes, route, body.Span, remainingBudget);
-        return await _sendInSession(MessageTypes.RpcRequest, writer.WrittenMemory, call.MarkWriteAttempted, ct).ConfigureAwait(false);
+
+        try
+        {
+            return await _sendInSession(MessageTypes.RpcRequest, writer.WrittenMemory, call.MarkWriteAttempted, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (FitzRequestOutcome.WasNotSent(error))
+        {
+            call.ClearWriteAttempt();
+            throw;
+        }
     }
 
     async ValueTask FinishCancellationAfterSendAsync(
@@ -718,6 +727,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         internal bool WriteAttempted { get; private set; }
         internal void MarkWriteAttempted() => WriteAttempted = true;
+        internal void ClearWriteAttempt() => WriteAttempted = false;
 
         internal bool WasSent => Volatile.Read(ref _sent);
         internal void MarkSent() => Volatile.Write(ref _sent, true);
