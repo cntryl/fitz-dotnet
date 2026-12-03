@@ -346,23 +346,23 @@ sealed class FitzConnection : IAsyncDisposable
     {
         ct.ThrowIfCancellationRequested();
 
-        if (_closeRequested || State == ConnectionState.Closed)
-        {
-            throw new ConnectionException("Connection closed");
-        }
-
-        if (State == ConnectionState.Authenticated)
-        {
-            return;
-        }
-
         Task? connectTask;
-        bool waitForReady;
-
         lock (_gate)
         {
+            if (_closeRequested || State == ConnectionState.Closed)
+            {
+                throw new ConnectionException("Connection closed");
+            }
+
+            // A reconnect can publish an authenticated session while this caller is entering
+            // the lock. Check readiness and claim a connect attempt under the same lock.
+            if (State == ConnectionState.Authenticated)
+            {
+                return;
+            }
+
             connectTask = _connectTask;
-            waitForReady = connectTask is null
+            var waitForReady = connectTask is null
                 && (State is ConnectionState.Connecting
                     or ConnectionState.Connected
                     or ConnectionState.Authenticating
@@ -371,7 +371,6 @@ sealed class FitzConnection : IAsyncDisposable
 
             if (connectTask is null && !waitForReady)
             {
-                _closeRequested = false;
                 _authRejected = false;
                 _reconnectExhausted = false;
                 var isReconnect = _hasEstablishedSession;
