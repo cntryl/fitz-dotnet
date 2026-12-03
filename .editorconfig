@@ -33,12 +33,10 @@ csharp_style_var_when_type_is_apparent = true
 csharp_style_var_elsewhere = true
 
 # Language constructs
-csharp_prefer_braces = false
+csharp_prefer_braces = when_multiline
 csharp_prefer_simple_using_statement = true
 csharp_style_namespace_declarations = file_scoped
-# The public surface is one flat namespace, Cntryl.Fitz, so that a consumer needs a single
-# using directive. Folders still group source by concern and deliberately do not mirror it.
-dotnet_style_namespace_match_folder = false
+dotnet_style_namespace_match_folder = true:suggestion
 csharp_style_implicit_object_creation_when_type_is_apparent = true
 dotnet_style_prefer_is_null_check_over_reference_equality_method = true
 
@@ -51,8 +49,8 @@ csharp_style_prefer_range_operator = true
 csharp_style_prefer_readonly_struct = true
 csharp_style_prefer_readonly_struct_member = true
 csharp_style_prefer_utf8_string_literals = true
-csharp_style_prefer_primary_constructors = true
-dotnet_style_prefer_collection_expression = true
+csharp_style_prefer_primary_constructors = true:suggestion
+dotnet_style_prefer_collection_expression = when_types_exactly_match:suggestion
 dotnet_style_prefer_simplified_boolean_expressions = true
 
 # Expression bodies
@@ -69,6 +67,7 @@ dotnet_style_operator_placement_when_wrapping = beginning_of_line
 # Explicit build-breaking style policy. Do not promote the entire Style category: new SDK
 # releases may add opinionated IDE rules that should be reviewed before they become gates.
 dotnet_diagnostic.IDE0003.severity = error
+dotnet_diagnostic.IDE0005.severity = error
 dotnet_diagnostic.IDE0007.severity = error
 dotnet_diagnostic.IDE0011.severity = error
 dotnet_diagnostic.IDE0017.severity = error
@@ -87,8 +86,8 @@ dotnet_diagnostic.IDE0055.severity = error
 dotnet_diagnostic.IDE0063.severity = error
 dotnet_diagnostic.IDE0065.severity = error
 dotnet_diagnostic.IDE0090.severity = error
-dotnet_diagnostic.IDE0130.severity = error
 dotnet_diagnostic.IDE0161.severity = error
+dotnet_diagnostic.IDE1006.severity = error
 dotnet_diagnostic.IDE0058.severity = none
 
 # Naming
@@ -104,17 +103,17 @@ dotnet_naming_rule.members_are_pascal_case.symbols = members
 dotnet_naming_rule.members_are_pascal_case.style = pascal_case
 dotnet_naming_rule.members_are_pascal_case.severity = error
 
-dotnet_naming_rule.constants_are_pascal_case.symbols = constants
-dotnet_naming_rule.constants_are_pascal_case.style = pascal_case
-dotnet_naming_rule.constants_are_pascal_case.severity = error
-
-dotnet_naming_rule.static_fields_are_pascal_case.symbols = static_fields
-dotnet_naming_rule.static_fields_are_pascal_case.style = pascal_case
-dotnet_naming_rule.static_fields_are_pascal_case.severity = error
+dotnet_naming_rule.fields_are_pascal_case.symbols = fields
+dotnet_naming_rule.fields_are_pascal_case.style = pascal_case
+dotnet_naming_rule.fields_are_pascal_case.severity = error
 
 dotnet_naming_rule.private_fields_are_underscore_camel_case.symbols = private_fields
 dotnet_naming_rule.private_fields_are_underscore_camel_case.style = underscore_camel_case
 dotnet_naming_rule.private_fields_are_underscore_camel_case.severity = error
+
+dotnet_naming_rule.private_static_fields_are_pascal_case.symbols = private_static_fields
+dotnet_naming_rule.private_static_fields_are_pascal_case.style = pascal_case
+dotnet_naming_rule.private_static_fields_are_pascal_case.severity = error
 
 dotnet_naming_symbols.interfaces.applicable_kinds = interface
 
@@ -122,14 +121,15 @@ dotnet_naming_symbols.types.applicable_kinds = class, struct, enum, delegate
 
 dotnet_naming_symbols.members.applicable_kinds = property, event, method
 
-dotnet_naming_symbols.constants.applicable_kinds = field
-dotnet_naming_symbols.constants.required_modifiers = const
-
-dotnet_naming_symbols.static_fields.applicable_kinds = field
-dotnet_naming_symbols.static_fields.required_modifiers = static
+dotnet_naming_symbols.fields.applicable_kinds = field
 
 dotnet_naming_symbols.private_fields.applicable_kinds = field
 dotnet_naming_symbols.private_fields.applicable_accessibilities = private
+
+# Constants also match the static modifier.
+dotnet_naming_symbols.private_static_fields.applicable_kinds = field
+dotnet_naming_symbols.private_static_fields.applicable_accessibilities = private
+dotnet_naming_symbols.private_static_fields.required_modifiers = static
 
 dotnet_naming_style.prefix_i.required_prefix = I
 dotnet_naming_style.prefix_i.capitalization = pascal_case
@@ -139,11 +139,15 @@ dotnet_naming_style.pascal_case.capitalization = pascal_case
 dotnet_naming_style.underscore_camel_case.required_prefix = _
 dotnet_naming_style.underscore_camel_case.capitalization = camel_case
 
-[*.{csproj,props,targets,slnx,xml,config,nuspec}]
-indent_size = 2
-
-[*.{json,jsonc,yml,yaml}]
+[*.{csproj,props,targets,slnx,xml,config,nuspec,json,jsonc,yml,yaml}]
 indent_size = 2
 
 [*.md]
 trim_trailing_whitespace = false
+
+[{test,example/test}/**/*.cs]
+# Test names and Arrange/Act/Assert phases follow the shared conventions; violations fail the build.
+conventions_test_naming_require_given = true
+conventions_test_naming_require_when = false
+dotnet_diagnostic.CNTRYL0001.severity = error
+dotnet_diagnostic.CNTRYL0002.severity = error

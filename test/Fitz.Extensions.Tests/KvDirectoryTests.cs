@@ -247,8 +247,10 @@ public sealed class KvDirectoryTests
         var client = new InMemoryKvClient();
 
         foreach (var name in new[] { "Alpha", "Beta", "Gamma" })
+        {
             await WriteAsync(client, transaction => Directory.InsertAsync(
                 transaction, new Widget(Guid.NewGuid(), name, 1)));
+        }
 
         var expectedFirst = await Directory.QueryAsync(client, Route, ByNameV1.Query().Take(2));
         var expectedSecond = await Directory.QueryAsync(

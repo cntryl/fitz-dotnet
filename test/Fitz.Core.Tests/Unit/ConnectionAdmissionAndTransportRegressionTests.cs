@@ -8,6 +8,87 @@ namespace Cntryl.Fitz.Core.Tests.Unit;
 public sealed class ConnectionAdmissionAndTransportRegressionTests
 {
     [Fact]
+    public async Task ShouldReserveAnInFlightSlotGivenBulkSaturationWhenLeaseArrives()
+    {
+        // Arrange
+        var gate = new RequestGate(maxConcurrency: 2, maxQueueSize: 2, reservePriority: true);
+        using var bulk = await gate.AcquireAsync(CancellationToken.None);
+        using var cancellation = new CancellationTokenSource();
+        var queued = gate.AcquireAsync(cancellation.Token).AsTask();
+
+        // Act
+        var rejection = await Assert.ThrowsAsync<RequestQueueFullException>(async () =>
+        {
+            using var unexpected = await gate.AcquireAsync(CancellationToken.None);
+        });
+        using var priority = await gate.AcquireAsync(CancellationToken.None, priority: true);
+
+        // Assert
+        Assert.False(queued.IsCompleted);
+        Assert.True(FitzRequestOutcome.WasNotSent(rejection));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+    }
+
+    [Fact]
+    public async Task ShouldGrantPriorityFirstGivenOneSlotWhenBothLanesHaveWaiters()
+    {
+        // Arrange
+        var gate = new RequestGate(maxConcurrency: 1, maxQueueSize: 2, reservePriority: true);
+        var active = await gate.AcquireAsync(CancellationToken.None);
+        var bulk = gate.AcquireAsync(CancellationToken.None).AsTask();
+        var priority = gate.AcquireAsync(CancellationToken.None, priority: true).AsTask();
+
+        // Act
+        active.Dispose();
+
+        // Assert
+        using (await priority.WaitAsync(TimeSpan.FromSeconds(3)))
+        {
+            Assert.False(bulk.IsCompleted);
+        }
+
+        using var bulkSlot = await bulk.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task ShouldIdentifyUnsentRequestsGivenClosedCorrelationSessionWhenSending()
+    {
+        // Arrange
+        using var mux = new Multiplexer();
+        var writes = 0;
+
+        // Act
+        var error = await Assert.ThrowsAsync<ConnectionException>(() => mux.RequestAsync(
+            MessageTypes.StreamCommit, [], (_, _) =>
+            {
+                writes++;
+                return Task.CompletedTask;
+            }, Timeout.InfiniteTimeSpan, correlationId: 1));
+
+        // Assert
+        Assert.True(FitzRequestOutcome.WasNotSent(error));
+        Assert.Equal(0, writes);
+    }
+
+    [Fact]
+    public async Task ShouldKeepOutcomeUnknownGivenResetAfterSendWhenAwaitingResponse()
+    {
+        // Arrange
+        using var mux = new Multiplexer();
+        mux.SetConnected();
+        var pending = mux.RequestAsync(MessageTypes.StreamCommit, [], (_, _) => Task.CompletedTask,
+            Timeout.InfiniteTimeSpan, correlationId: 1);
+
+        // Act
+        mux.SetDisconnected();
+        var error = await Assert.ThrowsAsync<ConnectionException>(() => pending);
+
+        // Assert
+        Assert.False(FitzRequestOutcome.WasNotSent(error));
+    }
+
+    [Fact]
     public async Task ShouldPreserveFifoGivenCanceledMiddleWaiterWhenCapacityBecomesAvailable()
     {
         // Arrange

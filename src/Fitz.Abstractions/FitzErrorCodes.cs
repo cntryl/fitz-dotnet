@@ -32,7 +32,7 @@ public static class FitzErrorCodes
     public const uint KvInvalidSubscriptionPattern = 1003;
 
     /// <summary>
-    /// The session reached the broker limit on wildcard KV registrations.
+    /// The broker reached a limit on KV registrations.
     /// </summary>
     public const uint KvSubscriptionLimit = 1004;
 
@@ -56,7 +56,7 @@ public static class FitzErrorCodes
     public const uint StreamInvalidSubscriptionPattern = 2003;
 
     /// <summary>
-    /// The session reached the broker limit on wildcard stream registrations.
+    /// The broker reached a limit on stream registrations.
     /// </summary>
     public const uint StreamSubscriptionLimit = 2004;
 
@@ -66,7 +66,7 @@ public static class FitzErrorCodes
     public const uint NoticeInvalidPattern = 3003;
 
     /// <summary>
-    /// The session reached the broker limit on wildcard notice registrations.
+    /// The broker reached a limit on notice registrations.
     /// </summary>
     public const uint NoticeSubscriptionLimit = 3004;
 
@@ -79,7 +79,7 @@ public static class FitzErrorCodes
     public const uint QueueInvalidSubscriptionPattern = 4003;
 
     /// <summary>
-    /// The session reached the broker limit on wildcard queue registrations.
+    /// The broker reached a limit on queue registrations.
     /// </summary>
     public const uint QueueSubscriptionLimit = 4004;
 
@@ -97,6 +97,9 @@ public static class FitzErrorCodes
     /// The lease request was rejected as malformed by the broker.
     /// </summary>
     public const uint LeaseBadRequest = 5008;
+
+    /// <summary>The broker reached a limit on lease subscription registrations.</summary>
+    public const uint LeaseSubscriptionLimit = 5004;
 
     /// <summary>The Lease request queue was full before the request was accepted.</summary>
     public const uint LeaseQueueFull = 5056;
@@ -177,7 +180,7 @@ public static class FitzErrorCodes
     public const uint RpcInvalidSubscriptionPattern = 6003;
 
     /// <summary>
-    /// The session reached the broker limit on wildcard worker registrations.
+    /// The broker reached a limit on worker registrations.
     /// </summary>
     public const uint RpcSubscriptionLimit = 6004;
 
@@ -187,7 +190,7 @@ public static class FitzErrorCodes
     public const uint ScheduleInvalidSubscriptionPattern = 7003;
 
     /// <summary>
-    /// The session reached the broker limit on wildcard schedule registrations.
+    /// The broker reached a limit on schedule registrations.
     /// </summary>
     public const uint ScheduleSubscriptionLimit = 7004;
 

@@ -161,7 +161,7 @@ public sealed class WebSocketTransport : ITransport
         {
             admission.ThrowIfCancellationRequested();
             writeLifetime.ThrowIfCancellationRequested();
-            var socket = EnsureSocket();
+            var socket = EnsureSocket(beforeSend: true);
             using var deadline = new TransportDeadline(_timeout, _time, writeLifetime);
             admission.ThrowIfCancellationRequested();
             onWriteAttempt?.Invoke();
@@ -336,13 +336,14 @@ public sealed class WebSocketTransport : ITransport
         _sendLock.Dispose();
     }
 
-    WebSocket EnsureSocket()
+    WebSocket EnsureSocket(bool beforeSend = false)
     {
         var socket = Volatile.Read(ref _socket);
 
         if (socket is null || socket.State != WebSocketState.Open)
         {
-            throw new InvalidOperationException("Transport is not connected.");
+            const string message = "Transport is not connected.";
+            throw beforeSend ? ConnectionException.BeforeSend(message) : new InvalidOperationException(message);
         }
 
 

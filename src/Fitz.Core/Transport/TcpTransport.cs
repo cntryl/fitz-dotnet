@@ -127,7 +127,7 @@ public sealed class TcpTransport : ITransport
 
         try
         {
-            var stream = EnsureStream();
+            var stream = EnsureStream(beforeSend: true);
             frame = ArrayPool<byte>.Shared.Rent(checked(frameLength + 4));
             BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)frameLength);
             data.Span.CopyTo(frame.AsSpan(4, frameLength));
@@ -304,14 +304,15 @@ public sealed class TcpTransport : ITransport
         return totalRead;
     }
 
-    NetworkStream EnsureStream()
+    NetworkStream EnsureStream(bool beforeSend = false)
     {
         var stream = Volatile.Read(ref _stream);
         var client = Volatile.Read(ref _client);
 
         if (stream is null || client is null || !client.Connected)
         {
-            throw new ConnectionException("Transport is not connected.");
+            const string message = "Transport is not connected.";
+            throw beforeSend ? ConnectionException.BeforeSend(message) : new ConnectionException(message);
         }
 
 

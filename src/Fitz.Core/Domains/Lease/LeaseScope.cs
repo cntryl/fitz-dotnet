@@ -40,11 +40,35 @@ static class LeaseScope
         // If the first renewal is already due, confirm ownership before exposing the authority.
         if (time.GetElapsedTime(requestedAt) >= schedule.Interval)
         {
-            requestedAt = time.GetTimestamp();
+            requestedAt = await ConfirmGrantAsync(lease, ttl, schedule, requestedAt, time, ct).ConfigureAwait(false);
+        }
+
+        using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        return await RunWithLifecycleAsync(lease, ttl, schedule, requestedAt, callback, time, lifecycle, ct)
+            .ConfigureAwait(false);
+    }
+
+    static async Task<long> ConfirmGrantAsync(
+        LeaseHandle lease,
+        TimeSpan ttl,
+        LeaseRenewalSchedule schedule,
+        long grantRequestedAt,
+        TimeProvider time,
+        CancellationToken ct
+    )
+    {
+        while (true)
+        {
+            var attempt = time.GetTimestamp();
 
             try
             {
                 await RenewAsync(lease, ttl, schedule.Budget, time, ct).ConfigureAwait(false);
+                return attempt;
+            }
+            catch (RequestQueueFullException) when (schedule.CanRetry(time.GetElapsedTime(grantRequestedAt)))
+            {
+                await Task.Delay(schedule.Interval, time, ct).ConfigureAwait(false);
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
@@ -53,10 +77,6 @@ static class LeaseScope
                 throw LeaseLost(error);
             }
         }
-
-        using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        return await RunWithLifecycleAsync(lease, ttl, schedule, requestedAt, callback, time, lifecycle, ct)
-            .ConfigureAwait(false);
     }
 
     static async Task<T> RunWithLifecycleAsync<T>(
@@ -161,11 +181,11 @@ static class LeaseScope
                 await RenewAsync(lease, ttl, schedule.Budget, time, lifecycle.Token).ConfigureAwait(false);
                 lastRenewal = lastAttempt;
             }
-            catch (LeaseException error) when (IsDefiniteRenewalRejection(error) &&
+            catch (Exception error) when (IsDefiniteRenewalRejection(error) &&
                 schedule.CanRetry(time.GetElapsedTime(lastRenewal)))
             {
-                // The broker did not apply the renewal and the lease still has slack: the handle
-                // remains valid, so try again on the next interval.
+                // The renewal was rejected before application and the lease still has slack.
+                // Try again on the next interval.
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
@@ -232,8 +252,9 @@ static class LeaseScope
     }
 
     // A rejection the broker reports as not applied and retryable leaves the handle open.
-    static bool IsDefiniteRenewalRejection(LeaseException error) =>
-        error is { Status: 1, ErrorEffect: 0 } && Retryability.IsRetryable(error);
+    static bool IsDefiniteRenewalRejection(Exception error) =>
+        error is RequestQueueFullException ||
+        error is LeaseException { Status: 1, ErrorEffect: 0 } && Retryability.IsRetryable(error);
 
     /// <summary>
     /// Cancels a callback's token from the thread pool when the connection drops, so a callback

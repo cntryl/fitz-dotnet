@@ -1,6 +1,3 @@
-using Cntryl.Fitz.Observability;
-using Cntryl.Fitz.Protocol;
-
 namespace Cntryl.Fitz;
 
 /// <summary>
@@ -49,10 +46,12 @@ public sealed record ClientConfig(Uri Url)
     /// <see cref="FitzLimits.MinFrameSize"/> and <see cref="FitzLimits.MaxFrameSize"/>.</summary>
     public int MaxFrameSize { get; init; } = FitzLimits.MaxFrameSize;
 
-    /// <summary>Maximum requests awaiting a response at once.</summary>
+    /// <summary>Maximum requests admitted at once, subject to the negotiated broker limit.</summary>
+    /// <remarks>One slot is reserved for lease operations when the effective limit exceeds one.</remarks>
     public int MaxInFlightRequests { get; init; } = 256;
 
-    /// <summary>Depth of the pending-request queue. Exceeding it raises <c>RequestQueueFullException</c>.</summary>
+    /// <summary>Maximum pending requests before admission rejects them with <see cref="RequestQueueFullException"/>.</summary>
+    /// <remarks>One waiting slot is reserved for lease operations when the limit exceeds one.</remarks>
     public int MaxRequestQueueSize { get; init; } = DefaultRequestQueueSize;
 
     internal const int DefaultRequestQueueSize = 1024;

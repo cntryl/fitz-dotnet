@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Domains.Queue;
-using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;

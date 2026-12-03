@@ -175,9 +175,11 @@ public sealed class SubscriptionLifecycleRegressionTests
         await using var fixture = new DomainFixture("stream", (type, _, _) =>
         {
             if (type == MessageTypes.StreamSubscribe)
+            {
                 return Interlocked.Increment(ref subscribes) == 1
                     ? new ValueTask<ReadOnlyMemory<byte>>(reply.Task)
                     : ValueTask.FromResult<ReadOnlyMemory<byte>>(Reply("stream", 56));
+            }
 
             removing.TrySetResult();
             return new ValueTask<ReadOnlyMemory<byte>>(remove.Task);

@@ -149,19 +149,21 @@ static class SubscriptionPump
     internal static void Start<TNotification>(
         SubscriptionRegistration<TNotification> registration,
         Func<TNotification, CancellationToken, ValueTask> handler,
-        AsyncHandlerDispatch? dispatch = null
+        AsyncHandlerDispatch? dispatch = null,
+        Action? onDrop = null
     )
     {
         ThreadPool.UnsafeQueueUserWorkItem(
-            static state => _ = RunAsync(state.Registration, state.Handler, state.Dispatch),
-            new PumpState<TNotification>(registration, handler, dispatch),
+            static state => _ = RunAsync(state.Registration, state.Handler, state.Dispatch, state.OnDrop),
+            new PumpState<TNotification>(registration, handler, dispatch, onDrop),
             preferLocal: false);
     }
 
     static async Task RunAsync<TNotification>(
         SubscriptionRegistration<TNotification> registration,
         Func<TNotification, CancellationToken, ValueTask> handler,
-        AsyncHandlerDispatch? dispatch
+        AsyncHandlerDispatch? dispatch,
+        Action? onDrop
     )
     {
         try
@@ -172,6 +174,7 @@ static class SubscriptionPump
                 {
                     if (registration.IsDisposed)
                     {
+                        onDrop?.Invoke();
                         return;
                     }
 
@@ -202,6 +205,7 @@ static class SubscriptionPump
                                 }
                             }, exception => callbackCompletion.TrySetException(exception)))
                             {
+                                onDrop?.Invoke();
                                 await registration.FailOverflowAsync().ConfigureAwait(false);
                                 return;
                             }
@@ -212,10 +216,12 @@ static class SubscriptionPump
                     }
                     catch (OperationCanceledException) when (registration.IsDisposed)
                     {
+                        onDrop?.Invoke();
                         return;
                     }
                     catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
                     {
+                        onDrop?.Invoke();
                         await registration.FailAsync(exception).ConfigureAwait(false);
                         return;
                     }
@@ -239,5 +245,6 @@ static class SubscriptionPump
     readonly record struct PumpState<TNotification>(
         SubscriptionRegistration<TNotification> Registration,
         Func<TNotification, CancellationToken, ValueTask> Handler,
-        AsyncHandlerDispatch? Dispatch);
+        AsyncHandlerDispatch? Dispatch,
+        Action? OnDrop);
 }

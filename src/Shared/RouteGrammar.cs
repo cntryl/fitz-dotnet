@@ -1,4 +1,3 @@
-using System;
 using System.Text;
 
 // This file is compiled into more than one assembly (Cntryl.Fitz.Core and the analyzer, which

@@ -11,6 +11,12 @@ public class FitzException : Exception
     /// <summary>Application-effect value supplied by the broker, when present.</summary>
     public byte? ErrorEffect { get; init; }
 
+    /// <summary>Whether the SDK determined that this request was not sent to the broker.</summary>
+    public bool RequestWasNotSent { get; protected init; }
+
+    /// <summary>Whether the broker refused a subscription or worker registration because a limit was reached.</summary>
+    public bool IsRegistrationLimit { get; protected init; }
+
     /// <summary>Initializes the exception with a message.</summary>
     /// <param name="message">Description of the failure.</param>
     public FitzException(string message)

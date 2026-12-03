@@ -4,6 +4,28 @@ namespace Cntryl.Fitz.Core.Tests.Unit;
 public sealed class RetryabilityTests
 {
     [Fact]
+    public void ShouldClassifyRegistrationLimitGivenDomainErrorsWhenExaminingBrokerRefusal()
+    {
+        // Arrange
+        FitzException[] refusals =
+        [
+            new KvException("limit", "SUBSCRIBE_FAILED", 1, FitzErrorCodes.KvSubscriptionLimit) { ErrorClass = 5, ErrorEffect = 0 },
+            new LeaseException("limit", "SUBSCRIBE_FAILED", 1, FitzErrorCodes.LeaseSubscriptionLimit),
+            new NoticeException("limit", "SUBSCRIBE_FAILED", 1, FitzErrorCodes.NoticeSubscriptionLimit),
+            new QueueException("limit", "SUBSCRIBE_FAILED", 1, FitzErrorCodes.QueueSubscriptionLimit),
+            new RpcException("limit", "SUBSCRIPTION_LIMIT", 1, FitzErrorCodes.RpcSubscriptionLimit),
+            new ScheduleException("limit", "SUBSCRIBE_FAILED", 1, FitzErrorCodes.ScheduleSubscriptionLimit),
+            new StreamException("limit", "SUBSCRIBE_FAILED", 1, FitzErrorCodes.StreamSubscriptionLimit),
+        ];
+
+        // Act
+        var classifications = refusals.Select(error => (error.IsRegistrationLimit, Retryability.IsRetryable(error))).ToArray();
+
+        // Assert
+        Assert.All(classifications, outcome => Assert.Equal((true, false), outcome));
+    }
+
+    [Fact]
     public void ShouldClassifyErrorsAsRetryableGivenTransientCodesWhenPolicyEvaluated()
     {
         // Arrange

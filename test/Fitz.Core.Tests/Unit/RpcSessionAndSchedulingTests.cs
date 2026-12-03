@@ -6,6 +6,62 @@ namespace Cntryl.Fitz.Core.Tests.Unit;
 public sealed class RpcSessionAndSchedulingTests
 {
     [Fact]
+    public async Task ShouldKeepSentOutcomeGivenDisposalAfterWriteWhenEnumeratingAnRpcCall()
+    {
+        // Arrange
+        var written = Signal();
+        var resume = Signal();
+        using var rpc = new RpcClient(
+            (_, _, _) => ValueTask.FromResult(ReadOnlyMemory<byte>.Empty),
+            (_, _, _) => ValueTask.CompletedTask,
+            registerNotificationHandler: (_, _) => new TestRegistration(),
+            sendInSession: async (_, _, onWrite, _) =>
+            {
+                onWrite();
+                written.SetResult();
+                await resume.Task;
+                return CancellationToken.None;
+            });
+        var call = rpc.CallStreamingAsync("rpc://prod/app/work", ReadOnlyMemory<byte>.Empty);
+        await using var responses = call.GetAsyncEnumerator();
+
+        // Act
+        var next = responses.MoveNextAsync().AsTask();
+        await written.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        rpc.Dispose();
+        resume.SetResult();
+        var error = await Assert.ThrowsAsync<ObjectDisposedException>(() => next);
+
+        // Assert
+        Assert.False(FitzRequestOutcome.WasNotSent(error));
+        Assert.Equal(RpcCancellationOutcome.ConnectionClosed, await call.Cancellation);
+    }
+
+    [Fact]
+    public async Task ShouldReportRequestNotSentGivenTransportPreflightFailureWhenCallingRpc()
+    {
+        // Arrange
+        using var rpc = new RpcClient(
+            (_, _, _) => ValueTask.FromResult(ReadOnlyMemory<byte>.Empty),
+            (_, _, _) => ValueTask.CompletedTask,
+            registerNotificationHandler: (_, _) => new TestRegistration(),
+            sendInSession: (_, _, onWrite, _) =>
+            {
+                onWrite();
+                throw ConnectionException.BeforeSend("Transport is closed");
+            });
+        var call = rpc.CallStreamingAsync("rpc://prod/app/work", ReadOnlyMemory<byte>.Empty);
+        await using var responses = call.GetAsyncEnumerator();
+
+        // Act
+        var error = await Assert.ThrowsAsync<ConnectionException>(() => responses.MoveNextAsync().AsTask());
+
+        // Assert
+        Assert.True(FitzRequestOutcome.WasNotSent(error));
+        Assert.Equal(RpcCancellationOutcome.RequestNotSent, await call.Cancellation);
+    }
+
+    [Fact]
     public async Task ShouldUseActualSendingSessionGivenReconnectBeforeSendWhenCallingRpc()
     {
         // Arrange

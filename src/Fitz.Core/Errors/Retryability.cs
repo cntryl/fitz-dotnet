@@ -1,5 +1,3 @@
-using System.IO;
-
 namespace Cntryl.Fitz;
 
 /// <summary>
@@ -33,7 +31,7 @@ public static class Retryability
 
     static bool IsRetryableDomainError(Exception error)
     {
-        if (error is not FitzException wireError || wireError.ErrorEffect != 0)
+        if (error is not FitzException { IsRegistrationLimit: false, ErrorEffect: 0 } wireError)
         {
             return false;
         }

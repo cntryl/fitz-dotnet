@@ -39,7 +39,7 @@ static class FitzRouteRules
         }
 
         /// <summary>
-        /// Resolves the Fitz client interface that <paramref name="method"/> belongs to, whether it
+        /// Resolves the Fitz client interface targeted by <paramref name="invocation"/>, whether it
         /// is declared on the interface itself or on a class (shipped or user-written) that
         /// implements the interface member, directly or through an override chain.
         /// </summary>

@@ -120,8 +120,10 @@ public sealed class KvDirectory<T, TKey>
             .FirstOrDefault(static group => group.Count() > 1);
 
         if (duplicate is not null)
+        {
             throw new ArgumentException(
                 $"Index '{duplicate.Key.Name}' generation {duplicate.Key.Generation} is duplicated.", nameof(indexes));
+        }
 
         _name = name;
         _valueTypeInfo = valueTypeInfo;
@@ -503,8 +505,10 @@ public sealed class KvDirectory<T, TKey>
     void ValidateLimit(int limit, string paramName)
     {
         if (limit <= 0 || limit > _options.MaximumPageSize)
+        {
             throw new KvDirectoryQueryException(KvDirectoryQueryError.InvalidLimit,
                 $"The limit must be between 1 and {_options.MaximumPageSize}.", paramName);
+        }
     }
 
     static async ValueTask PutIndexesAsync(
@@ -554,8 +558,10 @@ public sealed class KvDirectory<T, TKey>
         var selected = index.Select(value);
 
         if (selected.Count > _options.MaximumIndexEntriesPerEntity)
+        {
             throw new InvalidOperationException(
                 $"Index '{index.Name}' exceeds MaximumIndexEntriesPerEntity.");
+        }
 
         var identity = IdentityParts(_identity(value));
         var result = new ReadOnlyMemory<byte>[selected.Count];
@@ -597,8 +603,10 @@ public sealed class KvDirectory<T, TKey>
         var bytes = JsonSerializer.SerializeToUtf8Bytes(value, _valueTypeInfo);
 
         if (bytes.Length > _options.MaximumSerializedValueBytes)
+        {
             throw new InvalidOperationException(
                 $"The serialized directory value exceeds {_options.MaximumSerializedValueBytes} bytes.");
+        }
 
         return bytes;
     }
@@ -612,8 +620,10 @@ public sealed class KvDirectory<T, TKey>
     T ReadStored(ReadOnlyMemory<byte> value, Func<ReadOnlyMemory<byte>, T>? readStored)
     {
         if (readStored is not null)
+        {
             return readStored(value) ?? throw new InvalidOperationException(
                 "The stored-entry reader returned null.");
+        }
 
         try
         {
@@ -754,7 +764,9 @@ public sealed class KvDirectory<T, TKey>
             if (payload.Length > _options.MaximumCursorBytes ||
                 payload.Length < CursorVersion + FingerprintLength + sizeof(int) ||
                 payload[0] != CursorVersion)
+            {
                 throw InvalidCursor("The cursor has an invalid format or version.", paramName);
+            }
             // The fingerprint is an unkeyed hash of non-secret query inputs. It detects a cursor used
             // against the wrong route, index, direction or prefix; it does not authenticate the cursor,
             // so there is no secret to protect from timing and an ordinary comparison is correct.
@@ -762,8 +774,10 @@ public sealed class KvDirectory<T, TKey>
             var fingerprint = payload.AsSpan(1, FingerprintLength);
 
             if (!fingerprint.SequenceEqual(expectedFingerprint))
+            {
                 throw new KvDirectoryQueryException(KvDirectoryQueryError.CursorMismatch,
                     "The cursor belongs to a different directory query.", paramName);
+            }
 
             var keyLength = BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(1 + FingerprintLength));
             var keyOffset = 1 + FingerprintLength + sizeof(int);

@@ -1,5 +1,4 @@
 using BenchmarkDotNet.Running;
-using Cntryl.Fitz.Benchmarks;
 
 namespace Cntryl.Fitz.Benchmarks.Runner;
 

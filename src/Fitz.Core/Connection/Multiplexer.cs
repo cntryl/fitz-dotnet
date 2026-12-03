@@ -1,4 +1,5 @@
 using System.Threading.Channels;
+using Cntryl.Fitz.Observability;
 
 namespace Cntryl.Fitz.Connection;
 
@@ -35,6 +36,7 @@ sealed class Multiplexer : IDisposable
     readonly Channel<NotificationDispatch> _notificationQueue;
     readonly Task _notificationPump;
     readonly TimeProvider _time;
+    readonly RequestMetrics? _metrics;
     NotificationSession? _notificationSession;
     long _nextHandlerId;
     NotificationRestore? _notificationRestore;
@@ -49,14 +51,17 @@ sealed class Multiplexer : IDisposable
     /// </param>
     /// <param name="maxCorrelationTombstones">Maximum canceled request identifiers retained before resetting the session.</param>
     /// <param name="timeProvider">The clock that times out requests; the system clock by default.</param>
+    /// <param name="metrics">Receives subscription notification counts when configured.</param>
     public Multiplexer(
         Action<Exception, NotificationSession>? onDispatchError = null,
         Action<Exception>? onSessionReset = null,
         int maxCorrelationTombstones = DefaultMaxCorrelationTombstones,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        RequestMetrics? metrics = null
     )
     {
         _time = timeProvider ?? TimeProvider.System;
+        _metrics = metrics;
         ArgumentOutOfRangeException.ThrowIfNegative(maxCorrelationTombstones);
         _maxCorrelationTombstones = maxCorrelationTombstones;
         _onDispatchError = onDispatchError ?? (static (_, _) => { });
@@ -143,12 +148,14 @@ sealed class Multiplexer : IDisposable
     public void SetDisconnected()
     {
         List<PendingRequest> pending;
+        Dictionary<ushort, int>? dropped;
         lock (_gate)
         {
-            pending = ResetSessionUnsafe();
+            pending = ResetSessionUnsafe(out dropped);
         }
 
         FailAll(pending, new ConnectionException("Connection closed or reset"));
+        RecordRetiredNotifications(dropped);
     }
 
     /// <summary>Registers a handler for one notification message type.</summary>
@@ -254,46 +261,56 @@ sealed class Multiplexer : IDisposable
     /// <param name="ct">The receive loop's lifetime, which identifies the source of the frame.</param>
     public void DispatchNotification(ushort messageType, ReadOnlyMemory<byte> payload, CancellationToken ct = default)
     {
+        _metrics?.NotificationReceived(messageType);
+        var dropReason = EnqueueNotification(messageType, payload, ct);
+
+        if (dropReason is not null)
+            _metrics?.NotificationDropped(messageType, dropReason);
+    }
+
+    string? EnqueueNotification(ushort messageType, ReadOnlyMemory<byte> payload, CancellationToken ct)
+    {
         NotificationSession session;
         lock (_gate)
         {
-            if (_notificationSession is not { } current || current.ReceiveLoop != ct || !current.IsCurrent ||
-                !_notificationHandlerSnapshots.TryGetValue(messageType, out var handlers))
-            {
-                return;
-            }
+            if (_notificationSession is not { } current || current.ReceiveLoop != ct || !current.IsCurrent)
+                return "session_ended";
+
+            if (!_notificationHandlerSnapshots.TryGetValue(messageType, out var handlers))
+                return "no_handler";
 
             session = current;
             var restore = _notificationRestore;
 
             if (restore?.Failure is not null)
-                return;
+                return "restore_overflow";
 
             // Stage restore notifications in the same FIFO that delivers ordinary frames. The
             // pump waits for the attempt's outcome, so a failed restore publishes no prefix.
 
             if (restore is null || restore.Count < NotificationQueueCapacity)
             {
-                var dispatch = new NotificationDispatch(handlers, payload.IsEmpty ? [] : payload.ToArray(), session, restore);
+                var dispatch = new NotificationDispatch(messageType, handlers, payload.IsEmpty ? [] : payload.ToArray(), session, restore);
 
                 if (_notificationQueue.Writer.TryWrite(dispatch))
                 {
                     if (restore is not null)
                         restore.Count++;
 
-                    return;
+                    return null;
                 }
             }
 
             if (restore is not null)
             {
                 restore.Failure = new SubscriptionBackpressureException("The reconnect notification buffer is full.");
-                return;
+                return "restore_overflow";
             }
         }
 
         _onDispatchError(new SubscriptionBackpressureException(
             "The multiplexer notification dispatch queue is full."), session);
+        return "dispatch_overflow";
     }
 
     /// <summary>Sends a correlated request frame and awaits its response.</summary>
@@ -327,7 +344,7 @@ sealed class Multiplexer : IDisposable
             if (_disposed || _notificationSession is not { IsCurrent: true } session ||
                 (expectedSession is { } expected && session.Closed != expected))
             {
-                throw new ConnectionException("Connection closed or reset");
+                throw ConnectionException.BeforeSend("Connection closed or reset");
             }
 
             if (_correlationTombstones.Contains(correlationId) || !_correlated.TryAdd(correlationId, request))
@@ -382,12 +399,16 @@ sealed class Multiplexer : IDisposable
         await foreach (var notification in _notificationQueue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             if (notification.Restore is { } restore && !await restore.Completion.Task.ConfigureAwait(false))
+            {
+                _metrics?.NotificationDropped(notification.MessageType, "restore_failed");
                 continue;
+            }
 
             foreach (var handler in notification.Handlers)
             {
                 if (!notification.Session.IsCurrent)
                 {
+                    _metrics?.NotificationDropped(notification.MessageType, "session_ended");
                     break;
                 }
 
@@ -399,6 +420,7 @@ sealed class Multiplexer : IDisposable
                 {
                     // Isolation boundary: one failing subscriber must not stop delivery to the
                     // others, nor end the pump for every later frame.
+                    _metrics?.NotificationDropped(notification.MessageType, "handler_error");
                     _onDispatchError(error, notification.Session);
                 }
             }
@@ -407,7 +429,8 @@ sealed class Multiplexer : IDisposable
 
     void RemoveRequest(PendingRequest request)
     {
-        List<PendingRequest>? reset = null;
+        List<PendingRequest> reset;
+        Dictionary<ushort, int>? dropped;
         lock (_gate)
         {
             // Only drop the entry if it is still this request's: a late duplicate response must
@@ -433,28 +456,45 @@ sealed class Multiplexer : IDisposable
 
             // Evicting an arbitrary identifier could turn a valid late reply into an unknown
             // response, so reset the session rather than keep unbounded cancellation history.
-            reset = ResetSessionUnsafe();
+            reset = ResetSessionUnsafe(out dropped);
         }
 
         var failure = new ConnectionException("The canceled-request correlation history is full; the connection was reset.");
         FailAll(reset, failure);
         _onSessionReset(failure);
+        RecordRetiredNotifications(dropped);
     }
 
-    List<PendingRequest> ResetSessionUnsafe()
+    List<PendingRequest> ResetSessionUnsafe(out Dictionary<ushort, int>? dropped)
     {
         _notificationSession?.Retire();
         _notificationSession = null;
         AbortRestoreUnsafe();
 
-        while (_notificationQueue.Reader.TryRead(out _))
+        dropped = null;
+
+        while (_notificationQueue.Reader.TryRead(out var frame))
         {
+            if (_metrics is not null)
+            {
+                dropped ??= [];
+                dropped[frame.MessageType] = dropped.GetValueOrDefault(frame.MessageType) + 1;
+            }
         }
 
         List<PendingRequest> pending = [.. _correlated.Values];
         _correlated.Clear();
         _correlationTombstones.Clear();
         return pending;
+    }
+
+    void RecordRetiredNotifications(Dictionary<ushort, int>? dropped)
+    {
+        if (_metrics is null || dropped is null)
+            return;
+
+        foreach (var (messageType, count) in dropped)
+            _metrics.NotificationDropped(messageType, "session_ended", count);
     }
 
     void AbortRestoreUnsafe()
@@ -624,7 +664,7 @@ sealed class Multiplexer : IDisposable
     /// subscribers does not consume capacity proportional to the subscriber count.
     /// </summary>
     readonly record struct NotificationDispatch(
-        Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore);
+        ushort MessageType, Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore);
 
     sealed class NotificationRestore
     {

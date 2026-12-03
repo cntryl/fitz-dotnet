@@ -1,5 +1,3 @@
-using System;
-
 namespace Cntryl.Fitz;
 
 static class RouteValidation
