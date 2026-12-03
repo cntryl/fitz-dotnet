@@ -1,4 +1,3 @@
-using System.IO;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using Cntryl.Fitz.Connection;
@@ -270,7 +269,7 @@ public sealed class FitzClient : IFitzClient
     {
         if (Volatile.Read(ref _shutdown) is not null)
         {
-            throw new ObjectDisposedException(nameof(FitzClient), "The client is closed.");
+            throw FitzRequestOutcome.Disposed(nameof(FitzClient), "The client is closed.");
         }
     }
 }

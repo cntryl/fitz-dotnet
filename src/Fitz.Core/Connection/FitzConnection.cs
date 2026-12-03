@@ -25,6 +25,7 @@ sealed class FitzConnection : IAsyncDisposable
     readonly Func<ITransport> _transportFactory;
     readonly Multiplexer _multiplexer;
     readonly ConnectionTelemetry _telemetry;
+    readonly RequestMetrics? _requestMetrics;
     readonly ListenerRegistry<Func<CancellationToken, ValueTask>> _reconnectListeners = new();
     readonly ListenerRegistry<Action> _disconnectListeners = new();
     readonly Dictionary<string, AsyncHandlerDispatcher> _asyncHandlerDispatchers = [with(StringComparer.Ordinal)];
@@ -50,7 +51,8 @@ sealed class FitzConnection : IAsyncDisposable
     volatile bool _authRejected;
     volatile bool _hasEstablishedSession;
     volatile bool _reconnectExhausted;
-    long _readyWaiterCount;
+    int _readyWaiterCount;
+    int _priorityReadyWaiterCount;
     volatile ConnectionState _state = ConnectionState.Disconnected;
     bool _disposed;
     // Negotiated limits and session identifiers are per-session and published as one immutable object.
@@ -76,10 +78,15 @@ sealed class FitzConnection : IAsyncDisposable
         _transportFactory = transportFactory ?? throw new ArgumentNullException(nameof(transportFactory));
         Time = time ?? throw new ArgumentNullException(nameof(time));
         _telemetry = new ConnectionTelemetry(_config, () => _state, () => Volatile.Read(ref _transport));
+
+        if (_config.Observability?.Meter is { } meter)
+            _requestMetrics = new RequestMetrics(meter, Time);
+
         _multiplexer = new Multiplexer(
             OnMultiplexerError,
             exception => ScheduleConnectionLoss(exception),
-            timeProvider: time);
+            timeProvider: time,
+            metrics: _requestMetrics);
         _requestGate = CreateRequestGate();
         _connectionClosedCts = new CancellationTokenSource();
         _connectionClosedToken = _connectionClosedCts.Token;
@@ -382,61 +389,68 @@ sealed class FitzConnection : IAsyncDisposable
         await WaitUntilReadyAsync(Timeout, ct).ConfigureAwait(false);
     }
 
-    internal async Task<CancellationToken> WaitUntilReadyAsync(TimeSpan waitTimeout, CancellationToken ct = default)
+    internal Task<CancellationToken> WaitUntilReadyAsync(TimeSpan waitTimeout, CancellationToken ct = default) =>
+        WaitUntilReadyAsync(waitTimeout, priority: false, ct);
+
+    async Task<CancellationToken> WaitUntilReadyAsync(TimeSpan waitTimeout, bool priority, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
-        var releaseWaiter = TryAcquireReadyWaitSlot();
+        using var releaseWaiter = TryAcquireReadyWaitSlot(priority);
         var deadline = waitTimeout == System.Threading.Timeout.InfiniteTimeSpan
             ? DateTimeOffset.MaxValue
             : Time.GetUtcNow() + waitTimeout;
 
-        try
+        if (releaseWaiter is not null)
+            PublishReadyWaiters();
+
+        while (true)
         {
-            while (true)
+            ct.ThrowIfCancellationRequested();
+
+            // SetState publishes the state and swaps the signal under _gate, so reading both
+            // here under the same lock cannot miss a transition between check and wait.
+            Exception? failure;
+            Task waitTask;
+            lock (_gate)
             {
-                ct.ThrowIfCancellationRequested();
-
-                // SetState publishes the state and swaps the signal under _gate, so reading both
-                // here under the same lock cannot miss a transition between check and wait.
-                Exception? failure;
-                Task waitTask;
-                lock (_gate)
+                if (State == ConnectionState.Authenticated && _transport is not null && !_connectionClosedToken.IsCancellationRequested)
                 {
-                    if (State == ConnectionState.Authenticated && _transport is not null && !_connectionClosedToken.IsCancellationRequested)
-                    {
-                        return _connectionClosedToken;
-                    }
-
-                    failure = GetReadyFailure();
-                    waitTask = _stateChanged.Task;
+                    return _connectionClosedToken;
                 }
 
-                if (failure is not null)
-                {
-                    throw failure;
-                }
+                failure = GetReadyFailure();
+                waitTask = _stateChanged.Task;
+            }
 
-                if (waitTimeout == System.Threading.Timeout.InfiniteTimeSpan)
-                {
-                    await waitTask.WaitAsync(ct).ConfigureAwait(false);
-                    continue;
-                }
+            if (failure is not null)
+            {
+                throw failure;
+            }
 
-                var remaining = deadline - Time.GetUtcNow();
+            if (waitTimeout == System.Threading.Timeout.InfiniteTimeSpan)
+            {
+                await waitTask.WaitAsync(ct).ConfigureAwait(false);
+                continue;
+            }
 
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw new ConnectionException("Timed out waiting for connection to become ready");
-                }
+            var remaining = deadline - Time.GetUtcNow();
+
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw ConnectionException.BeforeSend("Timed out waiting for connection to become ready");
+            }
 
 
+            try
+            {
                 await waitTask.WaitAsync(remaining, Time, ct).ConfigureAwait(false);
             }
-        }
-        finally
-        {
-            releaseWaiter?.Dispose();
+            catch (TimeoutException error)
+            {
+                FitzRequestOutcome.MarkNotSent(error);
+                throw;
+            }
         }
     }
 
@@ -472,7 +486,48 @@ sealed class FitzConnection : IAsyncDisposable
     ) =>
         (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, ct).ConfigureAwait(false)).Payload;
 
-    async ValueTask<SessionResponse> RequestInSessionCoreAsync(
+    ValueTask<SessionResponse> RequestInSessionCoreAsync(
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        byte flags,
+        CancellationToken? expectedSession,
+        TimeSpan extraResponseTime,
+        CancellationToken ct
+    )
+        => _requestMetrics is { } metrics
+            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, ct)
+            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, ct);
+
+    async ValueTask<SessionResponse> MeasureRequestAsync(
+        RequestMetrics metrics,
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        byte flags,
+        CancellationToken? expectedSession,
+        TimeSpan extraResponseTime,
+        CancellationToken ct
+    )
+    {
+        var started = metrics.Start();
+
+        try
+        {
+            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, ct).ConfigureAwait(false);
+            metrics.CompleteResponse(messageType, started, response.Payload);
+            return response;
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            metrics.CompleteFailure(messageType, started, error);
+            throw;
+        }
+        finally
+        {
+            PublishRequestGate();
+        }
+    }
+
+    async ValueTask<SessionResponse> ExecuteRequestAsync(
         ushort messageType,
         ReadOnlyMemory<byte> payload,
         byte flags,
@@ -484,9 +539,9 @@ sealed class FitzConnection : IAsyncDisposable
         if (expectedSession.HasValue)
             _ = CaptureTransportSession(expectedSession);
         else
-            await WaitForRequestReadyAsync(ct).ConfigureAwait(false);
+            await WaitForRequestReadyAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
 
-        using var slot = await AcquireRequestSlotAsync(ct).ConfigureAwait(false);
+        using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
         var (requestTransport, session) = CaptureTransportSession(expectedSession);
         var correlationId = NextCorrelationId();
         var frame = EncodeFrame(messageType, payload.Span, flags, correlationId);
@@ -544,7 +599,7 @@ sealed class FitzConnection : IAsyncDisposable
     ) =>
         _ = await SendInSessionAsync(messageType, payload, correlate: false, ct).ConfigureAwait(false);
 
-    internal async ValueTask<CancellationToken> SendInSessionAsync(
+    internal ValueTask<CancellationToken> SendInSessionAsync(
         ushort messageType,
         ReadOnlyMemory<byte> payload,
         bool correlate,
@@ -552,13 +607,54 @@ sealed class FitzConnection : IAsyncDisposable
         CancellationToken? expectedSession = null,
         Action? onWriteAttempt = null
     )
+        => _requestMetrics is { } metrics
+            ? MeasureSendAsync(metrics, messageType, payload, correlate, expectedSession, onWriteAttempt, ct)
+            : ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, ct);
+
+    async ValueTask<CancellationToken> MeasureSendAsync(
+        RequestMetrics metrics,
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        bool correlate,
+        CancellationToken? expectedSession,
+        Action? onWriteAttempt,
+        CancellationToken ct
+    )
+    {
+        var started = metrics.Start();
+
+        try
+        {
+            var session = await ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, ct).ConfigureAwait(false);
+            metrics.Complete(messageType, started, "sent");
+            return session;
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            metrics.CompleteFailure(messageType, started, error);
+            throw;
+        }
+        finally
+        {
+            PublishRequestGate();
+        }
+    }
+
+    async ValueTask<CancellationToken> ExecuteSendAsync(
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        bool correlate,
+        CancellationToken? expectedSession,
+        Action? onWriteAttempt,
+        CancellationToken ct
+    )
     {
         if (expectedSession.HasValue)
             _ = CaptureTransportSession(expectedSession);
         else
-            await WaitForRequestReadyAsync(ct).ConfigureAwait(false);
+            await WaitForRequestReadyAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
 
-        using var slot = await AcquireRequestSlotAsync(ct).ConfigureAwait(false);
+        using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
         var (sendTransport, session) = CaptureTransportSession(expectedSession);
         var correlationId = correlate ? NextCorrelationId() : 0UL;
         var frame = EncodeFrame(messageType, payload.Span, 0, correlationId);
@@ -605,7 +701,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         if (frame.Length > negotiatedLimit)
         {
-            throw new ProtocolException($"Encoded frame length {frame.Length} exceeds configured or negotiated limit {negotiatedLimit}.");
+            throw ProtocolException.BeforeSend($"Encoded frame length {frame.Length} exceeds configured or negotiated limit {negotiatedLimit}.");
         }
 
         return frame;
@@ -819,7 +915,7 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    internal async Task WaitForRequestReadyAsync(CancellationToken ct)
+    async Task WaitForRequestReadyAsync(bool priority, CancellationToken ct)
     {
         if (State == ConnectionState.Authenticated ||
             (_restoreRequestDepth.Value > 0 && State == ConnectionState.Reconnecting))
@@ -827,7 +923,7 @@ sealed class FitzConnection : IAsyncDisposable
             return;
         }
 
-        await WaitUntilReadyAsync(Timeout, ct).ConfigureAwait(false);
+        await WaitUntilReadyAsync(Timeout, priority, ct).ConfigureAwait(false);
         EnsureAuthenticated();
     }
 
@@ -1538,11 +1634,11 @@ sealed class FitzConnection : IAsyncDisposable
         lock (_gate)
         {
             EnsureSessionReady();
-            var transport = EnsureTransport();
+            var transport = Volatile.Read(ref _transport) ?? throw ConnectionException.BeforeSend("No active transport");
             var session = _connectionClosedToken;
 
-            if (expectedSession is { } expected && (expected != session || expected.IsCancellationRequested))
-                throw new ConnectionException("The owning connection session has ended.");
+            if (session.IsCancellationRequested || (expectedSession is { } expected && expected != session))
+                throw ConnectionException.BeforeSend("The owning connection session has ended.");
 
             return (transport, session);
         }
@@ -1551,7 +1647,7 @@ sealed class FitzConnection : IAsyncDisposable
     void EnsureSessionReady()
     {
         if (!IsRequestSessionReady)
-            throw new ConnectionException("The connection session changed while waiting to send.");
+            throw ConnectionException.BeforeSend("The connection session changed while waiting to send.");
     }
 
     bool IsRequestSessionReady => !_closeRequested && (State == ConnectionState.Authenticated ||
@@ -1560,60 +1656,100 @@ sealed class FitzConnection : IAsyncDisposable
     internal bool IsRequestSessionCurrent(CancellationToken session)
     {
         lock (_gate)
+        {
             return IsRequestSessionReady && _transport is not null &&
                 _connectionClosedToken == session && !session.IsCancellationRequested;
+        }
     }
 
     void EnsureAuthenticated()
     {
         if (_closeRequested || State != ConnectionState.Authenticated)
         {
-            throw new ConnectionException($"Cannot use connection while state is {ConnectionTelemetry.Describe(State)}");
+            throw ConnectionException.BeforeSend($"Cannot use connection while state is {ConnectionTelemetry.Describe(State)}");
         }
     }
 
-    RequestGate CreateRequestGate() => new(Math.Max(1, _config.MaxInFlightRequests), _config.ResolvedMaxRequestQueueSize);
+    static bool IsPriorityRequest(ushort type) =>
+        type is MessageTypes.LeaseAcquire or MessageTypes.LeaseRenew or MessageTypes.LeaseRelease;
 
-    /// <summary>
-    /// Acquires an in-flight request slot. Returns a completed <see cref="ValueTask{TResult}"/>
-    /// when the gate is uncontended, which is the common case; the queue-full rejection is thrown
-    /// synchronously by the gate, so no await is needed to observe it.
-    /// </summary>
-    ValueTask<RequestGate.Releaser> AcquireRequestSlotAsync(CancellationToken ct)
+    RequestGate CreateRequestGate() =>
+        new(Math.Max(1, _config.MaxInFlightRequests), _config.ResolvedMaxRequestQueueSize, reservePriority: true);
+
+    async ValueTask<RequestGate.Releaser> AcquireRequestSlotAsync(bool priority, CancellationToken ct)
     {
+        ValueTask<RequestGate.Releaser> pending;
+
         try
         {
-            return _requestGate.AcquireAsync(ct);
+            pending = _requestGate.AcquireAsync(ct, priority);
         }
         catch (RequestQueueFullException)
         {
             _telemetry.RequestQueueFull();
             throw;
         }
+
+        PublishRequestGate();
+
+        if (pending.IsCompletedSuccessfully)
+            return pending.Result;
+
+        var slot = await pending.ConfigureAwait(false);
+        PublishRequestGate();
+        return slot;
     }
 
-    ReadyWaitRegistration? TryAcquireReadyWaitSlot()
+    void PublishRequestGate()
     {
-        if (State == ConnectionState.Authenticated || GetReadyFailure() is not null)
+        if (_requestMetrics is { } metrics)
         {
-            return null;
+            var (inFlight, queued) = _requestGate.Snapshot();
+            metrics.Gate(inFlight, queued);
+        }
+    }
+
+    internal void RecordNotificationDrop(ushort messageType, string reason, long count = 1) =>
+        _requestMetrics?.NotificationDropped(messageType, reason, count);
+
+    void PublishReadyWaiters() => _requestMetrics?.ReadyWaiters(Volatile.Read(ref _readyWaiterCount));
+
+    ReadyWaitRegistration? TryAcquireReadyWaitSlot(bool priority)
+    {
+        lock (_gate)
+        {
+            if (State == ConnectionState.Authenticated || GetReadyFailure() is not null)
+                return null;
+
+            var maximum = _config.ResolvedMaxRequestQueueSize;
+
+            if (_readyWaiterCount < maximum &&
+                (priority || _readyWaiterCount - _priorityReadyWaiterCount < RequestGate.BulkCapacity(maximum)))
+            {
+                _readyWaiterCount++;
+
+                if (priority)
+                    _priorityReadyWaiterCount++;
+
+                return new ReadyWaitRegistration(this, priority);
+            }
         }
 
-        if (_config.ResolvedMaxRequestQueueSize <= 0)
+        _telemetry.RequestQueueFull();
+        throw new RequestQueueFullException("The Fitz connection wait queue is full.");
+    }
+
+    void ReleaseReadyWaitSlot(bool priority)
+    {
+        lock (_gate)
         {
-            throw new RequestQueueFullException("The Fitz connection wait queue is full.");
+            _readyWaiterCount--;
+
+            if (priority)
+                _priorityReadyWaiterCount--;
         }
 
-        var current = Interlocked.Increment(ref _readyWaiterCount);
-
-        if (current > _config.ResolvedMaxRequestQueueSize)
-        {
-            Interlocked.Decrement(ref _readyWaiterCount);
-            throw new RequestQueueFullException("The Fitz connection wait queue is full.");
-        }
-
-
-        return new ReadyWaitRegistration(this);
+        PublishReadyWaiters();
     }
 
     Exception? GetReadyFailure()
@@ -1625,12 +1761,12 @@ sealed class FitzConnection : IAsyncDisposable
 
         if (_authRejected)
         {
-            return new AuthenticationException("Authentication rejected");
+            return AuthenticationException.BeforeSend("Authentication rejected");
         }
 
         if (_closeRequested || State == ConnectionState.Closed)
         {
-            return new ConnectionException("Connection closed");
+            return ConnectionException.BeforeSend("Connection closed");
         }
 
         if (State is ConnectionState.Connecting
@@ -1646,7 +1782,7 @@ sealed class FitzConnection : IAsyncDisposable
             return null;
         }
 
-        return new ConnectionException($"Cannot use connection while state is {ConnectionTelemetry.Describe(State)}");
+        return ConnectionException.BeforeSend($"Cannot use connection while state is {ConnectionTelemetry.Describe(State)}");
     }
 
     bool CanWaitForReconnect()
@@ -1764,25 +1900,14 @@ sealed class FitzConnection : IAsyncDisposable
         return completed;
     }
 
-    sealed class ReadyWaitRegistration : IDisposable
+    sealed class ReadyWaitRegistration(FitzConnection owner, bool priority) : IDisposable
     {
-        readonly FitzConnection _owner;
         bool _disposed;
-
-        internal ReadyWaitRegistration(FitzConnection owner)
-        {
-            _owner = owner;
-        }
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, true))
-            {
-                return;
-            }
-
-            Interlocked.Decrement(ref _owner._readyWaiterCount);
+            if (!Interlocked.Exchange(ref _disposed, true))
+                owner.ReleaseReadyWaitSlot(priority);
         }
     }
-
 }

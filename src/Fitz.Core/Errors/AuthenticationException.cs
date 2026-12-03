@@ -36,4 +36,7 @@ public sealed class AuthenticationException : FitzException
 
     /// <summary>The broker's CONNECT_REJECTED code, when the broker sent one.</summary>
     public ushort? RejectionCode { get; }
+
+    internal static AuthenticationException BeforeSend(string message) =>
+        new(message) { RequestWasNotSent = true };
 }

@@ -1,7 +1,7 @@
 namespace Cntryl.Fitz;
 
 /// <summary>
-/// Reports that the client-side request queue reached <c>ClientConfig.MaxRequestQueueSize</c>.
+/// Reports that the client rejected a request before sending it because its admission queue was full.
 /// </summary>
 public sealed class RequestQueueFullException : FitzException
 {
@@ -10,6 +10,7 @@ public sealed class RequestQueueFullException : FitzException
     public RequestQueueFullException(string message)
         : base(message)
     {
+        RequestWasNotSent = true;
     }
 
     /// <summary>Initializes the exception with a message and underlying cause.</summary>
@@ -18,6 +19,7 @@ public sealed class RequestQueueFullException : FitzException
     public RequestQueueFullException(string message, Exception innerException)
         : base(message, innerException)
     {
+        RequestWasNotSent = true;
     }
 
     /// <summary>Initializes the exception with a default message.</summary>

@@ -43,6 +43,7 @@ public sealed class LeaseException : FitzException
         Code = code;
         Status = status;
         DomainCode = domainCode;
+        IsRegistrationLimit = domainCode == FitzErrorCodes.LeaseSubscriptionLimit;
     }
 
     /// <summary>Initializes the exception with a broker code and underlying cause.</summary>

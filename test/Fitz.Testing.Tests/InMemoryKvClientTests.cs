@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using Cntryl.Fitz.Testing;
 
 namespace Cntryl.Fitz.Testing.Tests;
 

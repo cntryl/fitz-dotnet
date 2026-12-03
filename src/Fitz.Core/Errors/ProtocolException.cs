@@ -40,4 +40,7 @@ public sealed class ProtocolException : FitzException
         : base(message, innerException)
     {
     }
+
+    internal static ProtocolException BeforeSend(string message) =>
+        new(message) { RequestWasNotSent = true };
 }

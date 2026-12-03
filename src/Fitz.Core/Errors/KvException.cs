@@ -43,6 +43,7 @@ public sealed class KvException : FitzException
         Code = code;
         Status = status;
         DomainCode = domainCode;
+        IsRegistrationLimit = domainCode == FitzErrorCodes.KvSubscriptionLimit;
     }
 
     /// <summary>Symbolic error code, or <c>"UNKNOWN"</c> when the broker reported none.</summary>

@@ -351,5 +351,5 @@ sealed class KvClient : IKvClient, IAsyncDisposable
             : null;
     }
 
-    void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), nameof(KvClient));
 }

@@ -1,5 +1,3 @@
-using Cntryl.Fitz;
-
 namespace Cntryl.Fitz.Core.Tests.Unit;
 
 public sealed class RouteValidationTests

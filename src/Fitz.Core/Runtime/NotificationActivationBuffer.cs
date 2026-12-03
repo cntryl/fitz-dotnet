@@ -13,22 +13,23 @@ sealed class NotificationActivationBuffer<TNotification>(int capacity, int maxCo
 
     internal void Begin(string pattern) => _pending.Add(pattern);
 
-    internal void Buffer(DecodedNotification<TNotification> notification)
+    internal long Buffer(DecodedNotification<TNotification> notification)
     {
         if (_failure is not null || _overflowed.Contains(notification.SubscriptionId))
-            return;
+            return 1;
 
         foreach (var pattern in _pending)
         {
             if (RouteValidation.MatchesPattern(notification.Route, pattern))
             {
-                BufferMatching(notification.SubscriptionId, notification.Value);
-                return;
+                return BufferMatching(notification.SubscriptionId, notification.Value);
             }
         }
+
+        return 1;
     }
 
-    void BufferMatching(ulong id, TNotification value)
+    long BufferMatching(ulong id, TNotification value)
     {
         _byId.TryGetValue(id, out var frames);
 
@@ -39,10 +40,10 @@ sealed class NotificationActivationBuffer<TNotification>(int capacity, int maxCo
             else
                 _overflowed.Add(id);
 
-            if (_byId.Remove(id, out var dropped))
-                _count -= dropped.Count;
-
-            return;
+            var dropped = frames?.Count ?? 0;
+            _byId.Remove(id);
+            _count -= dropped;
+            return dropped + 1L;
         }
 
 
@@ -54,6 +55,7 @@ sealed class NotificationActivationBuffer<TNotification>(int capacity, int maxCo
 
         frames.Enqueue(value);
         _count++;
+        return 0;
     }
 
     internal Exception? Take(ulong id, out Queue<TNotification>? frames)
@@ -66,20 +68,20 @@ sealed class NotificationActivationBuffer<TNotification>(int capacity, int maxCo
             : null);
     }
 
-    internal void End(string pattern)
+    internal long End(string pattern)
     {
         _pending.Remove(pattern);
-
-        if (_pending.Count == 0)
-            Clear();
+        return _pending.Count == 0 ? Clear() : 0;
     }
 
-    internal void Clear()
+    internal long Clear()
     {
+        var dropped = _count;
         _pending.Clear();
         _byId.Clear();
         _overflowed.Clear();
         _count = 0;
         _failure = null;
+        return dropped;
     }
 }

@@ -2,7 +2,6 @@ using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Domains.Notice;
-using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;

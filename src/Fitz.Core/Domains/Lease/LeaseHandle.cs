@@ -67,7 +67,8 @@ sealed class LeaseHandle : ILease
             {
                 await SendTokenTtlAsync(MessageTypes.LeaseRenew, ttlSecs, "EXTEND", ct).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is not LeaseException { Status: 1, ErrorEffect: 0 })
+            catch (Exception error) when (error is not LeaseException { Status: 1, ErrorEffect: 0 } &&
+                !FitzRequestOutcome.WasNotSent(error))
             {
                 MarkClosed();
                 throw;

@@ -5,7 +5,6 @@ using Cntryl.Fitz.Domains.Queue;
 using Cntryl.Fitz.Domains.Rpc;
 using Cntryl.Fitz.Domains.Schedule;
 using Cntryl.Fitz.Domains.Stream;
-using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
 
@@ -71,7 +70,8 @@ public sealed class PublicSurfaceTests
 
 
         // Assert
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => kv.BeginAsync("kv://prod/app/data"));
+        var error = await Assert.ThrowsAsync<ObjectDisposedException>(() => kv.BeginAsync("kv://prod/app/data"));
+        Assert.True(FitzRequestOutcome.WasNotSent(error));
         await Assert.ThrowsAsync<ObjectDisposedException>(() => lease.QueryAsync("lease://prod/app/resource"));
         await Assert.ThrowsAsync<ObjectDisposedException>(() => notice.PublishAsync("notice://prod/app/event", ReadOnlyMemory<byte>.Empty));
         await Assert.ThrowsAsync<ObjectDisposedException>(() => queue.EnqueueAsync("queue://prod/app/tasks", ReadOnlyMemory<byte>.Empty));

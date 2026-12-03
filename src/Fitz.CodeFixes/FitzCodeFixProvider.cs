@@ -9,6 +9,7 @@ using Microsoft.CodeAnalysis.Formatting;
 
 namespace Cntryl.Fitz.CodeFixes;
 
+/// <summary>Offers fixes for invalid Fitz addresses and discarded handles.</summary>
 [ExportCodeFixProvider(LanguageNames.CSharp, Name = nameof(FitzCodeFixProvider)), Shared]
 public sealed class FitzCodeFixProvider : CodeFixProvider
 {
@@ -19,14 +20,17 @@ public sealed class FitzCodeFixProvider : CodeFixProvider
     const string RetainHandleKey = "FitzRetainHandle";
     const string AddressSchemeKeyPrefix = "FitzAddressScheme:";
 
+    /// <inheritdoc />
     public override ImmutableArray<string> FixableDiagnosticIds =>
         [InvalidRouteId, InvalidPatternId, DiscardedHandleId];
 
     // Every fix is computed against the original document, so the stock batch fixer would give
     // two discarded handles in one method the same local name. The Fitz provider fixes all the
     // occurrences in a document together instead, so it can hand each one a unique name.
+    /// <inheritdoc />
     public override FixAllProvider GetFixAllProvider() => FitzFixAllProvider.Instance;
 
+    /// <inheritdoc />
     public override async Task RegisterCodeFixesAsync(CodeFixContext context)
     {
         var root = await context.Document.GetSyntaxRootAsync(context.CancellationToken).ConfigureAwait(false);
@@ -244,9 +248,11 @@ public sealed class FitzCodeFixProvider : CodeFixProvider
     {
         internal static readonly FitzFixAllProvider Instance = new();
 
+        /// <inheritdoc />
         public override IEnumerable<FixAllScope> GetSupportedFixAllScopes() =>
             [FixAllScope.Document, FixAllScope.Project, FixAllScope.Solution];
 
+        /// <inheritdoc />
         public override Task<CodeAction?> GetFixAsync(FixAllContext fixAllContext)
         {
             if (fixAllContext is null)

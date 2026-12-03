@@ -191,6 +191,33 @@ public sealed class LeaseScopeTimingTests
     }
 
     [Fact]
+    public async Task ShouldRetryGivenRenewalRejectedBeforeSendWhenTheLeaseHasSlack()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var broker = new FakeLeaseBroker(attempt => attempt == 1
+            ? ValueTask.FromException<ReadOnlyMemory<byte>>(new RequestQueueFullException())
+            : ValueTask.FromResult<ReadOnlyMemory<byte>>(Renewed()));
+        await using var leases = broker.CreateClient(time);
+        var release = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = leases.WithLeaseAsync(Route, Ttl, (_, _) => new ValueTask<int>(release.Task));
+
+        // Act
+        await time.WaitForTimerAsync(RenewalInterval);
+        time.Advance(RenewalInterval);
+        await broker.WaitForRenewalsAsync(1);
+        await time.WaitForTimerAsync(RenewalInterval);
+        time.Advance(RenewalInterval);
+        await broker.WaitForRenewalsAsync(2);
+        release.SetResult(42);
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(42, result);
+        Assert.Equal(1, broker.Releases);
+    }
+
+    [Fact]
     public async Task ShouldLoseLeaseAndCancelCallbackGivenRejectionWithoutSlackWhenRenewing()
     {
         // Arrange

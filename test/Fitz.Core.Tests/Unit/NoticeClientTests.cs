@@ -1,6 +1,5 @@
 using Cntryl.Fitz.Domains.Notice;
 using Cntryl.Fitz.Protocol;
-using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
 

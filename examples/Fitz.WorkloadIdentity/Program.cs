@@ -4,7 +4,6 @@ using Amazon.SecurityToken;
 using Azure.Core;
 using Azure.Identity;
 using Cntryl.Fitz;
-using Cntryl.Fitz.Observability;
 using Fitz.WorkloadIdentity;
 using AwsClientException = Amazon.Runtime.AmazonClientException;
 using AwsServiceException = Amazon.Runtime.AmazonServiceException;

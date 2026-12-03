@@ -43,6 +43,7 @@ public sealed class NoticeException : FitzException
         Code = code;
         Status = status;
         DomainCode = domainCode;
+        IsRegistrationLimit = domainCode == FitzErrorCodes.NoticeSubscriptionLimit;
     }
 
     /// <summary>Symbolic error code, or <c>"UNKNOWN"</c> when the broker reported none.</summary>

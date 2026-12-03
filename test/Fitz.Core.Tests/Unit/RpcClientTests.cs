@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using Cntryl.Fitz.Domains.Rpc;
 using Cntryl.Fitz.Protocol;
 

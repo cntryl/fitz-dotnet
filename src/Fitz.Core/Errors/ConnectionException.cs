@@ -24,4 +24,7 @@ public sealed class ConnectionException : FitzException
     public ConnectionException()
     {
     }
+
+    internal static ConnectionException BeforeSend(string message) =>
+        new(message) { RequestWasNotSent = true };
 }

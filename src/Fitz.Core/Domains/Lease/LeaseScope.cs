@@ -161,11 +161,11 @@ static class LeaseScope
                 await RenewAsync(lease, ttl, schedule.Budget, time, lifecycle.Token).ConfigureAwait(false);
                 lastRenewal = lastAttempt;
             }
-            catch (LeaseException error) when (IsDefiniteRenewalRejection(error) &&
+            catch (Exception error) when (IsDefiniteRenewalRejection(error) &&
                 schedule.CanRetry(time.GetElapsedTime(lastRenewal)))
             {
-                // The broker did not apply the renewal and the lease still has slack: the handle
-                // remains valid, so try again on the next interval.
+                // The renewal was rejected before application and the lease still has slack.
+                // Try again on the next interval.
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
@@ -232,8 +232,9 @@ static class LeaseScope
     }
 
     // A rejection the broker reports as not applied and retryable leaves the handle open.
-    static bool IsDefiniteRenewalRejection(LeaseException error) =>
-        error is { Status: 1, ErrorEffect: 0 } && Retryability.IsRetryable(error);
+    static bool IsDefiniteRenewalRejection(Exception error) =>
+        error is RequestQueueFullException ||
+        error is LeaseException { Status: 1, ErrorEffect: 0 } && Retryability.IsRetryable(error);
 
     /// <summary>
     /// Cancels a callback's token from the thread pool when the connection drops, so a callback

@@ -1,5 +1,4 @@
 using BenchmarkDotNet.Attributes;
-using BenchmarkDotNet.Jobs;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Benchmarks;

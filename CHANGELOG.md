@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Reserve connection admission capacity for lease acquire, renew, and release. Managed leases
+  retry local queue rejections while their renewal window still allows another attempt.
+- Expose confirmed pre-send request failures through `FitzRequestOutcome.WasNotSent`.
+- Classify broker registration limits across all subscription and worker domains.
+- Report operation outcomes, request duration, admission depth, and subscription delivery to
+  the optional `IFitzMeter` hook.
+
 ## 4.5.3
 
 - Add messaging tracing spans for queue, notice, and schedule operations.

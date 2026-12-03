@@ -1,8 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
-using Cntryl.Fitz.Analyzers;
 using Cntryl.Fitz.CodeFixes;
-using Cntryl.Fitz.Domains.Lease;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CodeFixes;
 using Microsoft.CodeAnalysis.CSharp;

@@ -2,6 +2,8 @@
   <Import Project="../Directory.Build.props" />
 
   <PropertyGroup>
+    <!-- Roslyn needs XML documentation mode for IDE0005; these projects expose no SDK API. -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
     <TargetFramework>net11.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <!-- Keep existing default-token and explicit-cancellation scenarios independent of the runner token. -->

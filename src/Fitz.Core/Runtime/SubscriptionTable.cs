@@ -352,7 +352,9 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                     // independently while the operation still owns the response and any cleanup.
                     if (activation.Task.IsCompletedSuccessfully && group!.SubscriptionId.HasValue &&
                         group.Failure is null && group.Contains(handleId))
+                    {
                         return;
+                    }
 
                     group!.Remove(handleId, out _);
 
@@ -386,6 +388,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     {
         Exception? failure = null;
         var started = false;
+        var activationDrops = 0L;
+        var deliveryDrops = 0L;
         using var admission = CancellationTokenSource.CreateLinkedTokenSource(_closingToken);
 
         try
@@ -433,21 +437,24 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
                     if (error is not null)
                     {
+                        activationDrops += frames?.Count ?? 0;
+
                         foreach (var handle in handles)
                             _ = handle.FailAsync(error);
                     }
                     else if (frames is not null)
                     {
                         foreach (var frame in frames)
-                            Deliver(handles, frame);
+                            deliveryDrops += Deliver(handles, frame);
                     }
 
 
-                    _activationBuffer.End(pattern);
+                    activationDrops += _activationBuffer.End(pattern);
                     FinishChange(group, change, error: null);
                     return;
                 }
 
+                activationDrops += frames?.Count ?? 0;
                 // A reply can arrive after all callers canceled. Keep the removal in this
                 // selector's change so a new caller cannot acquire the ID being withdrawn.
             }
@@ -470,12 +477,15 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 if (!change.Task.IsCompleted)
                 {
                     if (started)
-                        _activationBuffer.End(pattern);
+                        activationDrops += _activationBuffer.End(pattern);
 
                     RemoveGroup(pattern, group);
                     FinishChange(group, change, group.Failure ?? failure);
                 }
             }
+
+            RecordNotificationDrop("activation", activationDrops);
+            RecordNotificationDrop("local_delivery", deliveryDrops);
         }
     }
 
@@ -633,6 +643,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     void Fail(Exception error, CancellationToken session)
     {
         SubscriptionRegistration<TNotification>[] handles;
+        long dropped;
         lock (_gate)
         {
             if (CurrentSession().Closed != session)
@@ -644,9 +655,11 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 group.Failure = error;
 
             _deliveryFailure = (session, error);
-            _activationBuffer.Clear();
+            dropped = _activationBuffer.Clear();
             handles = DetachAllUnsafe();
         }
+
+        RecordNotificationDrop("activation", dropped);
 
         foreach (var handle in handles)
             _ = handle.FailAsync(error);
@@ -683,7 +696,9 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             {
                 if (_byPattern.TryGetValue(pattern, out var group) &&
                     group.Remove(handleId, out removed) && group.Count == 0 && group.Change is null)
+                {
                     RemoveGroup(pattern, group);
+                }
             }
             removed?.Dispose();
         }
@@ -708,11 +723,17 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                         return;
 
                     if (_paused is { } paused)
+                    {
                         wait = paused.Task;
+                    }
                     else if (group.Change is { } change)
+                    {
                         wait = change.Task;
+                    }
                     else if (group.Count > 1)
+                    {
                         group.Remove(handleId, out detached);
+                    }
                     else if (session.IsCurrent)
                     {
                         ConfigureWireGate(session);
@@ -904,7 +925,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         {
             if (_decode(payload) is not { } result)
             {
-                FitzDiagnostics.RecordDroppedNotification(_domain, "malformed");
+                RecordMalformedNotification();
                 return;
             }
 
@@ -912,37 +933,61 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         }
         catch (FitzException)
         {
-            FitzDiagnostics.RecordDroppedNotification(_domain, "malformed");
+            RecordMalformedNotification();
             return;
         }
 
 
-        SubscriptionRegistration<TNotification>[] registrations;
+        SubscriptionRegistration<TNotification>[]? registrations = null;
+        var dropReason = "activation";
+        var dropped = 0L;
         lock (_gate)
         {
             // Check at the lookup, under the same lock that publishes the replacement IDs.
             if (session is { IsCurrent: false })
             {
-                return;
+                dropReason = "session_ended";
+                dropped = 1;
             }
-
-            if (!_byId.TryGetValue(decoded.SubscriptionId, out var group))
+            else if (_byId.TryGetValue(decoded.SubscriptionId, out var group))
             {
-                _activationBuffer.Buffer(decoded);
-                return;
+                registrations = group.Snapshot;
             }
-
-            registrations = group.Snapshot;
+            else
+            {
+                dropped = _activationBuffer.Buffer(decoded);
+            }
         }
-        Deliver(registrations, decoded.Value);
+
+        if (registrations is null)
+            RecordNotificationDrop(dropReason, dropped);
+        else
+            RecordNotificationDrop("local_delivery", Deliver(registrations, decoded.Value));
     }
 
-    static void Deliver(SubscriptionRegistration<TNotification>[] registrations, TNotification value)
+    void RecordMalformedNotification()
     {
+        FitzDiagnostics.RecordDroppedNotification(_domain, "malformed");
+        RecordNotificationDrop("malformed", 1);
+    }
+
+    void RecordNotificationDrop(string reason, long count)
+    {
+        if (count > 0)
+            _connection?.RecordNotificationDrop(_notifyMessageType, reason, count);
+    }
+
+    static int Deliver(SubscriptionRegistration<TNotification>[] registrations, TNotification value)
+    {
+        var dropped = 0;
+
         foreach (var registration in registrations)
         {
             if (registration.IsDisposed)
+            {
+                dropped++;
                 continue;
+            }
 
             try
             {
@@ -951,12 +996,18 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             catch (FitzException error)
             {
                 _ = registration.FailAsync(error);
+                dropped++;
                 continue;
             }
 
             if (!registration.Channel.Writer.TryWrite(value))
+            {
                 _ = registration.FailOverflowAsync();
+                dropped++;
+            }
         }
+
+        return dropped;
     }
 
     void EnsureNotificationHandlerRegistered()

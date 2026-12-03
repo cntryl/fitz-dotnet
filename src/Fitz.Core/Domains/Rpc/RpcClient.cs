@@ -681,7 +681,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         _workers?.Dispose();
     }
 
-    void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), nameof(RpcClient));
 
     readonly struct CallDeadline : IDisposable
     {

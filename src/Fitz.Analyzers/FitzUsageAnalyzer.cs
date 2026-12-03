@@ -5,12 +5,15 @@ using Microsoft.CodeAnalysis.Operations;
 
 namespace Cntryl.Fitz.Analyzers;
 
+/// <summary>Checks Fitz addresses and handle usage at compile time.</summary>
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
 {
+    /// <inheritdoc />
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>
         [FitzDiagnostics.InvalidRoute, FitzDiagnostics.InvalidPattern, FitzDiagnostics.DiscardedHandle, FitzDiagnostics.InvalidArgument];
 
+    /// <inheritdoc />
     public override void Initialize(AnalysisContext context)
     {
         if (context is null)

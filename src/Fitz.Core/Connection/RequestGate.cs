@@ -1,23 +1,25 @@
-using System.Collections.Generic;
-
 namespace Cntryl.Fitz.Connection;
 
 sealed class RequestGate
 {
     readonly Lock _gate = new();
     readonly LinkedList<RequestWaiter> _waiters = new();
+    readonly LinkedList<RequestWaiter> _priorityWaiters = new();
     int _maxConcurrency;
     readonly int _maxQueueSize;
+    readonly bool _reservePriority;
     int _activeCount;
+    int _activePriority;
     bool _closed;
 
-    internal RequestGate(int maxConcurrency, int maxQueueSize)
+    internal RequestGate(int maxConcurrency, int maxQueueSize, bool reservePriority = false)
     {
         _maxConcurrency = Math.Max(1, maxConcurrency);
         _maxQueueSize = Math.Max(0, maxQueueSize);
+        _reservePriority = reservePriority;
     }
 
-    internal ValueTask<Releaser> AcquireAsync(CancellationToken ct)
+    internal ValueTask<Releaser> AcquireAsync(CancellationToken ct, bool priority = false)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -25,21 +27,23 @@ sealed class RequestGate
         {
             if (_closed)
             {
-                throw new ConnectionException("Connection closed");
+                throw ConnectionException.BeforeSend("Connection closed");
             }
 
-            if (_activeCount < _maxConcurrency)
+            if (HasCapacity(priority))
             {
-                // Uncontended: complete synchronously rather than allocating a Task per request.
-                _activeCount++;
-                return new ValueTask<Releaser>(new Releaser(this));
+                return new ValueTask<Releaser>(TakeSlot(priority));
             }
 
-            if (_waiters.Count >= _maxQueueSize)
+            if (_waiters.Count + _priorityWaiters.Count >= _maxQueueSize ||
+                (_reservePriority && !priority && _waiters.Count >= BulkCapacity(_maxQueueSize)))
+            {
                 throw new RequestQueueFullException();
+            }
 
-            var waiter = new RequestWaiter(this);
-            _waiters.AddLast(waiter.Node);
+            var waiter = new RequestWaiter(this, priority);
+            var queue = priority ? _priorityWaiters : _waiters;
+            queue.AddLast(waiter.Node);
             waiter.RegisterCancellation(ct);
             return new ValueTask<Releaser>(waiter.Task);
         }
@@ -53,17 +57,15 @@ sealed class RequestGate
         {
             _maxConcurrency = maxConcurrency;
 
-            while (!_closed && _activeCount < _maxConcurrency && _waiters.First is { } first)
+            while (TakeNextWaiter() is { } waiter)
             {
-                _waiters.RemoveFirst();
-                _activeCount++;
-                granted.Add(first.Value);
+                granted.Add(waiter);
             }
         }
 
         foreach (var waiter in granted)
         {
-            waiter.Grant(new Releaser(this));
+            waiter.Grant();
         }
     }
 
@@ -78,48 +80,74 @@ sealed class RequestGate
             }
 
             _closed = true;
-            waiters = [.. _waiters];
+            waiters = [.. _priorityWaiters, .. _waiters];
+            _priorityWaiters.Clear();
             _waiters.Clear();
         }
 
         foreach (var waiter in waiters)
         {
-            waiter.Fail(new ConnectionException("Connection closed"));
+            waiter.Fail(ConnectionException.BeforeSend("Connection closed"));
         }
     }
 
-    void Release()
+    internal (int InFlight, int Queued) Snapshot()
     {
-        RequestWaiter? granted = null;
-
         lock (_gate)
         {
-            if (_activeCount > 0)
-            {
-                _activeCount--;
-            }
-
-            if (!_closed && _activeCount < _maxConcurrency && _waiters.First is { } first)
-            {
-                _waiters.RemoveFirst();
-                _activeCount++;
-                granted = first.Value;
-            }
+            return (_activeCount, _waiters.Count + _priorityWaiters.Count);
         }
-
-        granted?.Grant(new Releaser(this));
     }
 
-    internal readonly struct Releaser : IDisposable
-    {
-        readonly RequestGate? _owner;
+    internal static int BulkCapacity(int total) => Math.Max(1, total - 1);
 
-        internal Releaser(RequestGate owner)
+    bool HasCapacity(bool priority) => _activeCount < _maxConcurrency &&
+        (priority || !_reservePriority || _activeCount - _activePriority < BulkCapacity(_maxConcurrency));
+
+    Releaser TakeSlot(bool priority)
+    {
+        _activeCount++;
+
+        if (priority)
+            _activePriority++;
+
+        return new Releaser(this, priority);
+    }
+
+    RequestWaiter? TakeNextWaiter()
+    {
+        if (_closed || _activeCount >= _maxConcurrency)
+            return null;
+
+        var queue = _priorityWaiters.Count > 0 ? _priorityWaiters : _waiters;
+
+        if (queue.First is not { } first || !HasCapacity(first.Value.Priority))
+            return null;
+
+        queue.RemoveFirst();
+        first.Value.Slot = TakeSlot(first.Value.Priority);
+        return first.Value;
+    }
+
+    void Release(bool priority)
+    {
+        RequestWaiter? granted;
+        lock (_gate)
         {
-            _owner = owner;
+            _activeCount--;
+
+            if (priority)
+                _activePriority--;
+
+            granted = TakeNextWaiter();
         }
 
-        public void Dispose() => _owner?.Release();
+        granted?.Grant();
+    }
+
+    internal readonly struct Releaser(RequestGate owner, bool priority) : IDisposable
+    {
+        public void Dispose() => owner?.Release(priority);
     }
 
     void Cancel(RequestWaiter waiter, CancellationToken ct)
@@ -127,10 +155,10 @@ sealed class RequestGate
         lock (_gate)
         {
             // Removing the node claims completion. A release or Close may already own it.
-            if (waiter.Node.List is null)
+            if (waiter.Node.List is not { } queue)
                 return;
 
-            _waiters.Remove(waiter.Node);
+            queue.Remove(waiter.Node);
         }
 
         waiter.Cancel(ct);
@@ -142,12 +170,15 @@ sealed class RequestGate
         readonly TaskCompletionSource<Releaser> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CancellationTokenRegistration _registration;
 
-        internal RequestWaiter(RequestGate owner)
+        internal RequestWaiter(RequestGate owner, bool priority)
         {
             _owner = owner;
+            Priority = priority;
             Node = new LinkedListNode<RequestWaiter>(this);
         }
 
+        internal bool Priority { get; }
+        internal Releaser Slot { get; set; }
         internal LinkedListNode<RequestWaiter> Node { get; }
         internal Task<Releaser> Task => _completion.Task;
 
@@ -160,10 +191,10 @@ sealed class RequestGate
             }, this);
         }
 
-        internal void Grant(Releaser releaser)
+        internal void Grant()
         {
             _registration.Dispose();
-            _completion.SetResult(releaser);
+            _completion.SetResult(Slot);
         }
 
         internal void Fail(Exception exception)

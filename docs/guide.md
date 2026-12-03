@@ -154,9 +154,11 @@ disable it and decide yourself:
 if (Retryability.IsRetryable(ex)) { /* your own policy */ }
 ```
 
-`RequestQueueFullException` means the client, not the broker, shed the request:
-`MaxInFlightRequests` and `MaxRequestQueueSize` bound how much work can be outstanding. Treat
-it as backpressure and slow down.
+A `RequestQueueFullException` means the request never reached the broker. Treat it as local
+backpressure and slow down. Use `FitzRequestOutcome.WasNotSent(error)` for any confirmed
+pre-send failure, including a connection that closed before transmission or a disposed client.
+A false result leaves the transmission outcome open. After a write begins, losing the
+connection or timing out can leave the application outcome unknown.
 
 ## Subscriptions
 
@@ -183,6 +185,12 @@ Notifications received while a subscription is being activated are buffered up t
 all active subscription handles fault with `SubscriptionBackpressureException` and the
 connection is reset. Create new subscriptions after this terminal delivery failure;
 reconnection cannot recover notifications that were lost.
+
+When the broker refuses a registration, check `FitzException.IsRegistrationLimit` on the
+existing domain exception. Its `DomainCode` identifies the domain's limit error. The broker
+can use the same code for multiple quotas, such as Stream's count and byte budgets. Free
+registrations or revise your subscription strategy before retrying. See the
+[broker resource limits](https://github.com/cntryl/fitz/blob/main/docs/operations/resource-limits.md).
 
 `subscription.Completion` completes when the subscription ends, and faults with the reason if
 it ended abnormally. Await it if you need to observe that.
@@ -447,6 +455,14 @@ The callback token is cancelled the moment the client observes a disconnect or a
 of lease ownership — honour it promptly. `authority.FencingToken` is the monotonic token from
 the successful acquire; pass it to any downstream system that needs to reject a stale holder.
 
+Lease acquire, renew, and release take priority over other operations waiting on the same
+connection. The SDK reserves one active slot and one waiting slot when the respective limit
+is greater than one. A single-slot configuration can prioritize queued lease operations when
+space is available, and an active write runs to completion. WebSocket heartbeats and TCP
+keepalive use the transport directly. A local queue rejection does not invalidate a lease
+handle. Managed leases retry a rejected renewal during the callback when enough time remains
+for another full attempt.
+
 Implementing `ILeaseClient` yourself (a test double, say) means writing the two
 authority-aware `WithLeaseAsync` overloads; the cancellation-only pair is supplied by the
 interface and discards the fence. No member throws `NotSupportedException`.
@@ -541,6 +557,23 @@ new ClientConfig(url)
 Lifecycle events cover connect, authentication rejection, connection loss, reconnect, retry,
 timeout, and queue saturation. Instrumentation is guarded, so a throwing logger cannot corrupt
 connection state. The client also emits standard `System.Diagnostics` activities.
+
+`IFitzMeter` receives the following measurements.
+
+| Instrument | Measurement |
+| --- | --- |
+| `fitz.request.count` | Completed wire attempts, including rejection before send. |
+| `fitz.request.duration` | Seconds per wire attempt, including admission and the response wait when applicable. |
+| `fitz.request_gate.in_flight` and `fitz.request_gate.queued` | Active and queued request counts sampled at admission and completion. |
+| `fitz.request_gate.waiting_for_connection` | Waiters held before the connection is ready. |
+| `fitz.request_gate.full` | Requests shed by either connection admission queue. |
+| `fitz.subscription.notification.received` | Subscription notification frames received from the broker. |
+| `fitz.subscription.notification.dropped` | Frames discarded during dispatch or activation, and failed local deliveries. One frame can fan out to several handles. |
+
+Request and notification attributes use fixed `domain`, `operation`, and `outcome` values.
+Correlated attempts report the broker's response status. One-way and streaming RPC sends report
+`sent` after their outbound write. The latter measurement covers dispatch time through the
+write and each retry counts as its own attempt. Routes and payloads are excluded from attributes.
 
 Subscribe the `Cntryl.Fitz` activity source and meter from your OpenTelemetry providers:
 

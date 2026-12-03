@@ -1,5 +1,4 @@
 using System.Text;
-using Cntryl.Fitz.Observability;
 
 namespace Cntryl.Fitz.Core.Tests.Integration;
 
