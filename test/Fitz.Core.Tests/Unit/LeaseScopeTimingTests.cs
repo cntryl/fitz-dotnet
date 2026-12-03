@@ -11,6 +11,93 @@ public sealed class LeaseScopeTimingTests
     static readonly TimeSpan RenewalBudget = TimeSpan.FromSeconds(5);
 
     [Fact]
+    public async Task ShouldConfirmOwnershipBeforeCallbackGivenDelayedAcquireAcknowledgement()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var grant = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renewal = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renewing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var broker = new FakeLeaseBroker(_ =>
+            {
+                renewing.SetResult();
+                return new ValueTask<ReadOnlyMemory<byte>>(renewal.Task);
+            }, acquire: _ => new ValueTask<ReadOnlyMemory<byte>>(grant.Task));
+        await using var leases = broker.CreateClient(time);
+        var callback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = leases.WithLeaseAsync(Route, Ttl, _ =>
+        {
+            callback.SetResult();
+            return ValueTask.FromResult(42);
+        });
+
+        // Act
+        time.Advance(TimeSpan.FromSeconds(28));
+        grant.SetResult(Acquired(77));
+        var attemptedRenewal = await Task.WhenAny(callback.Task, renewing.Task).WaitAsync(TimeSpan.FromSeconds(5));
+        var callbackRanWithoutRenewing = attemptedRenewal == callback.Task;
+        renewal.SetResult(Renewed());
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.False(callbackRanWithoutRenewing);
+        Assert.Equal(42, result);
+        Assert.Equal(1, broker.Renewals);
+    }
+
+    [Fact]
+    public async Task ShouldSkipCallbackGivenStaleGrantCannotBeRenewed()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var grant = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var broker = new FakeLeaseBroker(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(DefiniteRejection()),
+            acquire: _ => new ValueTask<ReadOnlyMemory<byte>>(grant.Task));
+        await using var leases = broker.CreateClient(time);
+        var invoked = false;
+        var pending = leases.WithLeaseAsync(Route, Ttl, _ =>
+        {
+            invoked = true;
+            return ValueTask.FromResult(42);
+        });
+
+        // Act
+        time.Advance(Ttl);
+        grant.SetResult(Acquired(77));
+        var failure = await Record.ExceptionAsync(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Assert
+        Assert.Equal("LEASE_LOST", Assert.IsType<LeaseException>(failure).Code);
+        Assert.False(invoked);
+    }
+
+    [Fact]
+    public async Task ShouldScheduleFirstRenewalFromAcquireRequestGivenGrantArrivesBeforeItIsDue()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var grant = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var broker = new FakeLeaseBroker(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(Renewed()),
+            acquire: _ => new ValueTask<ReadOnlyMemory<byte>>(grant.Task));
+        await using var leases = broker.CreateClient(time);
+        var pending = leases.WithLeaseAsync(Route, Ttl, _ => new ValueTask<int>(release.Task));
+        var grantDelay = TimeSpan.FromSeconds(4);
+        time.Advance(grantDelay);
+        grant.SetResult(Acquired(77));
+
+        // Act
+        await time.WaitForTimerAsync(RenewalInterval - grantDelay);
+        time.Advance(RenewalInterval - grantDelay);
+        await broker.WaitForRenewalsAsync(1);
+        release.SetResult(42);
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(1, broker.Renewals);
+    }
+
+    [Fact]
     public async Task ShouldRenewGivenSynchronousWorkWhenCallbackHasNotYielded()
     {
         // Arrange
@@ -197,7 +284,10 @@ public sealed class LeaseScopeTimingTests
         return writer.Build();
     }
 
-    sealed class FakeLeaseBroker(Func<int, ValueTask<ReadOnlyMemory<byte>>> renew, bool honorCancellation = false)
+    sealed class FakeLeaseBroker(
+        Func<int, ValueTask<ReadOnlyMemory<byte>>> renew,
+        bool honorCancellation = false,
+        Func<CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? acquire = null)
     {
         int _renewals;
         int _releases;
@@ -221,7 +311,7 @@ public sealed class LeaseScopeTimingTests
             switch (messageType)
             {
                 case MessageTypes.LeaseAcquire:
-                    return Acquired(77);
+                    return acquire is null ? Acquired(77) : await acquire(ct);
                 case MessageTypes.LeaseRenew:
                     var attempt = Interlocked.Increment(ref _renewals);
                     return honorCancellation
