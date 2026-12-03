@@ -2,7 +2,10 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using Amazon.SecurityToken.Model;
+using Azure.Core;
 using Cntryl.Fitz.Protocol;
+using Fitz.WorkloadIdentity;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -12,8 +15,10 @@ namespace Cntryl.Fitz.Core.Tests.Unit;
 
 public sealed class WorkloadIdentityTests
 {
-    [Fact]
-    public async Task ShouldSendFreshTokenGivenRotatingProviderWhenTcpReconnects()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldSendFreshTokenGivenRotatingProviderWhenTcpReconnects(bool azure)
     {
         // Arrange
         using var deadline = StartDeadline();
@@ -28,7 +33,7 @@ public sealed class WorkloadIdentityTests
 
         try
         {
-            tokens = await ConnectTwiceAsync(endpoint, broker, deadline.Token);
+            tokens = await ConnectTwiceAsync(endpoint, broker, azure, deadline.Token);
         }
         finally
         {
@@ -48,8 +53,10 @@ public sealed class WorkloadIdentityTests
         Assert.Equal(["initial-token", "rotated-token"], tokens);
     }
 
-    [Fact]
-    public async Task ShouldSendFreshTokenGivenRotatingProviderWhenWebSocketReconnects()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldSendFreshTokenGivenRotatingProviderWhenWebSocketReconnects(bool azure)
     {
         // Arrange
         using var deadline = StartDeadline();
@@ -68,7 +75,7 @@ public sealed class WorkloadIdentityTests
 
         try
         {
-            tokens = await ConnectTwiceAsync(endpoint, broker, deadline.Token);
+            tokens = await ConnectTwiceAsync(endpoint, broker, azure, deadline.Token);
         }
         finally
         {
@@ -177,6 +184,57 @@ public sealed class WorkloadIdentityTests
         Assert.Empty(failed.SentFrames);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldRejectAcquisitionGivenNearExpiryProviderToken(bool azure)
+    {
+        // Arrange
+        var expires = DateTimeOffset.UtcNow.AddSeconds(10);
+        var ct = TestContext.Current.CancellationToken;
+
+        // Act
+        var pending = azure
+            ? WorkloadTokens.GetAzureTokenAsync((_, _) => ValueTask.FromResult(new AccessToken("near-expiry", expires)),
+                new TokenRequestContext(["api://fitz/.default"]), ct)
+            : WorkloadTokens.GetAwsTokenAsync((_, _) => Task.FromResult(new GetWebIdentityTokenResponse
+            {
+                WebIdentityToken = "near-expiry",
+                Expiration = expires.UtcDateTime,
+            }), "https://fitz.example.com/worker", ct);
+
+        // Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await pending.ConfigureAwait(false));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldPassCanceledTokenGivenCanceledConnectionAttempt(bool azure)
+    {
+        // Arrange
+        using var attempt = new CancellationTokenSource();
+        await attempt.CancelAsync();
+        CancellationToken observed = default;
+
+        // Act
+        var pending = azure
+            ? WorkloadTokens.GetAzureTokenAsync((_, ct) =>
+            {
+                observed = ct;
+                return ValueTask.FromCanceled<AccessToken>(ct);
+            }, new TokenRequestContext(["api://fitz/.default"]), attempt.Token)
+            : WorkloadTokens.GetAwsTokenAsync((_, ct) =>
+            {
+                observed = ct;
+                return Task.FromCanceled<GetWebIdentityTokenResponse>(ct);
+            }, "https://fitz.example.com/worker", attempt.Token);
+
+        // Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pending.ConfigureAwait(false));
+        Assert.Equal(attempt.Token, observed);
+    }
+
     static CancellationTokenSource StartDeadline()
     {
         var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -184,18 +242,20 @@ public sealed class WorkloadIdentityTests
         return deadline;
     }
 
-    static async Task<string[]> ConnectTwiceAsync(Uri endpoint, TokenBroker broker, CancellationToken ct)
+    static async Task<string[]> ConnectTwiceAsync(Uri endpoint, TokenBroker broker, bool azure, CancellationToken ct)
     {
+        const string audience = "https://fitz.example.com/worker";
+        const string scope = "api://fitz/.default";
         var calls = 0;
+        var expires = DateTimeOffset.UtcNow.AddMinutes(5);
+        var context = new TokenRequestContext([scope]);
         await using var client = new FitzClient(new ClientConfig(endpoint)
         {
             Reconnect = new ReconnectOptions(true, MaxAttempts: 1, Backoff: TimeSpan.Zero, MaxBackoff: TimeSpan.Zero),
             Heartbeat = new HeartbeatOptions(Enabled: false),
-            TokenProvider = token =>
-            {
-                token.ThrowIfCancellationRequested();
-                return ValueTask.FromResult(Interlocked.Increment(ref calls) == 1 ? "initial-token" : "rotated-token");
-            },
+            TokenProvider = token => azure
+                ? WorkloadTokens.GetAzureTokenAsync(GetEntra, context, token)
+                : WorkloadTokens.GetAwsTokenAsync(GetSts, audience, token),
         });
         await client.ConnectAsync(ct);
         broker.DropFirst.TrySetResult();
@@ -204,6 +264,30 @@ public sealed class WorkloadIdentityTests
         await client.ConnectAsync(ct);
         Assert.Equal(2, Volatile.Read(ref calls));
         return [first, second];
+
+        string NextToken(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return Interlocked.Increment(ref calls) == 1 ? "initial-token" : "rotated-token";
+        }
+
+        Task<GetWebIdentityTokenResponse> GetSts(GetWebIdentityTokenRequest request, CancellationToken token)
+        {
+            Assert.Equal([audience], request.Audience);
+            Assert.Equal("RS256", request.SigningAlgorithm);
+            Assert.Equal(300, request.DurationSeconds);
+            return Task.FromResult(new GetWebIdentityTokenResponse
+            {
+                WebIdentityToken = NextToken(token),
+                Expiration = expires.UtcDateTime,
+            });
+        }
+
+        ValueTask<AccessToken> GetEntra(TokenRequestContext request, CancellationToken token)
+        {
+            Assert.Equal([scope], request.Scopes);
+            return ValueTask.FromResult(new AccessToken(NextToken(token), expires));
+        }
     }
 
     sealed class TokenBroker

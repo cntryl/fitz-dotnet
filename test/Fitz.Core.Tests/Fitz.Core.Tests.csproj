@@ -19,6 +19,7 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../../examples/Fitz.WorkloadIdentity/Fitz.WorkloadIdentity.csproj" />
     <ProjectReference Include="..\..\src\Fitz.Core\Fitz.Core.csproj" />
     <ProjectReference Include="..\..\src\Fitz.Abstractions\Fitz.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Fitz.DependencyInjection\Fitz.DependencyInjection.csproj" />
