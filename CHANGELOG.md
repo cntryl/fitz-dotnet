@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.6.0
 
 - Reserve connection admission capacity for lease acquire, renew, and release. Managed leases
   retry local queue rejections while their renewal window still allows another attempt.
@@ -8,6 +8,10 @@
 - Classify broker registration limits across all subscription and worker domains.
 - Report operation outcomes, request duration, admission depth, and subscription delivery to
   the optional `IFitzMeter` hook.
+- Account for time spent awaiting a lease grant before starting the managed callback and
+  scheduling renewals.
+- Reuse an authenticated session when an explicit connection attempt races with automatic
+  reconnect.
 
 ## 4.5.3
 
