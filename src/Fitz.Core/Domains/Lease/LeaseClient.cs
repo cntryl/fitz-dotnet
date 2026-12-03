@@ -229,8 +229,9 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         var waitSeconds = options?.WaitForAvailability == true
             ? ToWaitSeconds(options.Wait, nameof(LeaseExecutionOptions.Wait))
             : 0;
+        var requestedAt = _time.GetTimestamp();
         var lease = await AcquireLeaseAsync(route, ttlSecs, waitSeconds, ct).ConfigureAwait(false);
-        return await LeaseScope.RunAsync(lease, ttl, callback, _time, ct).ConfigureAwait(false);
+        return await LeaseScope.RunAsync(lease, ttl, requestedAt, callback, _time, ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />

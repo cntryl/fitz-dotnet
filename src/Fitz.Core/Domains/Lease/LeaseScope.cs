@@ -18,6 +18,7 @@ static class LeaseScope
     /// <typeparam name="T">The callback's result type.</typeparam>
     /// <param name="lease">A freshly acquired lease, owned by the scope from here on.</param>
     /// <param name="ttl">The lease term each renewal requests.</param>
+    /// <param name="requestedAt">The local timestamp taken before requesting the grant.</param>
     /// <param name="callback">The work to run while the lease is held.</param>
     /// <param name="time">The clock that schedules renewals and bounds each renewal and the release.</param>
     /// <param name="ct">The caller's cancellation token.</param>
@@ -25,19 +26,44 @@ static class LeaseScope
     internal static async Task<T> RunAsync<T>(
         LeaseHandle lease,
         TimeSpan ttl,
+        long requestedAt,
         Func<LeaseAuthority, CancellationToken, ValueTask<T>> callback,
         TimeProvider time,
         CancellationToken ct
     )
     {
         await using var leaseScope = lease.ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        var schedule = LeaseRenewalSchedule.For(ttl);
+
+        // Fitz starts the term at the broker before the acknowledgement reaches this process.
+        // If the first renewal is already due, confirm ownership before exposing the authority.
+        if (time.GetElapsedTime(requestedAt) >= schedule.Interval)
+        {
+            requestedAt = time.GetTimestamp();
+
+            try
+            {
+                await RenewAsync(lease, ttl, schedule.Budget, time, ct).ConfigureAwait(false);
+            }
+            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+            {
+                lease.Invalidate();
+                ct.ThrowIfCancellationRequested();
+                throw LeaseLost(error);
+            }
+        }
+
         using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        return await RunWithLifecycleAsync(lease, ttl, callback, time, lifecycle, ct).ConfigureAwait(false);
+        return await RunWithLifecycleAsync(lease, ttl, schedule, requestedAt, callback, time, lifecycle, ct)
+            .ConfigureAwait(false);
     }
 
     static async Task<T> RunWithLifecycleAsync<T>(
         LeaseHandle lease,
         TimeSpan ttl,
+        LeaseRenewalSchedule schedule,
+        long requestedAt,
         Func<LeaseAuthority, CancellationToken, ValueTask<T>> callback,
         TimeProvider time,
         CancellationTokenSource lifecycle,
@@ -48,7 +74,7 @@ static class LeaseScope
         // that might run synchronously before yielding.
         using var connectionLossWatch = new ConnectionLossWatch(lease.ConnectionLost, lifecycle);
         using var renewalStop = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token);
-        var renewal = KeepRenewedAsync(lease, ttl, lifecycle, time, ct, renewalStop.Token);
+        var renewal = KeepRenewedAsync(lease, ttl, schedule, requestedAt, lifecycle, time, ct, renewalStop.Token);
 
         T? value = default;
         Exception? callbackError = null;
@@ -107,38 +133,33 @@ static class LeaseScope
     static async Task<(LeaseException? LeaseLoss, Exception? CancellationError)> KeepRenewedAsync(
         LeaseHandle lease,
         TimeSpan ttl,
+        LeaseRenewalSchedule schedule,
+        long requestedAt,
         CancellationTokenSource lifecycle,
         TimeProvider time,
         CancellationToken ct,
         CancellationToken stop
     )
     {
-        var schedule = LeaseRenewalSchedule.For(ttl);
-        var lastRenewal = time.GetTimestamp();
+        var lastRenewal = requestedAt;
+        var lastAttempt = requestedAt;
 
         while (!stop.IsCancellationRequested)
         {
-            var delay = Task.Delay(schedule.Interval, time, stop);
+            var remaining = schedule.Interval - time.GetElapsedTime(lastAttempt);
+            var delay = Task.Delay(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, time, stop);
             await Task.WhenAny(lease.ConnectionLost, delay).ConfigureAwait(false);
 
             if (ct.IsCancellationRequested || stop.IsCancellationRequested || lease.ConnectionLost.IsCompleted)
                 return default;
 
 
+            lastAttempt = time.GetTimestamp();
+
             try
             {
-                using var budget = new CancellationTokenSource(schedule.Budget, time);
-                using var renewalDeadline = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token, budget.Token);
-                await lease.ExtendAsync(ttl, renewalDeadline.Token).ConfigureAwait(false);
-                lastRenewal = time.GetTimestamp();
-
-                if (lease.FencingTokenChanged.IsCompleted)
-                {
-                    var rotation = new LeaseException(
-                        "Lease renewal changed the callback's fencing authority token",
-                        "FENCING_TOKEN_CHANGED");
-                    return await LoseAsync(lease, lifecycle, rotation).ConfigureAwait(false);
-                }
+                await RenewAsync(lease, ttl, schedule.Budget, time, lifecycle.Token).ConfigureAwait(false);
+                lastRenewal = lastAttempt;
             }
             catch (LeaseException error) when (IsDefiniteRenewalRejection(error) &&
                 schedule.CanRetry(time.GetElapsedTime(lastRenewal)))
@@ -154,6 +175,16 @@ static class LeaseScope
 
 
         return default;
+    }
+
+    static async Task RenewAsync(LeaseHandle lease, TimeSpan ttl, TimeSpan budget, TimeProvider time, CancellationToken ct)
+    {
+        using var deadline = new CancellationTokenSource(budget, time);
+        using var renewal = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        await lease.ExtendAsync(ttl, renewal.Token).ConfigureAwait(false);
+
+        if (lease.FencingTokenChanged.IsCompleted)
+            throw new LeaseException("Lease renewal changed the callback's fencing authority token", "FENCING_TOKEN_CHANGED");
     }
 
     static async Task<(LeaseException? LeaseLoss, Exception? CancellationError)> LoseAsync(
