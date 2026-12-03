@@ -1,11 +1,11 @@
 using System.Net.WebSockets;
 using Amazon;
 using Amazon.SecurityToken;
-using Amazon.SecurityToken.Model;
 using Azure.Core;
 using Azure.Identity;
 using Cntryl.Fitz;
 using Cntryl.Fitz.Observability;
+using Fitz.WorkloadIdentity;
 using AwsClientException = Amazon.Runtime.AmazonClientException;
 using AwsServiceException = Amazon.Runtime.AmazonServiceException;
 
@@ -20,7 +20,7 @@ if (args is ["aws", _, var region, var audience]
     && !string.IsNullOrWhiteSpace(audience))
 {
     using var sts = new AmazonSecurityTokenServiceClient(RegionEndpoint.GetBySystemName(region));
-    return await RunAsync(endpoint, ct => GetAwsTokenAsync(sts, audience, ct)).ConfigureAwait(false);
+    return await RunAsync(endpoint, ct => WorkloadTokens.GetAwsTokenAsync(sts.GetWebIdentityTokenAsync, audience, ct)).ConfigureAwait(false);
 }
 
 if (args[0] == "azure" && args.Length is 3 or 4
@@ -30,12 +30,12 @@ if (args[0] == "azure" && args.Length is 3 or 4
     var identity = args.Length == 3 ? ManagedIdentityId.SystemAssigned : ManagedIdentityId.FromUserAssignedClientId(args[3]);
     var credential = new ManagedIdentityCredential(identity);
     var request = new TokenRequestContext([args[2]]);
-    return await RunAsync(endpoint, ct => GetAzureTokenAsync(credential, request, ct)).ConfigureAwait(false);
+    return await RunAsync(endpoint, ct => WorkloadTokens.GetAzureTokenAsync(credential.GetTokenAsync, request, ct)).ConfigureAwait(false);
 }
 
 if (args is ["kubernetes", _, var path] && Path.IsPathFullyQualified(path))
 {
-    return await RunAsync(endpoint, ct => ReadProjectedTokenAsync(path, ct)).ConfigureAwait(false);
+    return await RunAsync(endpoint, ct => WorkloadTokens.ReadProjectedTokenAsync(path, ct)).ConfigureAwait(false);
 }
 
 return Usage();
@@ -95,41 +95,4 @@ static async Task<int> RunAsync(Uri endpoint, Func<CancellationToken, ValueTask<
         args.Cancel = true;
         shutdown.Cancel();
     }
-}
-
-static async ValueTask<string> GetAwsTokenAsync(IAmazonSecurityTokenService sts, string audience, CancellationToken ct)
-{
-    var response = await sts.GetWebIdentityTokenAsync(new GetWebIdentityTokenRequest
-    {
-        Audience = [audience],
-        SigningAlgorithm = "RS256",
-        DurationSeconds = 300,
-    }, ct).ConfigureAwait(false);
-
-    return RequireFreshToken(response.WebIdentityToken, response.Expiration);
-}
-
-static async ValueTask<string> GetAzureTokenAsync(ManagedIdentityCredential credential, TokenRequestContext request, CancellationToken ct)
-{
-    var response = await credential.GetTokenAsync(request, ct).ConfigureAwait(false);
-    return RequireFreshToken(response.Token, response.ExpiresOn);
-}
-
-static async ValueTask<string> ReadProjectedTokenAsync(string path, CancellationToken ct)
-{
-    var token = (await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)).Trim();
-    return string.IsNullOrEmpty(token)
-        ? throw new InvalidOperationException("The projected ServiceAccount token file is empty.")
-        : token;
-}
-
-static string RequireFreshToken(string? token, DateTimeOffset? expiresOn)
-{
-    if (string.IsNullOrWhiteSpace(token) || expiresOn is null
-        || expiresOn <= TimeProvider.System.GetUtcNow().AddSeconds(30))
-    {
-        throw new InvalidOperationException("The identity provider returned no usable token.");
-    }
-
-    return token;
 }

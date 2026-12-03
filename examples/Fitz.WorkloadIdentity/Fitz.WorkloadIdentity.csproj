@@ -5,6 +5,11 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Cntryl.Fitz.Core.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="AWSSDK.SecurityToken" />
     <PackageReference Include="Azure.Identity" />
     <ProjectReference Include="../../src/Fitz.Core/Fitz.Core.csproj" />
