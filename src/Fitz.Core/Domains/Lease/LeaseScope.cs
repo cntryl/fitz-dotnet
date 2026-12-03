@@ -40,11 +40,35 @@ static class LeaseScope
         // If the first renewal is already due, confirm ownership before exposing the authority.
         if (time.GetElapsedTime(requestedAt) >= schedule.Interval)
         {
-            requestedAt = time.GetTimestamp();
+            requestedAt = await ConfirmGrantAsync(lease, ttl, schedule, requestedAt, time, ct).ConfigureAwait(false);
+        }
+
+        using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        return await RunWithLifecycleAsync(lease, ttl, schedule, requestedAt, callback, time, lifecycle, ct)
+            .ConfigureAwait(false);
+    }
+
+    static async Task<long> ConfirmGrantAsync(
+        LeaseHandle lease,
+        TimeSpan ttl,
+        LeaseRenewalSchedule schedule,
+        long grantRequestedAt,
+        TimeProvider time,
+        CancellationToken ct
+    )
+    {
+        while (true)
+        {
+            var attempt = time.GetTimestamp();
 
             try
             {
                 await RenewAsync(lease, ttl, schedule.Budget, time, ct).ConfigureAwait(false);
+                return attempt;
+            }
+            catch (RequestQueueFullException) when (schedule.CanRetry(time.GetElapsedTime(grantRequestedAt)))
+            {
+                await Task.Delay(schedule.Interval, time, ct).ConfigureAwait(false);
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
@@ -53,10 +77,6 @@ static class LeaseScope
                 throw LeaseLost(error);
             }
         }
-
-        using var lifecycle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        return await RunWithLifecycleAsync(lease, ttl, schedule, requestedAt, callback, time, lifecycle, ct)
-            .ConfigureAwait(false);
     }
 
     static async Task<T> RunWithLifecycleAsync<T>(

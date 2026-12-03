@@ -766,5 +766,5 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         await _subscriptions.DisposeAsync().ConfigureAwait(false);
     }
 
-    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), nameof(StreamClient));
+    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), this);
 }

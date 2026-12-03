@@ -43,6 +43,40 @@ public sealed class RequestMetricsTests
     }
 
     [Fact]
+    public async Task ShouldPublishLatestQueueDepthGivenReentrantMeterWhenRequestIsQueued()
+    {
+        // Arrange
+        await using var transport = new TestQueuedTransport();
+        var meter = new RecordingMeter();
+        await using var connection = new FitzConnection(new ClientConfig(transport.Url)
+        {
+            MaxInFlightRequests = 1,
+            MaxRequestQueueSize = 1,
+            Observability = new FitzObservabilityOptions(Meter: meter),
+        }, () => transport);
+        await connection.ConnectAsync();
+        Task? queued = null;
+        meter.OnGauge = (name, value) =>
+        {
+            if (name == "fitz.request_gate.in_flight" && value == 1 && meter.OnGauge is not null)
+            {
+                meter.OnGauge = null;
+                queued = connection.RequestAsync(MessageTypes.StreamRead, ReadOnlyMemory<byte>.Empty).AsTask();
+            }
+        };
+
+        // Act
+        var active = connection.RequestAsync(MessageTypes.KvGet, ReadOnlyMemory<byte>.Empty).AsTask();
+        var depth = meter.Gauges.Last(sample => sample.Name == "fitz.request_gate.queued").Value;
+        transport.QueueResponse(MessageTypes.KvGet, [0]);
+        transport.QueueResponse(MessageTypes.StreamRead, [0]);
+        await Task.WhenAll(active, queued!);
+
+        // Assert
+        Assert.Equal(1, depth);
+    }
+
+    [Fact]
     public async Task ShouldCountDroppedNotificationGivenNoSubscriptionWhenFrameArrives()
     {
         // Arrange
@@ -71,6 +105,7 @@ public sealed class RequestMetricsTests
         internal ConcurrentQueue<(string Name, long Value, string? Domain, string? Operation, string? Outcome)> Counters { get; } = new();
         internal ConcurrentQueue<(string Name, double Value)> Gauges { get; } = new();
         internal ConcurrentQueue<double> Durations { get; } = new();
+        internal Action<string, double>? OnGauge { get; set; }
 
         public void Counter(string name, long value, IReadOnlyDictionary<string, object?>? attributes = null) =>
             Counters.Enqueue((name, value, attributes?["domain"] as string, attributes?["operation"] as string, attributes?["outcome"] as string));
@@ -78,7 +113,10 @@ public sealed class RequestMetricsTests
         public void Histogram(string name, double value, IReadOnlyDictionary<string, object?>? attributes = null) =>
             Durations.Enqueue(value);
 
-        public void Gauge(string name, double value, IReadOnlyDictionary<string, object?>? attributes = null) =>
+        public void Gauge(string name, double value, IReadOnlyDictionary<string, object?>? attributes = null)
+        {
             Gauges.Enqueue((name, value));
+            OnGauge?.Invoke(name, value);
+        }
     }
 }

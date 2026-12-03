@@ -260,7 +260,12 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             await AttachHandleAsync(pattern, handleId, registration, ct).ConfigureAwait(false);
 
             if (handler is not null)
-                SubscriptionPump.Start(registration, handler, _dispatchAsyncHandler);
+            {
+                Action? onDrop = _connection is { HasNotificationMetrics: true }
+                    ? () => RecordNotificationDrop("local_delivery", 1)
+                    : null;
+                SubscriptionPump.Start(registration, handler, _dispatchAsyncHandler, onDrop);
+            }
 
             var reader = registration.Channel.Reader;
             registration = null;

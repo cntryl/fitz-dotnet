@@ -393,5 +393,5 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
             : null;
     }
 
-    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), nameof(QueueClient));
+    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), this);
 }

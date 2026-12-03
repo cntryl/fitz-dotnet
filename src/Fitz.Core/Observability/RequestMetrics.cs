@@ -4,8 +4,19 @@ using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Observability;
 
-sealed class RequestMetrics(IFitzMeter meter, TimeProvider time)
+sealed class RequestMetrics(
+    IFitzMeter meter,
+    TimeProvider time,
+    Func<(int InFlight, int Queued, int WaitingForConnection)> readAdmission
+)
 {
+    const int Dirty = 1;
+    const int Publishing = 2;
+
+    int _admissionState;
+    int _lastInFlight = -1;
+    int _lastQueued = -1;
+    int _lastWaitingForConnection = -1;
     readonly ConcurrentDictionary<(ushort MessageType, string Outcome), IReadOnlyDictionary<string, object?>> _attributes = new();
 
     internal long Start() => time.GetTimestamp();
@@ -44,13 +55,24 @@ sealed class RequestMetrics(IFitzMeter meter, TimeProvider time)
             state.meter.Histogram("fitz.request.duration", state.elapsed, state.attributes));
     }
 
-    internal void Gate(int inFlight, int queued)
+    internal void AdmissionChanged()
     {
-        Gauge("fitz.request_gate.in_flight", inFlight);
-        Gauge("fitz.request_gate.queued", queued);
-    }
+        // Only one thread publishes snapshots. A concurrent or reentrant change asks that
+        // publisher to read the latest counts again, without invoking the meter under a lock.
+        if (Interlocked.Or(ref _admissionState, Dirty | Publishing) != 0)
+            return;
 
-    internal void ReadyWaiters(int waiting) => Gauge("fitz.request_gate.waiting_for_connection", waiting);
+        do
+        {
+            Interlocked.And(ref _admissionState, Publishing);
+            var (inFlight, queued, waitingForConnection) = readAdmission();
+
+            GaugeIfChanged("fitz.request_gate.in_flight", inFlight, ref _lastInFlight);
+            GaugeIfChanged("fitz.request_gate.queued", queued, ref _lastQueued);
+            GaugeIfChanged("fitz.request_gate.waiting_for_connection", waitingForConnection, ref _lastWaitingForConnection);
+        }
+        while (Interlocked.CompareExchange(ref _admissionState, 0, Publishing) != Publishing);
+    }
 
     internal void NotificationReceived(ushort messageType)
     {
@@ -68,8 +90,14 @@ sealed class RequestMetrics(IFitzMeter meter, TimeProvider time)
         MessageTypes.KvNotify or MessageTypes.QueueNotify or MessageTypes.LeaseNotify or
         MessageTypes.NoticeNotify or MessageTypes.StreamNotify or MessageTypes.ScheduleNotify;
 
-    void Gauge(string name, int value) =>
+    void GaugeIfChanged(string name, int value, ref int last)
+    {
+        if (last == value)
+            return;
+
+        last = value;
         ObservabilityHook.Invoke((meter, name, value), static state => state.meter.Gauge(state.name, state.value));
+    }
 
     void Count(string name, long count, IReadOnlyDictionary<string, object?> attributes) =>
         ObservabilityHook.Invoke((meter, name, count, attributes), static state =>

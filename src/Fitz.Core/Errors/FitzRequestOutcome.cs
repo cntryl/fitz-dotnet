@@ -13,11 +13,11 @@ public static class FitzRequestOutcome
         error is ObjectDisposedException disposed && disposed.Data.Contains(NotSentMarker) ||
         error is TimeoutException timeout && timeout.Data.Contains(NotSentMarker);
 
-    internal static void ThrowIfDisposed(bool disposed, string objectName)
+    internal static void ThrowIfDisposed(bool disposed, object instance)
     {
         if (disposed)
         {
-            throw Disposed(objectName);
+            throw Disposed(instance.GetType().FullName);
         }
     }
 

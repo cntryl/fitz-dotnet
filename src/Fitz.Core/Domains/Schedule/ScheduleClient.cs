@@ -399,7 +399,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
         await _subscriptions.DisposeAsync().ConfigureAwait(false);
     }
 
-    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), nameof(ScheduleClient));
+    void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), this);
 
     // Returns the success payload after the status byte.
     async ValueTask<ReadOnlyMemory<byte>> RequestSuccessAsync(ushort messageType, ReadOnlyMemory<byte> payload, string operation, CancellationToken ct)

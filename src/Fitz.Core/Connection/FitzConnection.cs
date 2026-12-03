@@ -80,7 +80,7 @@ sealed class FitzConnection : IAsyncDisposable
         _telemetry = new ConnectionTelemetry(_config, () => _state, () => Volatile.Read(ref _transport));
 
         if (_config.Observability?.Meter is { } meter)
-            _requestMetrics = new RequestMetrics(meter, Time);
+            _requestMetrics = new RequestMetrics(meter, Time, ReadAdmission);
 
         _multiplexer = new Multiplexer(
             OnMultiplexerError,
@@ -402,7 +402,7 @@ sealed class FitzConnection : IAsyncDisposable
             : Time.GetUtcNow() + waitTimeout;
 
         if (releaseWaiter is not null)
-            PublishReadyWaiters();
+            _requestMetrics?.AdmissionChanged();
 
         while (true)
         {
@@ -523,7 +523,7 @@ sealed class FitzConnection : IAsyncDisposable
         }
         finally
         {
-            PublishRequestGate();
+            _requestMetrics?.AdmissionChanged();
         }
     }
 
@@ -636,7 +636,7 @@ sealed class FitzConnection : IAsyncDisposable
         }
         finally
         {
-            PublishRequestGate();
+            _requestMetrics?.AdmissionChanged();
         }
     }
 
@@ -1690,29 +1690,26 @@ sealed class FitzConnection : IAsyncDisposable
             throw;
         }
 
-        PublishRequestGate();
+        _requestMetrics?.AdmissionChanged();
 
         if (pending.IsCompletedSuccessfully)
             return pending.Result;
 
         var slot = await pending.ConfigureAwait(false);
-        PublishRequestGate();
+        _requestMetrics?.AdmissionChanged();
         return slot;
     }
 
-    void PublishRequestGate()
+    (int InFlight, int Queued, int WaitingForConnection) ReadAdmission()
     {
-        if (_requestMetrics is { } metrics)
-        {
-            var (inFlight, queued) = _requestGate.Snapshot();
-            metrics.Gate(inFlight, queued);
-        }
+        var (inFlight, queued) = Volatile.Read(ref _requestGate).Snapshot();
+        return (inFlight, queued, Volatile.Read(ref _readyWaiterCount));
     }
+
+    internal bool HasNotificationMetrics => _requestMetrics is not null;
 
     internal void RecordNotificationDrop(ushort messageType, string reason, long count = 1) =>
         _requestMetrics?.NotificationDropped(messageType, reason, count);
-
-    void PublishReadyWaiters() => _requestMetrics?.ReadyWaiters(Volatile.Read(ref _readyWaiterCount));
 
     ReadyWaitRegistration? TryAcquireReadyWaitSlot(bool priority)
     {
@@ -1749,7 +1746,7 @@ sealed class FitzConnection : IAsyncDisposable
                 _priorityReadyWaiterCount--;
         }
 
-        PublishReadyWaiters();
+        _requestMetrics?.AdmissionChanged();
     }
 
     Exception? GetReadyFailure()

@@ -46,6 +46,29 @@ public sealed class LeaseScopeTimingTests
     }
 
     [Fact]
+    public async Task ShouldRetryConfirmationGivenDelayedGrantAndQueueRejectionWhenSlackRemains()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var grant = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var broker = new FakeLeaseBroker(attempt => attempt == 1
+            ? ValueTask.FromException<ReadOnlyMemory<byte>>(new RequestQueueFullException())
+            : ValueTask.FromResult<ReadOnlyMemory<byte>>(Renewed()), acquire: _ => new ValueTask<ReadOnlyMemory<byte>>(grant.Task));
+        await using var leases = broker.CreateClient(time);
+        var pending = leases.WithLeaseAsync(Route, Ttl, _ => ValueTask.FromResult(broker.Renewals));
+
+        // Act
+        time.Advance(TimeSpan.FromSeconds(12));
+        grant.SetResult(Acquired(77));
+        await time.WaitForTimerAsync(RenewalInterval);
+        time.Advance(RenewalInterval);
+        var attemptsAtCallback = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        Assert.Equal(2, attemptsAtCallback);
+    }
+
+    [Fact]
     public async Task ShouldSkipCallbackGivenStaleGrantCannotBeRenewed()
     {
         // Arrange

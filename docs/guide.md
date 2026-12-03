@@ -460,8 +460,9 @@ connection. The SDK reserves one active slot and one waiting slot when the respe
 is greater than one. A single-slot configuration can prioritize queued lease operations when
 space is available, and an active write runs to completion. WebSocket heartbeats and TCP
 keepalive use the transport directly. A local queue rejection does not invalidate a lease
-handle. Managed leases retry a rejected renewal during the callback when enough time remains
-for another full attempt.
+handle. Managed leases retry a local queue rejection when enough time remains for another
+full attempt. If the acquired grant is already due for renewal, the callback waits for
+successful confirmation.
 
 Implementing `ILeaseClient` yourself (a test double, say) means writing the two
 authority-aware `WithLeaseAsync` overloads; the cancellation-only pair is supplied by the
