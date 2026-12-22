@@ -7,25 +7,25 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- The .NET 11.0.100 SDK ships Roslyn 5.12. -->
-    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.12.0" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.12.0" />
-    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="11.0.100" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.13.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.13.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.13.0" />
+    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="11.0.101" />
     <PackageVersion Include="Cntryl.LexKey" Version="0.1.2" />
-    <PackageVersion Include="Cntryl.Conventions.Analyzers" Version="1.0.5" />
-    <PackageVersion Include="Cntryl.Conventions.CodeFixes" Version="1.0.5" />
-    <PackageVersion Include="Cntryl.Conventions.Testing.Analyzers" Version="1.0.5" />
-    <PackageVersion Include="Cntryl.Conventions.Testing.CodeFixes" Version="1.0.5" />
+    <PackageVersion Include="Cntryl.Conventions.Analyzers" Version="1.0.6" />
+    <PackageVersion Include="Cntryl.Conventions.CodeFixes" Version="1.0.6" />
+    <PackageVersion Include="Cntryl.Conventions.Testing.Analyzers" Version="1.0.6" />
+    <PackageVersion Include="Cntryl.Conventions.Testing.CodeFixes" Version="1.0.6" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
     <PackageVersion Include="OpenTelemetry" Version="1.22.0" />
     <PackageVersion Include="OpenTelemetry.Api" Version="1.22.0" />
     <PackageVersion Include="OpenTelemetry.Exporter.InMemory" Version="1.22.0" />
-    <PackageVersion Include="AWSSDK.SecurityToken" Version="4.1.2" />
+    <PackageVersion Include="AWSSDK.SecurityToken" Version="4.1.100.1" />
     <PackageVersion Include="Azure.Identity" Version="1.21.0" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
     <PackageVersion Include="coverlet.collector" Version="10.1.1" />
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <!-- Retain VSTest for the existing filters, TRX reporting, and Coverlet collector. -->
     <PackageVersion Include="xunit.v3.mtp-off" Version="4.0.4" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
