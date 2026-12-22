@@ -1,5 +1,6 @@
 using System.Globalization;
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -29,7 +30,9 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
     readonly FitzConnection? _connection;
+    readonly FitzObservabilityOptions? _observability;
     readonly TimeProvider _time;
+    readonly HandleContext _handleContext;
     bool _disposed;
     readonly SubscriptionTable<LeaseChangeEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
@@ -46,6 +49,8 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
             connection.Time)
     {
         _connection = connection;
+        _observability = connection.Observability;
+        _handleContext = new HandleContext(_time, _observability);
         _connectionBinding = _subscriptions.AttachTo(connection, HandleReconnect);
     }
 
@@ -75,6 +80,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     {
         _request = request;
         _time = timeProvider ?? TimeProvider.System;
+        _handleContext = new HandleContext(_time);
         _registerOnDisconnect = registerOnDisconnect;
         _retryRequest = retryRequest;
         _subscriptions = new SubscriptionTable<LeaseChangeEvent>(
@@ -122,7 +128,18 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     // A contended ACQUIRE answers Queued on a non-final frame, then the grant, timeout, or
     // error on the final frame of the same correlation. The broker bounds the wait; the guard
     // only covers a broker that never sends the final frame.
-    async Task<LeaseHandle> AcquireCoreAsync(string route, ulong ttlSecs, uint waitSeconds, CancellationToken ct)
+    Task<LeaseHandle> AcquireCoreAsync(string route, ulong ttlSecs, uint waitSeconds, CancellationToken ct)
+    {
+        if (Operations.LeaseAcquire.IsEnabled)
+        {
+            return FitzOperation.RunAsync(Operations.LeaseAcquire, _observability, route, (this, route, ttlSecs, waitSeconds, ct),
+                static s => s.Item1.SendAcquireAsync(s.route, s.ttlSecs, s.waitSeconds, s.ct));
+        }
+
+        return SendAcquireAsync(route, ttlSecs, waitSeconds, ct);
+    }
+
+    async Task<LeaseHandle> SendAcquireAsync(string route, ulong ttlSecs, uint waitSeconds, CancellationToken ct)
     {
         if (!RouteValidation.IsFixedRoute(route, "lease", 3))
         {
@@ -184,7 +201,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
 
         session.EnsureValid();
-        return new LeaseHandle(session.BoundRequest, route, fencedToken, session.RegisterOnDisconnect, _time);
+        return new LeaseHandle(session.BoundRequest, route, fencedToken, session.RegisterOnDisconnect, _handleContext);
     }
 
     /// <inheritdoc />
@@ -277,7 +294,13 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<LeaseInfo> QueryAsync(string route, CancellationToken ct = default)
+    public Task<LeaseInfo> QueryAsync(string route, CancellationToken ct = default) =>
+        Operations.LeaseQuery.IsEnabled
+            ? FitzOperation.RunAsync(Operations.LeaseQuery, _observability, route, (this, route, ct),
+                static s => s.Item1.QueryCoreAsync(s.route, s.ct))
+            : QueryCoreAsync(route, ct);
+
+    async Task<LeaseInfo> QueryCoreAsync(string route, CancellationToken ct)
     {
         ThrowIfDisposed();
 
@@ -343,12 +366,19 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<LeaseListResult> ListAsync(
+    public Task<LeaseListResult> ListAsync(
         string pattern,
         LeaseListCursor? cursor = null,
         int? limit = null,
         CancellationToken ct = default
-    )
+    ) =>
+        Operations.LeaseList.IsEnabled
+            ? FitzOperation.RunAsync(Operations.LeaseList, _observability, pattern, (this, pattern, cursor, limit, ct),
+                static s => s.Item1.ListCoreAsync(s.pattern, s.cursor, s.limit, s.ct))
+            : ListCoreAsync(pattern, cursor, limit, ct);
+
+    /// <summary>A LIST page without a span, for periodic background reconciliation.</summary>
+    internal async Task<LeaseListResult> ListCoreAsync(string pattern, LeaseListCursor? cursor, int? limit, CancellationToken ct)
     {
         ThrowIfDisposed();
         EnsureLeaseRegistrationPattern(pattern, nameof(pattern));
@@ -493,7 +523,13 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
     }
 
-    async Task<ulong> SubscribeWireAsync(string route, SubscriptionSession session, CancellationToken ct)
+    Task<ulong> SubscribeWireAsync(string route, SubscriptionSession session, CancellationToken ct) =>
+        Operations.LeaseSubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.LeaseSubscribe, _observability, route, (this, route, session, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.route, s.session, s.ct))
+            : SubscribeWireCoreAsync(route, session, ct);
+
+    async Task<ulong> SubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(route);
@@ -517,7 +553,13 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         return subscriptionId;
     }
 
-    async Task UnsubscribeWireAsync(string route, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
+    Task UnsubscribeWireAsync(string route, ulong subscriptionId, SubscriptionSession session, CancellationToken ct) =>
+        Operations.LeaseUnsubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.LeaseUnsubscribe, _observability, route, (this, route, session, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.route, s.session, s.ct))
+            : UnsubscribeWireCoreAsync(route, session, ct);
+
+    async Task UnsubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(route);

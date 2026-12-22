@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
@@ -20,11 +19,12 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly FitzConnection? _connection;
+    readonly FitzObservabilityOptions? _observability;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
     readonly SubscriptionTable<QueueAvailabilityEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
     readonly Func<ushort, ReadOnlyMemory<byte>, byte, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _requestWithFlags;
-    readonly Func<uint, bool>? _supportsCapability;
+    readonly HandleContext _handleContext = HandleContext.Default;
     bool _disposed;
 
     internal QueueClient(FitzConnection connection)
@@ -37,8 +37,9 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
             connection.Time)
     {
         _requestWithFlags = connection.RequestWithFlagsAsync;
-        _supportsCapability = id => connection.Capabilities.SupportsCapability(id);
         _connection = connection;
+        _observability = connection.Observability;
+        _handleContext = new HandleContext(connection.Time, _observability, id => connection.Capabilities.SupportsCapability(id));
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -112,7 +113,17 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         return (uint)(timeToLive.Ticks / TimeSpan.TicksPerHour);
     }
 
-    async Task<ulong> EnqueueCoreAsync(string route, ReadOnlyMemory<byte> body, TimeSpan? delay, uint? configuredTtlHours, CancellationToken ct)
+    Task<ulong> EnqueueCoreAsync(string route, ReadOnlyMemory<byte> body, TimeSpan? delay, uint? configuredTtlHours, CancellationToken ct) =>
+        Operations.QueueSend.IsEnabled
+            ? FitzOperation.RunAsync(Operations.QueueSend, _observability, route, (this, route, body, delay, configuredTtlHours, ct),
+                static s =>
+                {
+                    FitzOperation.Current?.SetBodySize(s.body.Length);
+                    return s.Item1.SendEnqueueAsync(s.route, s.body, s.delay, s.configuredTtlHours, s.ct);
+                })
+            : SendEnqueueAsync(route, body, delay, configuredTtlHours, ct);
+
+    async Task<ulong> SendEnqueueAsync(string route, ReadOnlyMemory<byte> body, TimeSpan? delay, uint? configuredTtlHours, CancellationToken ct)
     {
         ThrowIfDisposed();
 
@@ -123,66 +134,45 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
 
         using var writer = new BinaryBufferWriter();
-        using var activity = FitzDiagnostics.StartMessaging("send", route);
-        var started = Stopwatch.GetTimestamp();
+        writer.WriteString(route);
+        writer.WriteLengthPrefixed(body.Span);
 
-        try
+        var delaySeconds = delay is { } configuredDelay ? WireDuration.ToSeconds(configuredDelay, nameof(delay)) : 0;
+        writer.WriteU8((byte)(delaySeconds > 0 ? 1 : 0));
+
+        if (delaySeconds > 0)
         {
-            writer.WriteString(route);
-            writer.WriteLengthPrefixed(body.Span);
-
-            var delaySeconds = delay is { } configuredDelay ? WireDuration.ToSeconds(configuredDelay, nameof(delay)) : 0;
-            writer.WriteU8((byte)(delaySeconds > 0 ? 1 : 0));
-
-            if (delaySeconds > 0)
-            {
-                writer.WriteU64(delaySeconds);
-            }
-
-
-            ReadOnlyMemory<byte> response;
-
-            if (configuredTtlHours is { } ttlHours)
-            {
-                if (_supportsCapability?.Invoke(1) != true || _requestWithFlags is null)
-                    throw new NotSupportedException("Queue TTL capability was not negotiated.");
-
-                var ttl = new byte[4];
-                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ttl, ttlHours);
-                var extended = ExtensionCodec.Encode(writer.WrittenMemory.Span, 1, ttl);
-                response = await _requestWithFlags(MessageTypes.QueueEnqueue, extended, ExtensionCodec.PresentFlag, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                response = await _request(MessageTypes.QueueEnqueue, writer.WrittenMemory, ct).ConfigureAwait(false);
-            }
-
-            var reader = QueueWireHelpers.ReadSuccess(response, "ENQUEUE");
-
-            var result = reader.IsEof ? 0UL : reader.ReadU64();
-
-            if (!reader.IsEof)
-            {
-                throw new QueueException("ENQUEUE response has trailing bytes", "ENQUEUE_INVALID_RESPONSE");
-            }
-
-
-            activity?.SetTag("messaging.message.body.size", body.Length);
-            FitzDiagnostics.MessagingSent.Add(1,
-                new KeyValuePair<string, object?>("messaging.destination.name", route),
-                new KeyValuePair<string, object?>("messaging.operation.type", "send"));
-            FitzDiagnostics.MessagingDuration.Record(
-                Stopwatch.GetElapsedTime(started).TotalSeconds,
-                new KeyValuePair<string, object?>("messaging.destination.name", route),
-                new KeyValuePair<string, object?>("messaging.operation.type", "send"));
-            FitzDiagnostics.Finish(activity, "success");
-            return result;
+            writer.WriteU64(delaySeconds);
         }
-        catch (Exception exception)
+
+
+        ReadOnlyMemory<byte> response;
+
+        if (configuredTtlHours is { } ttlHours)
         {
-            FitzDiagnostics.Finish(activity, "error", exception);
-            throw;
+            if (_handleContext.SupportsCapability?.Invoke(1) != true || _requestWithFlags is null)
+                throw new NotSupportedException("Queue TTL capability was not negotiated.");
+
+            var ttl = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ttl, ttlHours);
+            var extended = ExtensionCodec.Encode(writer.WrittenMemory.Span, 1, ttl);
+            response = await _requestWithFlags(MessageTypes.QueueEnqueue, extended, ExtensionCodec.PresentFlag, ct).ConfigureAwait(false);
         }
+        else
+        {
+            response = await _request(MessageTypes.QueueEnqueue, writer.WrittenMemory, ct).ConfigureAwait(false);
+        }
+
+        var reader = QueueWireHelpers.ReadSuccess(response, "ENQUEUE");
+
+        var result = reader.IsEof ? 0UL : reader.ReadU64();
+
+        if (!reader.IsEof)
+        {
+            throw new QueueException("ENQUEUE response has trailing bytes", "ENQUEUE_INVALID_RESPONSE");
+        }
+
+        return result;
     }
 
     /// <inheritdoc />
@@ -209,7 +199,46 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfGreaterThan(batchSize, MaxReserveBatch, nameof(batchSize));
         ArgumentOutOfRangeException.ThrowIfZero(leaseSeconds, nameof(lease));
 
+        if (Operations.QueueReserve.IsEnabled)
+        {
+            return await ObserveReserveAsync(route, leaseSeconds, batchSize, waitSeconds, ct).ConfigureAwait(false);
+        }
+
+
         return await ReserveOnceAsync(route, leaseSeconds, batchSize, waitSeconds, ct).ConfigureAwait(false);
+    }
+
+    // A long poll that returns nothing leaves no span, so an idle worker does not fill a trace
+    // backend. The span of one that delivers is created afterwards, with the call's start time.
+    async Task<IQueueReservedItem[]> ObserveReserveAsync(
+        string route,
+        ulong leaseSeconds,
+        int batchSize,
+        ulong? waitSeconds,
+        CancellationToken ct
+    )
+    {
+        var longPoll = waitSeconds > 0;
+        using var operation = FitzOperation.Start(Operations.QueueReserve, _observability, route, deferred: longPoll);
+
+        try
+        {
+            var items = await ReserveOnceAsync(route, leaseSeconds, batchSize, waitSeconds, ct).ConfigureAwait(false);
+
+            if (items.Length > 0)
+                operation.Succeed();
+            else if (longPoll)
+                operation.Discard("empty");
+            else
+                operation.Succeed("empty");
+
+            return items;
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            operation.Fail(error);
+            throw;
+        }
     }
 
     async Task<IQueueReservedItem[]> ReserveOnceAsync(
@@ -279,7 +308,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
                 itemToken,
                 session.BoundRequest,
                 session.RegisterOnDisconnect,
-                _supportsCapability);
+                _handleContext);
         }
 
 
@@ -341,7 +370,13 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         }
     }
 
-    async Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct)
+    Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
+        Operations.QueueSubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.QueueSubscribe, _observability, pattern, (this, pattern, session, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.session, s.ct))
+            : SubscribeWireCoreAsync(pattern, session, ct);
+
+    async Task<ulong> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
@@ -365,7 +400,13 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         return subscriptionId;
     }
 
-    async Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
+    Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct) =>
+        Operations.QueueUnsubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.QueueUnsubscribe, _observability, pattern, (this, pattern, session, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.pattern, s.session, s.ct))
+            : UnsubscribeWireCoreAsync(pattern, session, ct);
+
+    async Task UnsubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);

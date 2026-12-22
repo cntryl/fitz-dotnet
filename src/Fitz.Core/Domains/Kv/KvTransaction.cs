@@ -1,4 +1,5 @@
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -18,7 +19,7 @@ sealed class KvTransaction : IKvTransaction
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
     readonly Func<bool> _supportsExclusiveScan;
-    readonly TimeProvider _time;
+    readonly HandleContext _context;
     readonly string _route;
     readonly ulong _txId;
     readonly SessionLatch _session;
@@ -35,11 +36,11 @@ sealed class KvTransaction : IKvTransaction
         Func<Action, IDisposable>? registerOnDisconnect = null,
         Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? retryRequest = null,
         Func<bool>? supportsExclusiveScan = null,
-        TimeProvider? timeProvider = null
+        HandleContext? context = null
     )
     {
         _request = request;
-        _time = timeProvider ?? TimeProvider.System;
+        _context = context ?? HandleContext.Default;
         _closingToken = _closing.Token;
         _route = route;
         _txId = txId;
@@ -55,7 +56,13 @@ sealed class KvTransaction : IKvTransaction
     public bool SupportsExclusiveScan => _supportsExclusiveScan();
 
     /// <inheritdoc />
-    public async Task<KvGetResult> GetAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default)
+    public Task<KvGetResult> GetAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default) =>
+        Operations.KvGet.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvGet, _context.Observability, _route, (this, key, ct),
+                static s => s.Item1.GetCoreAsync(s.key, s.ct))
+            : GetCoreAsync(key, ct);
+
+    async Task<KvGetResult> GetCoreAsync(ReadOnlyMemory<byte> key, CancellationToken ct)
     {
         ThrowIfClosed();
         using var writer = Payload();
@@ -124,18 +131,30 @@ sealed class KvTransaction : IKvTransaction
     public Task PutAsync(ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> value, CancellationToken ct = default)
     {
         ThrowIfClosed();
-        return WriteAsync(MessageTypes.KvPut, key, value, "PUT", ct);
+        return Operations.KvPut.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvPut, _context.Observability, _route, (this, key, value, ct),
+                static s => s.Item1.WriteAsync(MessageTypes.KvPut, s.key, s.value, "PUT", s.ct))
+            : WriteAsync(MessageTypes.KvPut, key, value, "PUT", ct);
     }
 
     /// <inheritdoc />
     public Task InsertAsync(ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> value, CancellationToken ct = default)
     {
         ThrowIfClosed();
-        return WriteAsync(MessageTypes.KvInsert, key, value, "INSERT", ct);
+        return Operations.KvInsert.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvInsert, _context.Observability, _route, (this, key, value, ct),
+                static s => s.Item1.WriteAsync(MessageTypes.KvInsert, s.key, s.value, "INSERT", s.ct))
+            : WriteAsync(MessageTypes.KvInsert, key, value, "INSERT", ct);
     }
 
     /// <inheritdoc />
-    public async Task DeleteAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default)
+    public Task DeleteAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default) =>
+        Operations.KvDelete.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvDelete, _context.Observability, _route, (this, key, ct),
+                static s => s.Item1.DeleteCoreAsync(s.key, s.ct))
+            : DeleteCoreAsync(key, ct);
+
+    async Task DeleteCoreAsync(ReadOnlyMemory<byte> key, CancellationToken ct)
     {
         ThrowIfClosed();
         using var writer = Payload();
@@ -144,7 +163,13 @@ sealed class KvTransaction : IKvTransaction
     }
 
     /// <inheritdoc />
-    public async Task DeleteRangeAsync(ReadOnlyMemory<byte> startKey, ReadOnlyMemory<byte> endKey, CancellationToken ct = default)
+    public Task DeleteRangeAsync(ReadOnlyMemory<byte> startKey, ReadOnlyMemory<byte> endKey, CancellationToken ct = default) =>
+        Operations.KvDeleteRange.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvDeleteRange, _context.Observability, _route, (this, startKey, endKey, ct),
+                static s => s.Item1.DeleteRangeCoreAsync(s.startKey, s.endKey, s.ct))
+            : DeleteRangeCoreAsync(startKey, endKey, ct);
+
+    async Task DeleteRangeCoreAsync(ReadOnlyMemory<byte> startKey, ReadOnlyMemory<byte> endKey, CancellationToken ct)
     {
         ThrowIfClosed();
         using var writer = Payload();
@@ -154,7 +179,13 @@ sealed class KvTransaction : IKvTransaction
     }
 
     /// <inheritdoc />
-    public async Task<KvScanResult> ScanAsync(KvScanQuery query, CancellationToken ct = default)
+    public Task<KvScanResult> ScanAsync(KvScanQuery query, CancellationToken ct = default) =>
+        Operations.KvScan.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvScan, _context.Observability, _route, (this, query, ct),
+                static s => s.Item1.ScanCoreAsync(s.query, s.ct))
+            : ScanCoreAsync(query, ct);
+
+    async Task<KvScanResult> ScanCoreAsync(KvScanQuery query, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(query);
         ThrowIfClosed();
@@ -229,7 +260,10 @@ sealed class KvTransaction : IKvTransaction
             throw new ArgumentOutOfRangeException(nameof(durability), durability, "Unknown KV commit persistence");
         }
 
-        return FinalizeAsync(MessageTypes.KvCommit, "COMMIT", ct, durability);
+        return Operations.KvCommit.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvCommit, _context.Observability, _route, (this, durability, ct),
+                static s => s.Item1.FinalizeAsync(MessageTypes.KvCommit, "COMMIT", s.ct, s.durability))
+            : FinalizeAsync(MessageTypes.KvCommit, "COMMIT", ct, durability);
     }
 
     /// <inheritdoc />
@@ -240,7 +274,10 @@ sealed class KvTransaction : IKvTransaction
             return Task.CompletedTask;
         }
 
-        return FinalizeAsync(MessageTypes.KvRollback, "ROLLBACK", ct);
+        return Operations.KvRollback.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvRollback, _context.Observability, _route, (this, ct),
+                static s => s.Item1.FinalizeAsync(MessageTypes.KvRollback, "ROLLBACK", s.ct))
+            : FinalizeAsync(MessageTypes.KvRollback, "ROLLBACK", ct);
     }
 
     /// <summary>Rolls the transaction back if it has not been committed.</summary>
@@ -265,9 +302,18 @@ sealed class KvTransaction : IKvTransaction
         {
             if (!_session.IsClosed)
             {
-                using var cleanupDeadline = new CancellationTokenSource(CleanupBudget, _time);
+                using var cleanupDeadline = new CancellationTokenSource(CleanupBudget, _context.Time);
                 using var writer = FinalizationPayload(durability: null);
-                await SendStatusAsync(MessageTypes.KvRollback, writer.WrittenMemory, "ROLLBACK", cleanupDeadline.Token).ConfigureAwait(false);
+
+                if (Operations.KvRollback.IsEnabled)
+                {
+                    await FitzOperation.RunAsync(Operations.KvRollback, _context.Observability, _route, (this, Payload: writer.WrittenMemory, cleanupDeadline.Token),
+                        static s => s.Item1.SendStatusAsync(MessageTypes.KvRollback, s.Payload, "ROLLBACK", s.Token)).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SendStatusAsync(MessageTypes.KvRollback, writer.WrittenMemory, "ROLLBACK", cleanupDeadline.Token).ConfigureAwait(false);
+                }
             }
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))

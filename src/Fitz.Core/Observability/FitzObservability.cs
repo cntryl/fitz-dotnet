@@ -154,4 +154,21 @@ public sealed record FitzObservabilityOptions(
     IFitzTracer? Tracer = null,
     IFitzMeter? Meter = null,
     Action<FitzLifecycleEvent>? OnLifecycleEvent = null
-);
+)
+{
+    /// <summary>
+    /// Route templates that may name a span or tag a metric, such as <c>queue://*/orders/*</c>.
+    /// </summary>
+    /// <remarks>
+    /// Templates use the registration pattern grammar; the first that matches an operation's route
+    /// wins. A route that matches none is named by its scheme, such as <c>queue</c>. Each template
+    /// becomes a metric series, so keep identifiers behind wildcards.
+    /// </remarks>
+    public IReadOnlyList<string> RouteTemplates { get; init; } = [];
+
+    /// <summary>
+    /// Whether spans also carry the concrete route in the <c>fitz.route</c> attribute.
+    /// </summary>
+    /// <remarks>Off by default, because routes can contain identifiers. Metrics never carry it.</remarks>
+    public bool IncludeRouteInSpans { get; init; }
+}

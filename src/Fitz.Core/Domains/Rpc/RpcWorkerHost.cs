@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -26,6 +29,7 @@ sealed class RpcWorkerHost : IDisposable
     readonly AsyncHandlerDispatch? _dispatchAsyncHandler;
     readonly Action<Exception>? _onWorkerError;
     readonly TimeProvider _time;
+    readonly FitzObservabilityOptions? _observability;
 
     readonly Lock _sync = new();
     readonly Dictionary<string, LocalWorker> _workers = [with(StringComparer.Ordinal)];
@@ -49,9 +53,11 @@ sealed class RpcWorkerHost : IDisposable
         Func<CancellationToken>? getConnectionClosedToken,
         AsyncHandlerDispatch? dispatchAsyncHandler,
         Action<Exception>? onWorkerError,
-        TimeProvider time
+        TimeProvider time,
+        FitzObservabilityOptions? observability
     )
     {
+        _observability = observability;
         _time = time;
         _owner = owner;
         _request = request;
@@ -178,7 +184,10 @@ sealed class RpcWorkerHost : IDisposable
             return;
 
 
-        var queued = new QueuedInvocation(request, receivedAt, connectionClosed);
+        var parent = Multiplexer.DeliveryTraceContext;
+        var queued = parent == default
+            ? new QueuedInvocation(request, receivedAt, connectionClosed)
+            : new TracedInvocation(request, receivedAt, parent, connectionClosed);
         lock (_sync)
         {
             if (FindWorkerLocked(request.Route, requireCapacity: false) is null || !_queued.TryAdd(queued.Id, queued))
@@ -215,10 +224,10 @@ sealed class RpcWorkerHost : IDisposable
 
         try
         {
-            if (reject)
-                await SendBusyAsync(request, queued.ConnectionClosed).ConfigureAwait(false);
+            if (Operations.RpcProcess.IsEnabled)
+                await ObserveProcessingAsync(request, queued, reject, ct).ConfigureAwait(false);
             else
-                await InvokeAsync(request, queued.ReceivedAt, queued.ConnectionClosed, ct).ConfigureAwait(false);
+                await ProcessAsync(request, queued, reject, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -227,7 +236,31 @@ sealed class RpcWorkerHost : IDisposable
         }
     }
 
-    async Task InvokeAsync(RpcInboundRequest request, long receivedAt, CancellationToken connectionClosed, CancellationToken ct)
+    Task ProcessAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct) =>
+        reject
+            ? SendBusyAsync(request, queued.ConnectionClosed)
+            : InvokeAsync(request, queued.ReceivedAt, queued.ConnectionClosed, ct);
+
+    async Task ObserveProcessingAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct)
+    {
+        // Without a remote parent the span starts a new trace, not a child of whatever the
+        // dispatcher's thread happened to capture. Returning restores the ambient activity.
+        Activity.Current = null;
+        var parent = queued is TracedInvocation traced ? traced.TraceContext : default;
+        using var operation = FitzOperation.Start(Operations.RpcProcess, _observability, request.Route, parent);
+
+        if (reject)
+            operation.Fail(FitzErrorCodes.RpcBackpressure);
+
+        await ProcessAsync(request, queued, reject, ct).ConfigureAwait(false);
+    }
+
+    async Task InvokeAsync(
+        RpcInboundRequest request,
+        long receivedAt,
+        CancellationToken connectionClosed,
+        CancellationToken ct
+    )
     {
         try
         {
@@ -264,6 +297,7 @@ sealed class RpcWorkerHost : IDisposable
 
                     if (reserved is null)
                     {
+                        FitzOperation.Performing(Operations.RpcProcess)?.Fail(FitzErrorCodes.RpcBackpressure);
                         await SendBusyAsync(request, connectionClosed).ConfigureAwait(false);
                         return;
                     }
@@ -273,6 +307,7 @@ sealed class RpcWorkerHost : IDisposable
                         new RpcRequest(request.Route, request.Body, RemainingBudget(request, receivedAt), _time),
                         writer,
                         invocation.Token).ConfigureAwait(false);
+                    FitzOperation.Performing(Operations.RpcProcess)?.Succeed();
                 }
                 catch (OperationCanceledException) when (invocation.IsCancellationRequested)
                 {
@@ -280,6 +315,8 @@ sealed class RpcWorkerHost : IDisposable
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
+                FitzOperation.Performing(Operations.RpcProcess)?.Fail(error);
+
                 if (!writer.IsEnded)
                 {
                     try
@@ -503,7 +540,13 @@ sealed class RpcWorkerHost : IDisposable
         }
     }
 
-    async Task SubscribeWireAsync(string pattern, uint maxConcurrency, CancellationToken ct)
+    Task SubscribeWireAsync(string pattern, uint maxConcurrency, CancellationToken ct) =>
+        Operations.RpcRegister.IsEnabled
+            ? FitzOperation.RunAsync(Operations.RpcRegister, _observability, pattern, (this, pattern, maxConcurrency, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.maxConcurrency, s.ct))
+            : SubscribeWireCoreAsync(pattern, maxConcurrency, ct);
+
+    async Task SubscribeWireCoreAsync(string pattern, uint maxConcurrency, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
@@ -513,7 +556,13 @@ sealed class RpcWorkerHost : IDisposable
         _ = RpcWire.ReadSuccess(response, "REGISTER");
     }
 
-    async Task UnsubscribeWireAsync(string pattern, CancellationToken ct)
+    Task UnsubscribeWireAsync(string pattern, CancellationToken ct) =>
+        Operations.RpcUnregister.IsEnabled
+            ? FitzOperation.RunAsync(Operations.RpcUnregister, _observability, pattern, (this, pattern, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.pattern, s.ct))
+            : UnsubscribeWireCoreAsync(pattern, ct);
+
+    async Task UnsubscribeWireCoreAsync(string pattern, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
@@ -594,7 +643,7 @@ sealed class RpcWorkerHost : IDisposable
     }
 
     /// <summary>A received request waiting for the dispatcher; <see cref="Request"/> is cleared once claimed or discarded.</summary>
-    sealed class QueuedInvocation(RpcInboundRequest request, long receivedAt, CancellationToken connectionClosed)
+    class QueuedInvocation(RpcInboundRequest request, long receivedAt, CancellationToken connectionClosed)
     {
         internal Guid Id { get; } = request.InvocationId;
 
@@ -605,5 +654,16 @@ sealed class RpcWorkerHost : IDisposable
         internal long ReceivedAt { get; } = receivedAt;
 
         internal CancellationToken ConnectionClosed { get; } = connectionClosed;
+    }
+
+    /// <summary>A received request that carried its caller's trace context.</summary>
+    sealed class TracedInvocation(
+        RpcInboundRequest request,
+        long receivedAt,
+        ActivityContext traceContext,
+        CancellationToken connectionClosed
+    ) : QueuedInvocation(request, receivedAt, connectionClosed)
+    {
+        internal ActivityContext TraceContext { get; } = traceContext;
     }
 }

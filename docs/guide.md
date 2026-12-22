@@ -520,7 +520,7 @@ visible events in order.
 
 ```csharp
 var id = await client.Schedule.CreateAsync(
-    "schedule://prod/billing/nightly", "0 2 * * *", ScheduleDeliveryMode.Once, payload, ct);
+    "schedule://prod/billing/reports/nightly", "0 2 * * *", ScheduleDeliveryMode.Once, payload, ct);
 ```
 
 `Broadcast` delivers each firing to every current subscriber; `Once` delivers it to exactly
@@ -576,21 +576,94 @@ Correlated attempts report the broker's response status. One-way and streaming R
 `sent` after their outbound write. The latter measurement covers dispatch time through the
 write and each retry counts as its own attempt. Routes and payloads are excluded from attributes.
 
-Subscribe the `Cntryl.Fitz` activity source and meter from your OpenTelemetry providers:
+### Operation spans and metrics
+
+Subscribe your OpenTelemetry providers to the client's `ActivitySource` and `Meter`, both named
+`Cntryl.Fitz` and versioned with the package. `AddFitzInstrumentation` is in
+`Cntryl.Fitz.DependencyInjection`; without that package, call `AddSource("Cntryl.Fitz")` and
+`AddMeter("Cntryl.Fitz")`.
 
 ```csharp
 using var tracerProvider = Sdk.CreateTracerProviderBuilder()
-    .AddSource("Cntryl.Fitz")
+    .AddFitzInstrumentation()
     .Build();
 
 using var meterProvider = Sdk.CreateMeterProviderBuilder()
-    .AddMeter("Cntryl.Fitz")
+    .AddFitzInstrumentation()
     .Build();
 ```
 
-When configured in the application, W3C trace propagation is also the Fitz default convention:
-propagate `traceparent`, `tracestate`, and configured baggage when publishing or requesting work,
-extract it when consuming work, and never record message bodies or non-trace headers.
+Every operation produces one span and one duration measurement, whether it succeeds or fails.
+Span names are `{operation} {destination}`.
+
+| Domain | Operations | Duration instrument |
+| --- | --- | --- |
+| `kv` | `begin`, `get`, `get_batch`, `put`, `insert`, `delete`, `delete_range`, `scan`, `commit`, `rollback`, `drop`, `subscribe`, `unsubscribe` | `fitz.kv.operation.duration` |
+| `stream` | `begin`, `append`, `commit`, `rollback`, `read` (per page), `last`, `get_metadata`, `drop`, `subscribe`, `unsubscribe` | `fitz.stream.operation.duration` |
+| `lease` | `acquire`, `renew`, `release`, `query`, `list`, `subscribe`, `unsubscribe` | `fitz.lease.operation.duration` |
+| `rpc` | `call` (the whole response stream), `process` (a worker's handler), `register_worker`, `unregister_worker` | `fitz.rpc.operation.duration` |
+| `schedule` | `create`, `create_batch`, `list`, `cancel`, `subscribe`, `unsubscribe` | `fitz.schedule.operation.duration` |
+| `queue` | `send`, `receive`, `extend`, `complete`, `nack`, `subscribe`, `unsubscribe` | `messaging.client.operation.duration` |
+| `notice` | `send`, `receive` (span only), `subscribe`, `unsubscribe`, `unsubscribe_all` | `messaging.client.operation.duration` |
+
+`send` also counts `messaging.client.sent.messages`, including failed sends, and a KV conflict
+counts `fitz.kv.conflict`.
+
+| Attribute | On | Value |
+| --- | --- | --- |
+| `outcome` | spans and metrics | `success`, `error`, `conflict`, `canceled`, or `empty` (a reserve that found nothing) |
+| `error.type` | spans and metrics, failures only | The Fitz error code, such as `1053`; a client-side code or exception type name where there is none |
+| `messaging.system`, `messaging.destination.name`, `messaging.operation.name`, `messaging.operation.type` | queue and notice | |
+| `db.system.name`, `db.operation.name` | KV | |
+| `fitz.operation.name` | stream, lease, RPC, schedule | |
+| `fitz.route.template` | all but queue and notice | |
+| `fitz.request_gate.wait` | spans | Seconds spent waiting for a request slot, when the request waited |
+| `fitz.request.retry_count` | spans | Automatic retries, when there were any |
+| `messaging.message.body.size` | `send` spans | Bytes |
+
+A conflict is `1053` (isolation), `1055` (insert of an existing key), or `2050` (stream offset).
+
+A queue `receive` with a `wait` creates its span only when it returns items or fails, so an idle
+worker leaves no spans; each empty poll is still measured with outcome `empty`. The periodic
+reconciliation of a lease observer creates no spans. Subscriptions create a span when they
+subscribe and unsubscribe, not while idle.
+
+### Names, routes, and privacy
+
+Keys, values, bodies, exception messages, and concrete routes are never recorded by default.
+The destination in span names and metric tags is the route scheme, such as `queue`. Register
+templates to distinguish routes without creating a series per identifier:
+
+```csharp
+Observability = new FitzObservabilityOptions
+{
+    RouteTemplates = ["queue://*/orders/*", "kv://*/users/*"],
+    IncludeRouteInSpans = false, // true adds the concrete route to spans as fitz.route
+};
+```
+
+Operations without a single route (`get_batch`, `create_batch`, schedule `list`,
+`unsubscribe_all`) are always named by scheme.
+
+### Trace context
+
+When the broker negotiates the `trace_context` capability (ID 5), each request carries the W3C
+`traceparent` and `tracestate` of the current activity, which is the operation's span when the
+source is subscribed. A queue `receive` with a `wait` carries the caller's context, because its
+span does not exist yet. Nothing extra is sent to a broker without the capability, or when the
+value would exceed 1,024 bytes. Baggage is not propagated.
+
+On delivery:
+
+- An RPC worker's handler runs inside a `process rpc` span whose parent is the caller, when the
+  source is subscribed.
+- A notice carries the publisher's context in `NoticeMessage.TraceContext`, and its receipt is
+  recorded as a `receive notice` span under it. Messages are consumed by your own loop, so start
+  your processing activity with that parent, or link to each context when processing a batch.
+
+Queue `receive` and stream `read` and commit notifications do not carry trace context yet: the
+broker would have to store it with each message. A consumer of those cannot be joined to its
+producer's trace.
 
 If you supply a custom `ITransport` via `ClientConfig.TransportFactory`, override
 `ITransport.TransportName` with a constant so it is labelled in telemetry; it defaults to

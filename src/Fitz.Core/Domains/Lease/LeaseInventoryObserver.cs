@@ -481,7 +481,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
                 try
                 {
-                    var relisted = await ListAllAsync(ct).ConfigureAwait(false);
+                    var relisted = await ListAllAsync(ct, traced: false).ConfigureAwait(false);
                     lock (_gate)
                     {
                         if (_isReady && _pendingRoutes.Count == 0)
@@ -509,7 +509,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
     static TimeSpan NextReconciliationDelay(LeaseObserveOptions options) =>
         Jitter.Apply(options.ReconciliationInterval, options.ReconciliationJitterRatio);
 
-    async Task<Dictionary<string, LeaseListItem>> ListAllAsync(CancellationToken ct)
+    async Task<Dictionary<string, LeaseListItem>> ListAllAsync(CancellationToken ct, bool traced = true)
     {
         const int maxPages = 10_000;
         using var listDeadline = new CancellationTokenSource(_options.ListTimeout, _time);
@@ -528,7 +528,18 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
                     throw new LeaseException($"LIST exceeded the {maxPages}-page safety limit", "LIST_PAGE_LIMIT_EXCEEDED");
                 }
 
-                var page = await _client.ListAsync(_pattern, cursor, limit: null, listToken).ConfigureAwait(false);
+                // Periodic reconciliation is a poll, which gets no span of its own.
+                LeaseListResult page;
+
+                if (traced)
+                {
+                    page = await _client.ListAsync(_pattern, cursor, limit: null, listToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    page = await _client.ListCoreAsync(_pattern, cursor, limit: null, listToken).ConfigureAwait(false);
+                }
+
 
                 foreach (var item in page.Items)
                 {

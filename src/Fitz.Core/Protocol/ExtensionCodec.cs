@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Cntryl.Fitz.Observability;
 
 namespace Cntryl.Fitz.Protocol;
 
@@ -6,7 +7,7 @@ namespace Cntryl.Fitz.Protocol;
 static class ExtensionCodec
 {
     internal const byte PresentFlag = 4;
-    internal static ReadOnlySpan<byte> ClientCapabilities => [0, 4, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4];
+    internal static ReadOnlySpan<byte> ClientCapabilities => [0, 5, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5];
 
     internal static byte[] Encode(ReadOnlySpan<byte> core, ushort fieldId, ReadOnlySpan<byte> value)
     {
@@ -23,7 +24,7 @@ static class ExtensionCodec
         return result;
     }
 
-    internal static (ReadOnlyMemory<byte> Core, uint CapabilityMask, ServerLimits? ServerLimits) Decode(Frame frame)
+    internal static (ReadOnlyMemory<byte> Core, uint CapabilityMask, ServerLimits? ServerLimits, ReadOnlyMemory<byte> TraceContext) Decode(Frame frame)
     {
         var handshake = frame.MessageType == MessageTypes.Hello;
 
@@ -32,7 +33,7 @@ static class ExtensionCodec
             if (handshake)
                 throw new ProtocolException("HELLO requires explicit capability extensions.");
 
-            return (frame.Payload, 0, null);
+            return (frame.Payload, 0, null, default);
         }
 
         var payload = frame.Payload.Span;
@@ -51,6 +52,10 @@ static class ExtensionCodec
         var limitsSeen = false;
         ServerLimits? serverLimits = null;
         uint mask = 0;
+        // Only these delivered messages define trace_context, always as field 1.
+        var carriesTrace = frame.MessageType is MessageTypes.NoticeNotify or MessageTypes.RpcRequest;
+        var traceFields = 0;
+        ReadOnlyMemory<byte> traceContext = default;
 
         while (cursor < payload.Length)
         {
@@ -87,7 +92,7 @@ static class ExtensionCodec
 
                     previous = capability;
 
-                    if (capability is >= 1 and <= 4)
+                    if (capability is >= 1 and <= TraceContextWire.Capability)
                         mask |= 1u << (int)capability;
                 }
             }
@@ -106,6 +111,12 @@ static class ExtensionCodec
                     BinaryPrimitives.ReadUInt64BigEndian(value[16..]));
             }
 
+            if (carriesTrace && id == 1)
+            {
+                // The field is not repeatable, so a repeated one is malformed and ignored.
+                traceContext = ++traceFields == 1 ? frame.Payload.Slice(cursor, (int)length) : default;
+            }
+
             cursor += (int)length;
         }
 
@@ -113,6 +124,6 @@ static class ExtensionCodec
         if (handshake && !capabilitiesSeen)
             throw new ProtocolException("HELLO capability list is missing.");
 
-        return (frame.Payload.Slice(4, (int)coreLength), mask, serverLimits);
+        return (frame.Payload.Slice(4, (int)coreLength), mask, serverLimits, traceContext);
     }
 }

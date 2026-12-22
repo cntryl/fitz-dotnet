@@ -1,3 +1,4 @@
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -10,7 +11,7 @@ sealed class QueueReservedItem : QueueItem
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _requestFn;
     readonly SessionLatch _session;
     bool _completing;
-    readonly Func<uint, bool>? _supportsNack;
+    readonly HandleContext _context;
 
     internal QueueReservedItem(
         string route,
@@ -19,18 +20,24 @@ sealed class QueueReservedItem : QueueItem
         ulong token,
         Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> requestFn,
         Func<Action, IDisposable>? registerOnDisconnect = null,
-        Func<uint, bool>? supportsNack = null
+        HandleContext? context = null
     )
         : base(route, body)
     {
         _id = id;
         _token = token;
         _requestFn = requestFn;
-        _supportsNack = supportsNack;
+        _context = context ?? HandleContext.Default;
         _session = new SessionLatch(registerOnDisconnect);
     }
 
-    public override async Task ExtendAsync(TimeSpan lease, CancellationToken ct = default)
+    public override Task ExtendAsync(TimeSpan lease, CancellationToken ct = default) =>
+        Operations.QueueExtend.IsEnabled
+            ? FitzOperation.RunAsync(Operations.QueueExtend, _context.Observability, Route, (this, lease, ct),
+                static s => s.Item1.ExtendCoreAsync(s.lease, s.ct))
+            : ExtendCoreAsync(lease, ct);
+
+    async Task ExtendCoreAsync(TimeSpan lease, CancellationToken ct)
     {
         var leaseSeconds = WireDuration.ToSeconds(lease, nameof(lease));
         ArgumentOutOfRangeException.ThrowIfZero(leaseSeconds, nameof(lease));
@@ -51,16 +58,28 @@ sealed class QueueReservedItem : QueueItem
         }
     }
 
-    public override Task CompleteAsync(CancellationToken ct = default) => CompleteCoreAsync(_token, ct);
+    public override Task CompleteAsync(CancellationToken ct = default) => ObserveCompleteAsync(_token, ct);
 
-    public override Task CompleteWithTokenAsync(ulong token, CancellationToken ct = default) => CompleteCoreAsync(token, ct);
+    public override Task CompleteWithTokenAsync(ulong token, CancellationToken ct = default) => ObserveCompleteAsync(token, ct);
 
-    public override async Task NackAsync(TimeSpan visibilityDelay = default, CancellationToken ct = default)
+    Task ObserveCompleteAsync(ulong token, CancellationToken ct) =>
+        Operations.QueueComplete.IsEnabled
+            ? FitzOperation.RunAsync(Operations.QueueComplete, _context.Observability, Route, (this, token, ct),
+                static s => s.Item1.CompleteCoreAsync(s.token, s.ct))
+            : CompleteCoreAsync(token, ct);
+
+    public override Task NackAsync(TimeSpan visibilityDelay = default, CancellationToken ct = default) =>
+        Operations.QueueNack.IsEnabled
+            ? FitzOperation.RunAsync(Operations.QueueNack, _context.Observability, Route, (this, visibilityDelay, ct),
+                static s => s.Item1.NackCoreAsync(s.visibilityDelay, s.ct))
+            : NackCoreAsync(visibilityDelay, ct);
+
+    async Task NackCoreAsync(TimeSpan visibilityDelay, CancellationToken ct)
     {
         ThrowIfClosed();
         var seconds = WireDuration.ToSeconds(visibilityDelay, nameof(visibilityDelay));
 
-        if (_supportsNack?.Invoke(2) != true)
+        if (_context.SupportsCapability?.Invoke(2) != true)
             throw new NotSupportedException("Queue NACK capability was not negotiated.");
 
         BeginCompletion();

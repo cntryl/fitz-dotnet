@@ -1,3 +1,4 @@
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -6,13 +7,13 @@ namespace Cntryl.Fitz.Domains.Stream;
 /// <summary>
 /// The default <see cref="IStreamSession"/>. Obtained from <see cref="StreamClient"/>.
 /// </summary>
-sealed class StreamSession : IStreamSession
+class StreamSession : IStreamSession
 {
     static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
 
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly ulong _sessionId;
-    readonly TimeProvider _time;
+    readonly HandleContext _context;
     readonly SessionLatch _session;
     readonly SemaphoreSlim _finalizationGate = new(1, 1);
     readonly CancellationTokenSource _closing = new();
@@ -23,18 +24,27 @@ sealed class StreamSession : IStreamSession
         Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> request,
         ulong sessionId,
         Func<Action, IDisposable>? registerOnDisconnect = null,
-        TimeProvider? timeProvider = null
+        HandleContext? context = null
     )
     {
         _request = request;
         _sessionId = sessionId;
-        _time = timeProvider ?? TimeProvider.System;
+        _context = context ?? HandleContext.Default;
         _closingToken = _closing.Token;
         _session = new SessionLatch(registerOnDisconnect);
     }
 
+    /// <summary>The route for spans and metrics, kept only when the client records routes or templates.</summary>
+    private protected virtual string? ObservedRoute => null;
+
     /// <inheritdoc />
-    public async Task<ulong?> AppendAsync(ulong expectedOffset, ReadOnlyMemory<byte> body, ReadOnlyMemory<byte>? metadata = null, string? discriminator = null, CancellationToken ct = default)
+    public Task<ulong?> AppendAsync(ulong expectedOffset, ReadOnlyMemory<byte> body, ReadOnlyMemory<byte>? metadata = null, string? discriminator = null, CancellationToken ct = default) =>
+        Operations.StreamAppend.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamAppend, _context.Observability, ObservedRoute, (this, expectedOffset, body, metadata, discriminator, ct),
+                static s => s.Item1.AppendCoreAsync(s.expectedOffset, s.body, s.metadata, s.discriminator, s.ct))
+            : AppendCoreAsync(expectedOffset, body, metadata, discriminator, ct);
+
+    async Task<ulong?> AppendCoreAsync(ulong expectedOffset, ReadOnlyMemory<byte> body, ReadOnlyMemory<byte>? metadata, string? discriminator, CancellationToken ct)
     {
         ThrowIfClosed();
 
@@ -74,7 +84,13 @@ sealed class StreamSession : IStreamSession
     }
 
     /// <inheritdoc />
-    public async Task CommitAsync(StreamCommitMode mode, CancellationToken ct = default)
+    public Task CommitAsync(StreamCommitMode mode, CancellationToken ct = default) =>
+        Operations.StreamCommit.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamCommit, _context.Observability, ObservedRoute, (this, mode, ct),
+                static s => s.Item1.CommitCoreAsync(s.mode, s.ct))
+            : CommitCoreAsync(mode, ct);
+
+    async Task CommitCoreAsync(StreamCommitMode mode, CancellationToken ct)
     {
         var wireMode = mode switch
         {
@@ -135,7 +151,7 @@ sealed class StreamSession : IStreamSession
 
         try
         {
-            using var cleanupDeadline = new CancellationTokenSource(CleanupBudget, _time);
+            using var cleanupDeadline = new CancellationTokenSource(CleanupBudget, _context.Time);
             await RollbackCoreAsync(cleanupDeadline.Token).ConfigureAwait(false);
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
@@ -158,7 +174,16 @@ sealed class StreamSession : IStreamSession
 
         using var writer = new BinaryBufferWriter();
         writer.WriteU64(_sessionId);
-        await ExpectStatusAsync(MessageTypes.StreamRollback, writer.WrittenMemory, "ROLLBACK", ct).ConfigureAwait(false);
+
+        if (Operations.StreamRollback.IsEnabled)
+        {
+            await FitzOperation.RunAsync(Operations.StreamRollback, _context.Observability, ObservedRoute, (this, Payload: writer.WrittenMemory, ct),
+                static s => s.Item1.ExpectStatusAsync(MessageTypes.StreamRollback, s.Payload, "ROLLBACK", s.ct)).ConfigureAwait(false);
+        }
+        else
+        {
+            await ExpectStatusAsync(MessageTypes.StreamRollback, writer.WrittenMemory, "ROLLBACK", ct).ConfigureAwait(false);
+        }
     }
 
     async Task ExpectStatusAsync(ushort messageType, ReadOnlyMemory<byte> payload, string operation, CancellationToken ct)
