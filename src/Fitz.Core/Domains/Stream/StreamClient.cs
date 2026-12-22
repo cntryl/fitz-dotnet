@@ -24,6 +24,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     readonly FitzConnection? _connection;
     readonly FitzObservabilityOptions? _observability;
     readonly TimeProvider _time;
+    readonly HandleContext _handleContext;
     readonly SubscriptionTable<StreamCommitEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
     readonly object _sequenceGate = new();
@@ -46,6 +47,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     {
         _connection = connection;
         _observability = connection.Observability;
+        _handleContext = new HandleContext(_time, _observability);
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -75,6 +77,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     {
         _request = request;
         _time = timeProvider ?? TimeProvider.System;
+        _handleContext = new HandleContext(_time);
         _registerOnDisconnect = registerOnDisconnect;
         _retryRequest = retryRequest;
         _subscriptions = new SubscriptionTable<StreamCommitEvent>(
@@ -149,7 +152,15 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         var response = await session.RequestAsync(MessageTypes.StreamBegin, writer.WrittenMemory, ct).ConfigureAwait(false);
         var sessionId = StreamWireHelpers.ReadBeginSessionId(response);
         session.EnsureValid();
-        return new StreamSession(session.BoundRequest, sessionId, session.RegisterOnDisconnect, _time, route, _observability);
+
+        if (!_handleContext.NeedsRoute)
+            return new StreamSession(session.BoundRequest, sessionId, session.RegisterOnDisconnect, _handleContext);
+
+        // Read back from the request: using the parameter here would keep it alive across the wait
+        // above, which costs memory for clients that do not need it.
+        var requestedRoute = new BinaryBufferReader(writer.WrittenMemory).ReadString();
+        return new RoutedStreamSession(
+            session.BoundRequest, sessionId, session.RegisterOnDisconnect, _handleContext, requestedRoute);
     }
 
     /// <inheritdoc />

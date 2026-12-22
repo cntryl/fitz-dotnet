@@ -21,6 +21,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     readonly FitzObservabilityOptions? _observability;
     readonly Func<bool> _supportsExclusiveScan;
     readonly TimeProvider _time;
+    readonly HandleContext _handleContext;
     readonly SubscriptionTable<KvNotification> _subscriptions;
     readonly IDisposable? _connectionBinding;
     bool _disposed;
@@ -38,6 +39,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     {
         _connection = connection;
         _observability = connection.Observability;
+        _handleContext = new HandleContext(_time, _observability);
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -63,6 +65,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     {
         _request = request;
         _time = timeProvider ?? TimeProvider.System;
+        _handleContext = new HandleContext(_time);
         _registerOnDisconnect = registerOnDisconnect;
         _retryRequest = retryRequest;
         _subscriptions = new SubscriptionTable<KvNotification>(
@@ -164,8 +167,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
             session.RegisterOnDisconnect,
             session.BindRetry(_retryRequest),
             _supportsExclusiveScan,
-            _time,
-            _observability);
+            _handleContext);
     }
 
     /// <inheritdoc />

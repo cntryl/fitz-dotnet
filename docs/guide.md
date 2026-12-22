@@ -520,7 +520,7 @@ visible events in order.
 
 ```csharp
 var id = await client.Schedule.CreateAsync(
-    "schedule://prod/billing/nightly", "0 2 * * *", ScheduleDeliveryMode.Once, payload, ct);
+    "schedule://prod/billing/reports/nightly", "0 2 * * *", ScheduleDeliveryMode.Once, payload, ct);
 ```
 
 `Broadcast` delivers each firing to every current subscriber; `Once` delivers it to exactly

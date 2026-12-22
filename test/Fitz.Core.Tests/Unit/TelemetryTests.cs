@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Cntryl.Fitz.Domains.Stream;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using static Cntryl.Fitz.Core.Tests.Unit.ScriptedBroker;
@@ -368,6 +369,56 @@ public sealed class TelemetryTests
     }
 
     [Fact]
+    public async Task ShouldNameByTemplateGivenRegisteredTemplateWhenStreamSessionIsUsed()
+    {
+        // Arrange
+        await using var broker = DomainBroker();
+        broker.Replies[MessageTypes.StreamCommit] = () => new byte[5];
+        await using var client = await ConnectAsync(broker, new FitzObservabilityOptions
+        {
+            RouteTemplates = ["stream://*/orders/*"],
+            IncludeRouteInSpans = true,
+        });
+        using var telemetry = new TelemetryCapture();
+
+        // Act
+        await using (var session = await client.Stream.BeginAsync("stream://acme/orders/created", "metadata"u8.ToArray()))
+        {
+            await session.AppendAsync(0, "body"u8.ToArray());
+            await session.CommitAsync(StreamCommitMode.Sync);
+        }
+
+        // Assert
+        Assert.All(["begin", "append", "commit"], operation =>
+        {
+            var span = telemetry.Single($"{operation} stream://*/orders/*");
+            Assert.Equal("stream://*/orders/*", Tag(span, "fitz.route.template"));
+            Assert.Equal("stream://acme/orders/created", Tag(span, "fitz.route"));
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task ShouldKeepRouteOnlyGivenOptionsThatUseItWhenStreamSessionBegins(bool includeRoute, bool template, bool expected)
+    {
+        // Arrange
+        await using var broker = DomainBroker();
+        await using var client = await ConnectAsync(broker, new FitzObservabilityOptions
+        {
+            RouteTemplates = template ? ["stream://*/orders/*"] : [],
+            IncludeRouteInSpans = includeRoute,
+        });
+
+        // Act
+        await using var session = await client.Stream.BeginAsync("stream://acme/orders/created");
+
+        // Assert
+        Assert.Equal(expected, session is RoutedStreamSession);
+    }
+
+    [Fact]
     public async Task ShouldOmitKeysValuesBodiesAndRoutesGivenDefaultOptionsWhenOperationsSucceedOrFail()
     {
         // Arrange
@@ -685,6 +736,7 @@ public sealed class TelemetryTests
                 enabled |= operation.IsEnabled;
 
             enabled |= FitzOperation.Current is not null;
+            enabled |= FitzOperation.Performing(Operations.RpcCall) is not null;
         }
 
         return enabled;

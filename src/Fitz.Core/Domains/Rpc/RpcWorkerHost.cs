@@ -184,11 +184,10 @@ sealed class RpcWorkerHost : IDisposable
             return;
 
 
-        var queued = new QueuedInvocation(
-            request,
-            receivedAt,
-            Multiplexer.DeliveryTraceContext == default ? null : Multiplexer.DeliveryTraceContext,
-            connectionClosed);
+        var parent = Multiplexer.DeliveryTraceContext;
+        var queued = parent == default
+            ? new QueuedInvocation(request, receivedAt, connectionClosed)
+            : new TracedInvocation(request, receivedAt, parent, connectionClosed);
         lock (_sync)
         {
             if (FindWorkerLocked(request.Route, requireCapacity: false) is null || !_queued.TryAdd(queued.Id, queued))
@@ -225,17 +224,10 @@ sealed class RpcWorkerHost : IDisposable
 
         try
         {
-            using var operation = StartProcessing(request.Route, queued.TraceContext is ActivityContext parent ? parent : default);
-
-            if (reject)
-            {
-                operation?.Fail(FitzErrorCodes.RpcBackpressure);
-                await SendBusyAsync(request, queued.ConnectionClosed).ConfigureAwait(false);
-            }
+            if (Operations.RpcProcess.IsEnabled)
+                await ObserveProcessingAsync(request, queued, reject, ct).ConfigureAwait(false);
             else
-            {
-                await InvokeAsync(request, queued.ReceivedAt, operation, queued.ConnectionClosed, ct).ConfigureAwait(false);
-            }
+                await ProcessAsync(request, queued, reject, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -244,22 +236,28 @@ sealed class RpcWorkerHost : IDisposable
         }
     }
 
-    // Only called from DispatchAsync, whose return restores the dispatcher's ambient activity.
-    FitzOperation? StartProcessing(string route, ActivityContext parent)
-    {
-        if (!Operations.RpcProcess.IsEnabled)
-            return null;
+    Task ProcessAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct) =>
+        reject
+            ? SendBusyAsync(request, queued.ConnectionClosed)
+            : InvokeAsync(request, queued.ReceivedAt, queued.ConnectionClosed, ct);
 
+    async Task ObserveProcessingAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct)
+    {
         // Without a remote parent the span starts a new trace, not a child of whatever the
-        // dispatcher's thread happened to capture.
+        // dispatcher's thread happened to capture. Returning restores the ambient activity.
         Activity.Current = null;
-        return FitzOperation.Start(Operations.RpcProcess, _observability, route, parent);
+        var parent = queued is TracedInvocation traced ? traced.TraceContext : default;
+        using var operation = FitzOperation.Start(Operations.RpcProcess, _observability, request.Route, parent);
+
+        if (reject)
+            operation.Fail(FitzErrorCodes.RpcBackpressure);
+
+        await ProcessAsync(request, queued, reject, ct).ConfigureAwait(false);
     }
 
     async Task InvokeAsync(
         RpcInboundRequest request,
         long receivedAt,
-        FitzOperation? operation,
         CancellationToken connectionClosed,
         CancellationToken ct
     )
@@ -299,7 +297,7 @@ sealed class RpcWorkerHost : IDisposable
 
                     if (reserved is null)
                     {
-                        operation?.Fail(FitzErrorCodes.RpcBackpressure);
+                        FitzOperation.Performing(Operations.RpcProcess)?.Fail(FitzErrorCodes.RpcBackpressure);
                         await SendBusyAsync(request, connectionClosed).ConfigureAwait(false);
                         return;
                     }
@@ -309,7 +307,7 @@ sealed class RpcWorkerHost : IDisposable
                         new RpcRequest(request.Route, request.Body, RemainingBudget(request, receivedAt), _time),
                         writer,
                         invocation.Token).ConfigureAwait(false);
-                    operation?.Succeed();
+                    FitzOperation.Performing(Operations.RpcProcess)?.Succeed();
                 }
                 catch (OperationCanceledException) when (invocation.IsCancellationRequested)
                 {
@@ -317,7 +315,7 @@ sealed class RpcWorkerHost : IDisposable
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
-                operation?.Fail(error);
+                FitzOperation.Performing(Operations.RpcProcess)?.Fail(error);
 
                 if (!writer.IsEnded)
                 {
@@ -645,7 +643,7 @@ sealed class RpcWorkerHost : IDisposable
     }
 
     /// <summary>A received request waiting for the dispatcher; <see cref="Request"/> is cleared once claimed or discarded.</summary>
-    sealed class QueuedInvocation(RpcInboundRequest request, long receivedAt, object? traceContext, CancellationToken connectionClosed)
+    class QueuedInvocation(RpcInboundRequest request, long receivedAt, CancellationToken connectionClosed)
     {
         internal Guid Id { get; } = request.InvocationId;
 
@@ -656,8 +654,16 @@ sealed class RpcWorkerHost : IDisposable
         internal long ReceivedAt { get; } = receivedAt;
 
         internal CancellationToken ConnectionClosed { get; } = connectionClosed;
+    }
 
-        // A boxed ActivityContext, when the request delivered one.
-        internal object? TraceContext { get; } = traceContext;
+    /// <summary>A received request that carried its caller's trace context.</summary>
+    sealed class TracedInvocation(
+        RpcInboundRequest request,
+        long receivedAt,
+        ActivityContext traceContext,
+        CancellationToken connectionClosed
+    ) : QueuedInvocation(request, receivedAt, connectionClosed)
+    {
+        internal ActivityContext TraceContext { get; } = traceContext;
     }
 }

@@ -32,6 +32,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     readonly FitzConnection? _connection;
     readonly FitzObservabilityOptions? _observability;
     readonly TimeProvider _time;
+    readonly HandleContext _handleContext;
     bool _disposed;
     readonly SubscriptionTable<LeaseChangeEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
@@ -49,6 +50,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     {
         _connection = connection;
         _observability = connection.Observability;
+        _handleContext = new HandleContext(_time, _observability);
         _connectionBinding = _subscriptions.AttachTo(connection, HandleReconnect);
     }
 
@@ -78,6 +80,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     {
         _request = request;
         _time = timeProvider ?? TimeProvider.System;
+        _handleContext = new HandleContext(_time);
         _registerOnDisconnect = registerOnDisconnect;
         _retryRequest = retryRequest;
         _subscriptions = new SubscriptionTable<LeaseChangeEvent>(
@@ -198,7 +201,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
 
         session.EnsureValid();
-        return new LeaseHandle(session.BoundRequest, route, fencedToken, session.RegisterOnDisconnect, _time, _observability);
+        return new LeaseHandle(session.BoundRequest, route, fencedToken, session.RegisterOnDisconnect, _handleContext);
     }
 
     /// <inheritdoc />

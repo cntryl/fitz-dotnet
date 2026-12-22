@@ -24,7 +24,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
     readonly SubscriptionTable<QueueAvailabilityEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
     readonly Func<ushort, ReadOnlyMemory<byte>, byte, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _requestWithFlags;
-    readonly Func<uint, bool>? _supportsCapability;
+    readonly HandleContext _handleContext = HandleContext.Default;
     bool _disposed;
 
     internal QueueClient(FitzConnection connection)
@@ -37,9 +37,9 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
             connection.Time)
     {
         _requestWithFlags = connection.RequestWithFlagsAsync;
-        _supportsCapability = id => connection.Capabilities.SupportsCapability(id);
         _connection = connection;
         _observability = connection.Observability;
+        _handleContext = new HandleContext(connection.Time, _observability, id => connection.Capabilities.SupportsCapability(id));
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -150,7 +150,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
         if (configuredTtlHours is { } ttlHours)
         {
-            if (_supportsCapability?.Invoke(1) != true || _requestWithFlags is null)
+            if (_handleContext.SupportsCapability?.Invoke(1) != true || _requestWithFlags is null)
                 throw new NotSupportedException("Queue TTL capability was not negotiated.");
 
             var ttl = new byte[4];
@@ -308,8 +308,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
                 itemToken,
                 session.BoundRequest,
                 session.RegisterOnDisconnect,
-                _supportsCapability,
-                _observability);
+                _handleContext);
         }
 
 

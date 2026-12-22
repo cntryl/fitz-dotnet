@@ -17,8 +17,7 @@ sealed class LeaseHandle : ILease
 
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly SessionLatch _session;
-    readonly TimeProvider _time;
-    readonly FitzObservabilityOptions? _observability;
+    readonly HandleContext _context;
     bool _disposed;
     readonly SemaphoreSlim _operationGate = new(1, 1);
     readonly CancellationTokenSource _closing = new();
@@ -31,13 +30,11 @@ sealed class LeaseHandle : ILease
         string route,
         ulong token,
         Func<Action, IDisposable>? registerOnDisconnect = null,
-        TimeProvider? timeProvider = null,
-        FitzObservabilityOptions? observability = null
+        HandleContext? context = null
     )
     {
-        _observability = observability;
         _request = request;
-        _time = timeProvider ?? TimeProvider.System;
+        _context = context ?? HandleContext.Default;
         _closingToken = _closing.Token;
         Route = route;
         FencingToken = token;
@@ -71,7 +68,7 @@ sealed class LeaseHandle : ILease
             {
                 if (Operations.LeaseRenew.IsEnabled)
                 {
-                    await FitzOperation.RunAsync(Operations.LeaseRenew, _observability, Route, (this, ttlSecs, ct),
+                    await FitzOperation.RunAsync(Operations.LeaseRenew, _context.Observability, Route, (this, ttlSecs, ct),
                         static s => s.Item1.SendTokenTtlAsync(MessageTypes.LeaseRenew, s.ttlSecs, "EXTEND", s.ct)).ConfigureAwait(false);
                 }
                 else
@@ -127,7 +124,7 @@ sealed class LeaseHandle : ILease
         {
             if (!_session.IsClosed)
             {
-                using var cleanupDeadline = new CancellationTokenSource(CleanupBudget, _time);
+                using var cleanupDeadline = new CancellationTokenSource(CleanupBudget, _context.Time);
                 await ReleaseCoreAsync(cleanupDeadline.Token).ConfigureAwait(false);
             }
         }
@@ -150,7 +147,7 @@ sealed class LeaseHandle : ILease
     // Callers hold the gate, or have drained it during disposal.
     Task ReleaseCoreAsync(CancellationToken ct) =>
         Operations.LeaseRelease.IsEnabled
-            ? FitzOperation.RunAsync(Operations.LeaseRelease, _observability, Route, (this, ct),
+            ? FitzOperation.RunAsync(Operations.LeaseRelease, _context.Observability, Route, (this, ct),
                 static s => s.Item1.SendReleaseAsync(s.ct))
             : SendReleaseAsync(ct);
 

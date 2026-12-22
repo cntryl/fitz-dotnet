@@ -47,6 +47,14 @@ sealed class FitzOperation : IDisposable
     /// <summary>The operation the current asynchronous flow is performing, if it is observed.</summary>
     internal static FitzOperation? Current => Ambient.Value;
 
+    /// <summary>
+    /// The operation the current flow is performing, if it is <paramref name="info"/> and observed.
+    /// Lets code beneath an operation report on it without carrying a reference that costs memory
+    /// when nothing is listening.
+    /// </summary>
+    internal static FitzOperation? Performing(OperationInfo info) =>
+        Ambient.Value is { _disposed: false } operation && ReferenceEquals(operation._info, info) ? operation : null;
+
     /// <summary>Starts observing an operation.</summary>
     /// <param name="info">The operation.</param>
     /// <param name="options">The client's observability options.</param>

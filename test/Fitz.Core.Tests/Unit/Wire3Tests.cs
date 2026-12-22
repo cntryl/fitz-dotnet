@@ -5,6 +5,7 @@ using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Domains.Queue;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
 
@@ -124,7 +125,7 @@ public sealed class Wire3Tests
             sentType = type;
             sentPayload = payload.ToArray();
             return ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 0 });
-        }, supportsNack: _ => true);
+        }, context: new HandleContext(TimeProvider.System, SupportsCapability: _ => true));
         await using var reservation = item;
         // Act
         await item.NackAsync(TimeSpan.FromSeconds(60));

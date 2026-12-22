@@ -1,6 +1,7 @@
 using Cntryl.Fitz.Domains.Kv;
 using Cntryl.Fitz.Domains.Stream;
 using Cntryl.Fitz.Protocol;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
 
@@ -14,7 +15,7 @@ public sealed class CleanupBudgetTimingTests
         // Arrange
         var time = new ManualTimeProvider();
         var broker = new StalledBroker();
-        var transaction = new KvTransaction(broker.RequestAsync, "kv://prod/app/data", 7, timeProvider: time);
+        var transaction = new KvTransaction(broker.RequestAsync, "kv://prod/app/data", 7, context: new HandleContext(time));
 
         // Act
         var disposal = transaction.DisposeAsync().AsTask();
@@ -35,7 +36,7 @@ public sealed class CleanupBudgetTimingTests
         // Arrange
         var time = new ManualTimeProvider();
         var broker = new StalledBroker();
-        var session = new StreamSession(broker.RequestAsync, 7, timeProvider: time);
+        var session = new StreamSession(broker.RequestAsync, 7, context: new HandleContext(time));
 
         // Act
         var disposal = session.DisposeAsync().AsTask();

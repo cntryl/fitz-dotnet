@@ -1715,8 +1715,19 @@ sealed class FitzConnection : IAsyncDisposable
         if (pending.IsCompletedSuccessfully)
             return pending.Result;
 
-        var operation = FitzOperation.Current;
-        var waitStarted = operation is null ? 0 : Time.GetTimestamp();
+        // A separate method, because locals here are carried through every request, even one that
+        // never waits.
+        if (FitzOperation.Current is { } operation)
+            return await MeasureGateWaitAsync(pending, operation).ConfigureAwait(false);
+
+        var slot = await pending.ConfigureAwait(false);
+        _requestMetrics?.AdmissionChanged();
+        return slot;
+    }
+
+    async ValueTask<RequestGate.Releaser> MeasureGateWaitAsync(ValueTask<RequestGate.Releaser> pending, FitzOperation operation)
+    {
+        var started = Time.GetTimestamp();
 
         try
         {
@@ -1726,7 +1737,7 @@ sealed class FitzConnection : IAsyncDisposable
         }
         finally
         {
-            operation?.AddGateWait(Time.GetElapsedTime(waitStarted));
+            operation.AddGateWait(Time.GetElapsedTime(started));
         }
     }
 

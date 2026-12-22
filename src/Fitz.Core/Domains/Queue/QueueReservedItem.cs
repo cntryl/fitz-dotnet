@@ -11,8 +11,7 @@ sealed class QueueReservedItem : QueueItem
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _requestFn;
     readonly SessionLatch _session;
     bool _completing;
-    readonly Func<uint, bool>? _supportsNack;
-    readonly FitzObservabilityOptions? _observability;
+    readonly HandleContext _context;
 
     internal QueueReservedItem(
         string route,
@@ -21,22 +20,20 @@ sealed class QueueReservedItem : QueueItem
         ulong token,
         Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> requestFn,
         Func<Action, IDisposable>? registerOnDisconnect = null,
-        Func<uint, bool>? supportsNack = null,
-        FitzObservabilityOptions? observability = null
+        HandleContext? context = null
     )
         : base(route, body)
     {
         _id = id;
         _token = token;
         _requestFn = requestFn;
-        _supportsNack = supportsNack;
-        _observability = observability;
+        _context = context ?? HandleContext.Default;
         _session = new SessionLatch(registerOnDisconnect);
     }
 
     public override Task ExtendAsync(TimeSpan lease, CancellationToken ct = default) =>
         Operations.QueueExtend.IsEnabled
-            ? FitzOperation.RunAsync(Operations.QueueExtend, _observability, Route, (this, lease, ct),
+            ? FitzOperation.RunAsync(Operations.QueueExtend, _context.Observability, Route, (this, lease, ct),
                 static s => s.Item1.ExtendCoreAsync(s.lease, s.ct))
             : ExtendCoreAsync(lease, ct);
 
@@ -67,13 +64,13 @@ sealed class QueueReservedItem : QueueItem
 
     Task ObserveCompleteAsync(ulong token, CancellationToken ct) =>
         Operations.QueueComplete.IsEnabled
-            ? FitzOperation.RunAsync(Operations.QueueComplete, _observability, Route, (this, token, ct),
+            ? FitzOperation.RunAsync(Operations.QueueComplete, _context.Observability, Route, (this, token, ct),
                 static s => s.Item1.CompleteCoreAsync(s.token, s.ct))
             : CompleteCoreAsync(token, ct);
 
     public override Task NackAsync(TimeSpan visibilityDelay = default, CancellationToken ct = default) =>
         Operations.QueueNack.IsEnabled
-            ? FitzOperation.RunAsync(Operations.QueueNack, _observability, Route, (this, visibilityDelay, ct),
+            ? FitzOperation.RunAsync(Operations.QueueNack, _context.Observability, Route, (this, visibilityDelay, ct),
                 static s => s.Item1.NackCoreAsync(s.visibilityDelay, s.ct))
             : NackCoreAsync(visibilityDelay, ct);
 
@@ -82,7 +79,7 @@ sealed class QueueReservedItem : QueueItem
         ThrowIfClosed();
         var seconds = WireDuration.ToSeconds(visibilityDelay, nameof(visibilityDelay));
 
-        if (_supportsNack?.Invoke(2) != true)
+        if (_context.SupportsCapability?.Invoke(2) != true)
             throw new NotSupportedException("Queue NACK capability was not negotiated.");
 
         BeginCompletion();

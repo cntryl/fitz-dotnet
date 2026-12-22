@@ -473,8 +473,12 @@ public sealed class RpcClientTests
         var completed = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var rpc = new RpcClient(
             request: (_, _, _) => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 0, 0, 0, 0, 0 }),
-            send: async (_, payload, sendCancellationToken) =>
+            send: async (messageType, payload, sendCancellationToken) =>
             {
+                // The cleanup acknowledgement follows the handler, so it can arrive during the assertions.
+                if (messageType != MessageTypes.RpcResponse)
+                    return;
+
                 var active = Interlocked.Increment(ref activeSends);
                 lock (sentSync)
                 {

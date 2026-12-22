@@ -195,7 +195,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         var cancellation = new TaskCompletionSource<RpcCancellationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
         var frames = Operations.RpcCall.IsEnabled
             ? ObserveCallAsync(route, body, timeout, cancellation, ct)
-            : CallCoreAsync(route, body, timeout, cancellation, operation: null, ct);
+            : CallCoreAsync(route, body, timeout, cancellation, ct);
         return new RpcCall(frames, cancellation.Task);
     }
 
@@ -210,7 +210,7 @@ sealed class RpcClient : IRpcClient, IDisposable
     )
     {
         using var operation = FitzOperation.Start(Operations.RpcCall, _observability, route);
-        var frames = CallCoreAsync(route, body, timeout, cancellation, operation, ct).GetAsyncEnumerator(ct);
+        var frames = CallCoreAsync(route, body, timeout, cancellation, ct).GetAsyncEnumerator(ct);
 
         try
         {
@@ -244,7 +244,6 @@ sealed class RpcClient : IRpcClient, IDisposable
         ReadOnlyMemory<byte> body,
         TimeSpan? timeout,
         TaskCompletionSource<RpcCancellationOutcome> cancellation,
-        FitzOperation? operation,
         [EnumeratorCancellation] CancellationToken ct
     )
     {
@@ -340,7 +339,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         {
             // The broker ended the response stream, even if the caller stopped reading it early.
             if (call.IsTerminal)
-                operation?.Succeed();
+                FitzOperation.Performing(Operations.RpcCall)?.Succeed();
 
             lock (_responseSync)
             {
