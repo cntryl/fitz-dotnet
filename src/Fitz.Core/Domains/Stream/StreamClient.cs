@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -21,6 +22,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
     readonly FitzConnection? _connection;
+    readonly FitzObservabilityOptions? _observability;
     readonly TimeProvider _time;
     readonly SubscriptionTable<StreamCommitEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
@@ -43,6 +45,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             connection.Time)
     {
         _connection = connection;
+        _observability = connection.Observability;
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -89,7 +92,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task DropAsync(string selector, StreamCommitMode mode, CancellationToken ct = default)
+    public Task DropAsync(string selector, StreamCommitMode mode, CancellationToken ct = default) =>
+        Operations.StreamDrop.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamDrop, _observability, selector, (this, selector, mode, ct),
+                static s => s.Item1.DropCoreAsync(s.selector, s.mode, s.ct))
+            : DropCoreAsync(selector, mode, ct);
+
+    async Task DropCoreAsync(string selector, StreamCommitMode mode, CancellationToken ct)
     {
         ThrowIfDisposed();
         ScopedDrop.Validate(selector, "stream");
@@ -106,7 +115,18 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<IStreamSession> BeginAsync(string route, ReadOnlyMemory<byte>? ingestMetadata = null, CancellationToken ct = default)
+    public Task<IStreamSession> BeginAsync(string route, ReadOnlyMemory<byte>? ingestMetadata = null, CancellationToken ct = default)
+    {
+        if (Operations.StreamBegin.IsEnabled)
+        {
+            return FitzOperation.RunAsync(Operations.StreamBegin, _observability, route, (this, route, ingestMetadata, ct),
+                static s => s.Item1.BeginCoreAsync(s.route, s.ingestMetadata, s.ct));
+        }
+
+        return BeginCoreAsync(route, ingestMetadata, ct);
+    }
+
+    async Task<IStreamSession> BeginCoreAsync(string route, ReadOnlyMemory<byte>? ingestMetadata, CancellationToken ct)
     {
         ThrowIfDisposed();
         ValidateExactStreamRoute(route);
@@ -129,7 +149,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         var response = await session.RequestAsync(MessageTypes.StreamBegin, writer.WrittenMemory, ct).ConfigureAwait(false);
         var sessionId = StreamWireHelpers.ReadBeginSessionId(response);
         session.EnsureValid();
-        return new StreamSession(session.BoundRequest, sessionId, session.RegisterOnDisconnect, _time);
+        return new StreamSession(session.BoundRequest, sessionId, session.RegisterOnDisconnect, _time, route, _observability);
     }
 
     /// <inheritdoc />
@@ -267,7 +287,23 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         }
     }
 
-    async Task<StreamReadPage> ReadPageAsync(
+    Task<StreamReadPage> ReadPageAsync(
+        string route,
+        ulong startOffset,
+        StreamReadOptions options,
+        ulong? cursorFingerprint,
+        ulong? capturedWatermark,
+        CancellationToken session,
+        CancellationToken ct
+    ) =>
+        Operations.StreamRead.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamRead, _observability, route,
+                (this, route, startOffset, options, cursorFingerprint, capturedWatermark, session, ct),
+                static s => s.Item1.ReadPageCoreAsync(
+                    s.route, s.startOffset, s.options, s.cursorFingerprint, s.capturedWatermark, s.session, s.ct))
+            : ReadPageCoreAsync(route, startOffset, options, cursorFingerprint, capturedWatermark, session, ct);
+
+    async Task<StreamReadPage> ReadPageCoreAsync(
         string route,
         ulong startOffset,
         StreamReadOptions options,
@@ -319,7 +355,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<StreamRecord?> PeekAsync(string route, CancellationToken ct = default)
+    public Task<StreamRecord?> PeekAsync(string route, CancellationToken ct = default) =>
+        Operations.StreamLast.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamLast, _observability, route, (this, route, ct),
+                static s => s.Item1.PeekCoreAsync(s.route, s.ct))
+            : PeekCoreAsync(route, ct);
+
+    async Task<StreamRecord?> PeekCoreAsync(string route, CancellationToken ct)
     {
         ThrowIfDisposed();
         ValidateExactStreamRoute(route);
@@ -344,7 +386,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<StreamMetadata> MetadataAsync(string route, CancellationToken ct = default)
+    public Task<StreamMetadata> MetadataAsync(string route, CancellationToken ct = default) =>
+        Operations.StreamMetadata.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamMetadata, _observability, route, (this, route, ct),
+                static s => s.Item1.MetadataCoreAsync(s.route, s.ct))
+            : MetadataCoreAsync(route, ct);
+
+    async Task<StreamMetadata> MetadataCoreAsync(string route, CancellationToken ct)
     {
         ThrowIfDisposed();
 
@@ -481,7 +529,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         return StreamMetadataScope.Unknown;
     }
 
-    async Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct)
+    Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
+        Operations.StreamSubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamSubscribe, _observability, pattern, (this, pattern, session, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.session, s.ct))
+            : SubscribeWireCoreAsync(pattern, session, ct);
+
+    async Task<ulong> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
@@ -565,7 +619,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         }
     }
 
-    async Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
+    Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct) =>
+        Operations.StreamUnsubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamUnsubscribe, _observability, pattern, (this, pattern, subscriptionId, session, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.pattern, s.subscriptionId, s.session, s.ct))
+            : UnsubscribeWireCoreAsync(pattern, subscriptionId, session, ct);
+
+    async Task UnsubscribeWireCoreAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);

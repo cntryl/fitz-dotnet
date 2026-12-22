@@ -1,5 +1,26 @@
 # Changelog
 
+## 4.7.0
+
+- Emit a span and a duration metric for every KV, stream, lease, RPC, schedule, queue and notice
+  operation, including failures, with the Fitz error code in `error.type`, a `conflict` outcome,
+  and request-gate wait and retry count on the span.
+- Send W3C trace context when the broker negotiates `trace_context` (capability 5), and receive
+  it on notices (`NoticeMessage.TraceContext`) and RPC worker requests.
+- Add `AddFitzInstrumentation()` to `Cntryl.Fitz.DependencyInjection`, which now depends on
+  `OpenTelemetry.Api`.
+- Add `FitzObservabilityOptions.RouteTemplates` and `IncludeRouteInSpans`. Version the
+  `ActivitySource` and `Meter`.
+- **Behavior change:** queue and notice span names and `messaging.destination.name` are now the
+  route scheme or a registered template, not the concrete route (`send queue`, not
+  `send queue://realm/area/resource`). `error.type` is now the Fitz error code, not the exception
+  type name, and `messaging.client.sent.messages` also counts failed sends.
+- **Behavior change:** on `fitz.connect` and `fitz.reconnect`, `network.transport` is `tcp` (with
+  `network.protocol.name` `websocket` where it applies) instead of the transport class name, and
+  is omitted for a custom transport. `server.port` is added, and the error status is the
+  exception type rather than its message. `IFitzTracer` receives the same attributes.
+- `FitzClient.CapabilityIds` can now include 5.
+
 ## 4.6.0
 
 - Reserve connection admission capacity for lease acquire, renew, and release. Managed leases

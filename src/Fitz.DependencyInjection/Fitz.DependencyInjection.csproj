@@ -8,6 +8,10 @@
     <ProjectReference Include="..\Fitz.Core\Fitz.Core.csproj" />
     <ProjectReference Include="..\Fitz.Abstractions\Fitz.Abstractions.csproj" />
   </ItemGroup>
+  <!-- OpenTelemetry.Api only declares the provider builders that AddFitzInstrumentation extends. -->
+  <ItemGroup>
+    <PackageReference Include="OpenTelemetry.Api" />
+  </ItemGroup>
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
     <!-- Ship IntelliSense docs; a missing public doc comment fails the build. -->

@@ -222,7 +222,7 @@ public sealed class FitzClient : IFitzClient
 
     /// <summary>Numeric capabilities negotiated for the current live session.</summary>
     public IReadOnlyList<uint> CapabilityIds => IsConnected
-        ? Array.AsReadOnly(new uint[] { 1, 2, 3, 4 }.Where(id => _connection.Capabilities.SupportsCapability(id)).ToArray())
+        ? Array.AsReadOnly(new uint[] { 1, 2, 3, 4, 5 }.Where(id => _connection.Capabilities.SupportsCapability(id)).ToArray())
         : Array.Empty<uint>();
 
     /// <inheritdoc />

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using Cntryl.Fitz.Observability;
 
@@ -71,11 +72,34 @@ sealed class ConnectionTelemetry
         if (_config.Observability?.Tracer is not { } tracer)
             return null;
 
-        return ObservabilityHook.Invoke((tracer, name, transport), static s => s.tracer.StartSpan(s.name, new Dictionary<string, object?>
-        {
-            ["server.address"] = s.transport.Url.Host,
-            ["network.transport"] = s.transport.TransportName,
-        }));
+        return ObservabilityHook.Invoke((tracer, name, transport), static s => s.tracer.StartSpan(s.name, EndpointAttributes(s.transport)));
+    }
+
+    /// <summary>Tags a connection span with its endpoint, using OpenTelemetry network conventions.</summary>
+    internal static void SetEndpointTags(Activity? activity, ITransport transport)
+    {
+        if (activity is null)
+            return;
+
+        foreach (var (name, value) in EndpointAttributes(transport))
+            _ = activity.SetTag(name, value);
+    }
+
+    // A custom transport's protocol is unknown, so only its address is reported.
+    static Dictionary<string, object?> EndpointAttributes(ITransport transport)
+    {
+        var attributes = new Dictionary<string, object?> { ["server.address"] = transport.Url.Host };
+
+        if (transport.Url.Port > 0)
+            attributes["server.port"] = transport.Url.Port;
+
+        if (transport is TcpTransport or WebSocketTransport)
+            attributes["network.transport"] = "tcp";
+
+        if (transport is WebSocketTransport)
+            attributes["network.protocol.name"] = "websocket";
+
+        return attributes;
     }
 
     internal static void RecordSpanException(IFitzSpan? span, Exception exception)

@@ -1,4 +1,5 @@
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -15,6 +16,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
 {
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     bool _disposed;
+    readonly FitzObservabilityOptions? _observability;
     readonly SubscriptionTable<ScheduleNotification> _subscriptions;
     readonly IDisposable? _connectionBinding;
 
@@ -26,6 +28,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
             connection.SubscriptionBufferCapacity,
             connection.Time)
     {
+        _observability = connection.Observability;
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -66,7 +69,13 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<string?> CreateAsync(string route, string cron, ScheduleDeliveryMode deliveryMode, ReadOnlyMemory<byte> payload, CancellationToken ct = default)
+    public Task<string?> CreateAsync(string route, string cron, ScheduleDeliveryMode deliveryMode, ReadOnlyMemory<byte> payload, CancellationToken ct = default) =>
+        Operations.ScheduleCreate.IsEnabled
+            ? FitzOperation.RunAsync(Operations.ScheduleCreate, _observability, route, (this, route, cron, deliveryMode, payload, ct),
+                static s => s.Item1.CreateCoreAsync(s.route, s.cron, s.deliveryMode, s.payload, s.ct))
+            : CreateCoreAsync(route, cron, deliveryMode, payload, ct);
+
+    async Task<string?> CreateCoreAsync(string route, string cron, ScheduleDeliveryMode deliveryMode, ReadOnlyMemory<byte> payload, CancellationToken ct)
     {
         ThrowIfDisposed();
         ValidateScheduleRoute(route, nameof(route));
@@ -121,7 +130,13 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task CreateBatchAsync(IReadOnlyList<ScheduleEntry> entries, CancellationToken ct = default)
+    public Task CreateBatchAsync(IReadOnlyList<ScheduleEntry> entries, CancellationToken ct = default) =>
+        Operations.ScheduleCreateBatch.IsEnabled
+            ? FitzOperation.RunAsync(Operations.ScheduleCreateBatch, _observability, route: null, (this, entries, ct),
+                static s => s.Item1.CreateBatchCoreAsync(s.entries, s.ct))
+            : CreateBatchCoreAsync(entries, ct);
+
+    async Task CreateBatchCoreAsync(IReadOnlyList<ScheduleEntry> entries, CancellationToken ct)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(entries);
@@ -150,7 +165,13 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<ScheduleListPage> ListAsync(string? continuation = null, ulong? limit = null, CancellationToken ct = default)
+    public Task<ScheduleListPage> ListAsync(string? continuation = null, ulong? limit = null, CancellationToken ct = default) =>
+        Operations.ScheduleList.IsEnabled
+            ? FitzOperation.RunAsync(Operations.ScheduleList, _observability, route: null, (this, continuation, limit, ct),
+                static s => s.Item1.ListCoreAsync(s.continuation, s.limit, s.ct))
+            : ListCoreAsync(continuation, limit, ct);
+
+    async Task<ScheduleListPage> ListCoreAsync(string? continuation, ulong? limit, CancellationToken ct)
     {
         ThrowIfDisposed();
         using var writer = new BinaryBufferWriter();
@@ -224,7 +245,13 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task CancelAsync(string route, CancellationToken ct = default)
+    public Task CancelAsync(string route, CancellationToken ct = default) =>
+        Operations.ScheduleCancel.IsEnabled
+            ? FitzOperation.RunAsync(Operations.ScheduleCancel, _observability, route, (this, route, ct),
+                static s => s.Item1.CancelCoreAsync(s.route, s.ct))
+            : CancelCoreAsync(route, ct);
+
+    async Task CancelCoreAsync(string route, CancellationToken ct)
     {
         ThrowIfDisposed();
         ValidateScheduleRoute(route, nameof(route));
@@ -311,7 +338,13 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
         }
     }
 
-    async Task<ulong> SubscribeWireAsync(string route, SubscriptionSession session, CancellationToken ct)
+    Task<ulong> SubscribeWireAsync(string route, SubscriptionSession session, CancellationToken ct) =>
+        Operations.ScheduleSubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.ScheduleSubscribe, _observability, route, (this, route, session, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.route, s.session, s.ct))
+            : SubscribeWireCoreAsync(route, session, ct);
+
+    async Task<ulong> SubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(route);
@@ -336,7 +369,13 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
         return subscriptionId;
     }
 
-    async Task UnsubscribeWireAsync(string route, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
+    Task UnsubscribeWireAsync(string route, ulong subscriptionId, SubscriptionSession session, CancellationToken ct) =>
+        Operations.ScheduleUnsubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.ScheduleUnsubscribe, _observability, route, (this, route, session, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.route, s.session, s.ct))
+            : UnsubscribeWireCoreAsync(route, session, ct);
+
+    async Task UnsubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(route);

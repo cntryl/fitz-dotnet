@@ -1,6 +1,9 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Text;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Domains.Queue;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
@@ -240,4 +243,51 @@ public sealed class Wire3Tests
         // Assert
         Assert.Equal("hi"u8.ToArray(), decoded.Core.ToArray());
     }
+
+    [Theory]
+    [InlineData("kv_begin_wire3_trace_context_corr1", false)]
+    [InlineData("enqueue_wire3_ttl2h_trace_context_corr1", true)]
+    public void ShouldMatchBrokerVectorGivenTraceContextWhenRequestIsEncoded(string name, bool hasOtherExtension)
+    {
+        // Arrange
+        const int traceFieldSize = 6 + 4 + 55 + 4;
+        using var activity = new Activity("vector");
+        activity.SetIdFormat(ActivityIdFormat.W3C).ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        activity.Start();
+        var vector = Vector(name);
+        var frame = FrameCodec.DecodeStrict(vector);
+        var untraced = frame.Payload[..^traceFieldSize];
+        // An activity cannot be given a span ID, so its own traceparent stands in for the vector's.
+        var expected = vector.ToArray();
+        Encoding.ASCII.GetBytes(activity.Id!).CopyTo(expected, expected.Length - 4 - 55);
+        // Act
+        var encoded = TraceContextWire.TryEncodeFrame(
+            frame.MessageType,
+            hasOtherExtension ? untraced.Span : untraced.Span[4..],
+            hasOtherExtension ? ExtensionCodec.PresentFlag : (byte)0,
+            frame.CorrelationId,
+            activity,
+            int.MaxValue);
+        // Assert
+        Assert.Equal(Convert.ToHexString(expected), Convert.ToHexString(encoded!));
+    }
+
+    [Fact]
+    public void ShouldReadPublisherContextGivenBrokerNoticeVector()
+    {
+        // Arrange
+        var frame = FrameCodec.DecodeStrict(Vector("notice_notify_wire3_trace_context_sub7"));
+        // Act
+        var context = TraceContextWire.Decode(ExtensionCodec.Decode(frame).TraceContext.Span);
+        // Assert
+        Assert.Equal("4bf92f3577b34da6a3ce929d0e0e4736", context.TraceId.ToHexString());
+        Assert.Equal("00f067aa0ba902b7", context.SpanId.ToHexString());
+        Assert.Equal(ActivityTraceFlags.Recorded, context.TraceFlags);
+        Assert.True(context.IsRemote);
+    }
+
+    static byte[] Vector(string name) => Convert.FromHexString(
+        File.ReadLines(Path.Combine(AppContext.BaseDirectory, "Fixtures", "wire3_vectors.txt"))
+            .Single(line => line.StartsWith(name + " ", StringComparison.Ordinal))
+            .Split(' ')[1]);
 }

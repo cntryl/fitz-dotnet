@@ -72,6 +72,11 @@ TLV encode and decode across payload sizes, including the extended message-type 
 Domain clients (KV, queue, lease, notice, schedule) against stub responders, covering request
 serialization and response parsing per domain.
 
+### UnobservedOperationBenchmarks
+
+One operation sequence per domain with no activity or meter listener. Compare `Allocated` across
+revisions: instrumentation must add no allocation when nothing is listening.
+
 ## Interpreting results
 
 There is no automated performance gate. Treat latency and allocation goals as hypotheses until

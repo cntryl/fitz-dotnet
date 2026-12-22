@@ -18,6 +18,7 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _request;
     readonly Func<ushort, ReadOnlyMemory<byte>, byte, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _requestWithFlags;
     bool _disposed;
+    readonly FitzObservabilityOptions? _observability;
     readonly SubscriptionTable<NoticeMessage> _subscriptions;
     readonly IDisposable? _connectionBinding;
 
@@ -31,6 +32,7 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
             connection.RequestWithFlagsAsync,
             connection.Time)
     {
+        _observability = connection.Observability;
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -79,7 +81,17 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task PublishAsync(string route, ReadOnlyMemory<byte> body, CancellationToken ct = default)
+    public Task PublishAsync(string route, ReadOnlyMemory<byte> body, CancellationToken ct = default) =>
+        Operations.NoticeSend.IsEnabled
+            ? FitzOperation.RunAsync(Operations.NoticeSend, _observability, route, (this, route, body, ct),
+                static s =>
+                {
+                    FitzOperation.Current?.SetBodySize(s.body.Length);
+                    return s.Item1.PublishCoreAsync(s.route, s.body, s.ct);
+                })
+            : PublishCoreAsync(route, body, ct);
+
+    async Task PublishCoreAsync(string route, ReadOnlyMemory<byte> body, CancellationToken ct)
     {
         ThrowIfDisposed();
 
@@ -90,28 +102,23 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
 
 
         using var writer = new BinaryBufferWriter();
-        using var activity = FitzDiagnostics.StartMessaging("send", route);
-
-        try
-        {
-            writer.WriteString(route);
-            writer.WriteLengthPrefixed(body.Span);
-            await _send(MessageTypes.NoticePublish, writer.WrittenMemory, ct).ConfigureAwait(false);
-            activity?.SetTag("messaging.message.body.size", body.Length);
-            FitzDiagnostics.MessagingSent.Add(1,
-                new KeyValuePair<string, object?>("messaging.destination.name", route),
-                new KeyValuePair<string, object?>("messaging.operation.type", "send"));
-            FitzDiagnostics.Finish(activity, "success");
-        }
-        catch (Exception exception)
-        {
-            FitzDiagnostics.Finish(activity, "error", exception);
-            throw;
-        }
+        writer.WriteString(route);
+        writer.WriteLengthPrefixed(body.Span);
+        await _send(MessageTypes.NoticePublish, writer.WrittenMemory, ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
-    public async Task PublishWithAckAsync(string route, ReadOnlyMemory<byte> body, CancellationToken ct = default)
+    public Task PublishWithAckAsync(string route, ReadOnlyMemory<byte> body, CancellationToken ct = default) =>
+        Operations.NoticeSend.IsEnabled
+            ? FitzOperation.RunAsync(Operations.NoticeSend, _observability, route, (this, route, body, ct),
+                static s =>
+                {
+                    FitzOperation.Current?.SetBodySize(s.body.Length);
+                    return s.Item1.PublishWithAckCoreAsync(s.route, s.body, s.ct);
+                })
+            : PublishWithAckCoreAsync(route, body, ct);
+
+    async Task PublishWithAckCoreAsync(string route, ReadOnlyMemory<byte> body, CancellationToken ct)
     {
         ThrowIfDisposed();
 
@@ -172,7 +179,7 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
         }
 
 
-        return _subscriptions.RemoveAllAsync(UnsubscribeAllWireAsync, ct);
+        return _subscriptions.RemoveAllAsync(ObserveUnsubscribeAllWireAsync, ct);
     }
 
     static void EnsurePattern(string pattern)
@@ -183,7 +190,13 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
         }
     }
 
-    async Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct)
+    Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
+        Operations.NoticeSubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.NoticeSubscribe, _observability, pattern, (this, pattern, session, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.session, s.ct))
+            : SubscribeWireCoreAsync(pattern, session, ct);
+
+    async Task<ulong> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         if (_request is null)
         {
@@ -213,7 +226,13 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
     }
 
     // NOTICE unsubscribes by subscription id; the pattern is not on the wire.
-    async Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
+    Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct) =>
+        Operations.NoticeUnsubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.NoticeUnsubscribe, _observability, pattern, (this, subscriptionId, session, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.subscriptionId, s.session, s.ct))
+            : UnsubscribeWireCoreAsync(subscriptionId, session, ct);
+
+    async Task UnsubscribeWireCoreAsync(ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
     {
         if (_request is null)
         {
@@ -232,6 +251,12 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
         }
     }
 
+    Task ObserveUnsubscribeAllWireAsync(SubscriptionSession session, CancellationToken ct) =>
+        Operations.NoticeUnsubscribeAll.IsEnabled
+            ? FitzOperation.RunAsync(Operations.NoticeUnsubscribeAll, _observability, route: null, (this, session, ct),
+                static s => s.Item1.UnsubscribeAllWireAsync(s.session, s.ct))
+            : UnsubscribeAllWireAsync(session, ct);
+
     async Task UnsubscribeAllWireAsync(SubscriptionSession session, CancellationToken ct)
     {
         var response = await session.RequestAsync(_request!, MessageTypes.NoticeUnsubscribeAll, ReadOnlyMemory<byte>.Empty, ct).ConfigureAwait(false);
@@ -243,16 +268,27 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
         }
     }
 
-    static DecodedNotification<NoticeMessage>? DecodeNotification(ReadOnlyMemory<byte> payload)
+    DecodedNotification<NoticeMessage>? DecodeNotification(ReadOnlyMemory<byte> payload)
     {
         var reader = new BinaryBufferReader(payload);
         var subscriptionId = reader.ReadU64();
         var route = reader.ReadString();
         var bodyLength = reader.ReadU32();
         var body = reader.ReadBytes(bodyLength);
-        return reader.IsEof
-            ? new DecodedNotification<NoticeMessage>(subscriptionId, route, new NoticeMessage(route, body))
-            : null;
+
+        if (!reader.IsEof)
+            return null;
+
+        var parent = Multiplexer.DeliveryTraceContext;
+        var message = new NoticeMessage(route, body);
+
+        if (parent != default)
+        {
+            message = message with { TraceContext = parent };
+            FitzOperation.RecordDelivery(Operations.NoticeReceive, _observability, route, parent);
+        }
+
+        return new DecodedNotification<NoticeMessage>(subscriptionId, route, message);
     }
 
     /// <summary>Releases local resources and ends any registrations this client owns.</summary>

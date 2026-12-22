@@ -184,6 +184,8 @@ sealed class FitzConnection : IAsyncDisposable
 
     internal int MaxRequestQueueSize => _config.ResolvedMaxRequestQueueSize;
 
+    internal FitzObservabilityOptions? Observability => _config.Observability;
+
     internal int SubscriptionRequestConcurrency(int maximum)
     {
         var requestLimit = (int)Math.Min(Capabilities.MaxInFlightRequests, (uint)_config.MaxInFlightRequests);
@@ -316,6 +318,7 @@ sealed class FitzConnection : IAsyncDisposable
             catch (Exception ex) when (operation.ShouldRetry(ex) && attempts < retry.MaxAttempts)
             {
                 var retryDelay = backoff.Next();
+                FitzOperation.Current?.AddRetry();
                 _telemetry.Retrying(operation, attempts, retryDelay, ex);
 
                 try
@@ -543,7 +546,7 @@ sealed class FitzConnection : IAsyncDisposable
         using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
         var (requestTransport, session) = CaptureTransportSession(expectedSession);
         var correlationId = NextCorrelationId();
-        var frame = EncodeFrame(messageType, payload.Span, flags, correlationId);
+        var frame = EncodeRequestFrame(messageType, payload.Span, flags, correlationId);
 
         try
         {
@@ -656,7 +659,7 @@ sealed class FitzConnection : IAsyncDisposable
         using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
         var (sendTransport, session) = CaptureTransportSession(expectedSession);
         var correlationId = correlate ? NextCorrelationId() : 0UL;
-        var frame = EncodeFrame(messageType, payload.Span, 0, correlationId);
+        var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlationId);
 
         try
         {
@@ -704,6 +707,20 @@ sealed class FitzConnection : IAsyncDisposable
         }
 
         return frame;
+    }
+
+    // Adds the caller's trace context when the broker negotiated trace_context. A context that does
+    // not fit is left off rather than failing the request.
+    byte[] EncodeRequestFrame(ushort messageType, ReadOnlySpan<byte> payload, byte flags, ulong correlationId)
+    {
+        if (Capabilities.SupportsCapability(TraceContextWire.Capability) &&
+            Activity.Current is { } activity &&
+            TraceContextWire.TryEncodeFrame(messageType, payload, flags, correlationId, activity, EffectiveFrameLimit) is { } traced)
+        {
+            return traced;
+        }
+
+        return EncodeFrame(messageType, payload, flags, correlationId);
     }
 
     int EffectiveFrameLimit
@@ -959,8 +976,7 @@ sealed class FitzConnection : IAsyncDisposable
         using var activity = FitzDiagnostics.ActivitySource.StartActivity(
             isReconnect ? "fitz.reconnect" : "fitz.connect",
             ActivityKind.Client);
-        activity?.SetTag("server.address", transport.Url.Host);
-        activity?.SetTag("network.transport", transport.TransportName);
+        ConnectionTelemetry.SetEndpointTags(activity, transport);
         var customSpan = _telemetry.StartSpan(isReconnect ? "fitz.reconnect" : "fitz.connect", transport);
 
         try
@@ -1034,7 +1050,9 @@ sealed class FitzConnection : IAsyncDisposable
         catch (Exception ex) when (ExceptionPolicy.IsRecoverable(ex))
         {
             _multiplexer.AbortNotificationRestore();
-            activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            // The type only: a message can carry broker text, including routes.
+            activity?.SetTag("error.type", ex.GetType().Name);
+            activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
             ConnectionTelemetry.RecordSpanException(customSpan, ex);
             _requestGate.Close();
             _multiplexer.SetDisconnected();
@@ -1285,7 +1303,10 @@ sealed class FitzConnection : IAsyncDisposable
             return;
         }
 
-        _multiplexer.DispatchNotification(frame.MessageType, frame.Payload, ct);
+        var traceContext = !decoded.TraceContext.IsEmpty && Capabilities.SupportsCapability(TraceContextWire.Capability)
+            ? TraceContextWire.Decode(decoded.TraceContext.Span)
+            : default;
+        _multiplexer.DispatchNotification(frame.MessageType, frame.Payload, traceContext, ct);
     }
 
     async Task EndAfterGoAwayGraceAsync(ITransport sessionTransport, uint graceMs, ushort code, string reason, CancellationToken ct)
@@ -1694,9 +1715,19 @@ sealed class FitzConnection : IAsyncDisposable
         if (pending.IsCompletedSuccessfully)
             return pending.Result;
 
-        var slot = await pending.ConfigureAwait(false);
-        _requestMetrics?.AdmissionChanged();
-        return slot;
+        var operation = FitzOperation.Current;
+        var waitStarted = operation is null ? 0 : Time.GetTimestamp();
+
+        try
+        {
+            var slot = await pending.ConfigureAwait(false);
+            _requestMetrics?.AdmissionChanged();
+            return slot;
+        }
+        finally
+        {
+            operation?.AddGateWait(Time.GetElapsedTime(waitStarted));
+        }
     }
 
     (int InFlight, int Queued, int WaitingForConnection) ReadAdmission()

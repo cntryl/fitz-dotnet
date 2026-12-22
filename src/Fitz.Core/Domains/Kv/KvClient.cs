@@ -1,4 +1,5 @@
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -17,6 +18,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
     readonly FitzConnection? _connection;
+    readonly FitzObservabilityOptions? _observability;
     readonly Func<bool> _supportsExclusiveScan;
     readonly TimeProvider _time;
     readonly SubscriptionTable<KvNotification> _subscriptions;
@@ -35,6 +37,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
             connection.Time)
     {
         _connection = connection;
+        _observability = connection.Observability;
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -77,7 +80,13 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task DropAsync(string selector, KvDurability durability, CancellationToken ct = default)
+    public Task DropAsync(string selector, KvDurability durability, CancellationToken ct = default) =>
+        Operations.KvDrop.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvDrop, _observability, selector, (this, selector, durability, ct),
+                static s => s.Item1.DropCoreAsync(s.selector, s.durability, s.ct))
+            : DropCoreAsync(selector, durability, ct);
+
+    async Task DropCoreAsync(string selector, KvDurability durability, CancellationToken ct)
     {
         ThrowIfDisposed();
         ScopedDrop.Validate(selector, "kv");
@@ -97,11 +106,22 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async Task<IKvTransaction> BeginAsync(
+    public Task<IKvTransaction> BeginAsync(
         string route,
         KvMode mode = KvMode.ReadWrite,
         CancellationToken ct = default
     )
+    {
+        if (Operations.KvBegin.IsEnabled)
+        {
+            return FitzOperation.RunAsync(Operations.KvBegin, _observability, route, (this, route, mode, ct),
+                static s => s.Item1.BeginCoreAsync(s.route, s.mode, s.ct));
+        }
+
+        return BeginCoreAsync(route, mode, ct);
+    }
+
+    async Task<IKvTransaction> BeginCoreAsync(string route, KvMode mode, CancellationToken ct)
     {
         ThrowIfDisposed();
 
@@ -144,14 +164,21 @@ sealed class KvClient : IKvClient, IAsyncDisposable
             session.RegisterOnDisconnect,
             session.BindRetry(_retryRequest),
             _supportsExclusiveScan,
-            _time);
+            _time,
+            _observability);
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<KvGetResult>> GetBatchAsync(
+    public Task<IReadOnlyList<KvGetResult>> GetBatchAsync(
         IReadOnlyList<KvGetBatchRequest> requests,
         CancellationToken ct = default
-    )
+    ) =>
+        Operations.KvGetBatch.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvGetBatch, _observability, route: null, (this, requests, ct),
+                static s => s.Item1.GetBatchCoreAsync(s.requests, s.ct))
+            : GetBatchCoreAsync(requests, ct);
+
+    async Task<IReadOnlyList<KvGetResult>> GetBatchCoreAsync(IReadOnlyList<KvGetBatchRequest> requests, CancellationToken ct)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(requests);
@@ -268,7 +295,13 @@ sealed class KvClient : IKvClient, IAsyncDisposable
         }
     }
 
-    async Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct)
+    Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
+        Operations.KvSubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvSubscribe, _observability, pattern, (this, pattern, session, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.session, s.ct))
+            : SubscribeWireCoreAsync(pattern, session, ct);
+
+    async Task<ulong> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
@@ -319,7 +352,13 @@ sealed class KvClient : IKvClient, IAsyncDisposable
         return Array.AsReadOnly(results);
     }
 
-    async Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
+    Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct) =>
+        Operations.KvUnsubscribe.IsEnabled
+            ? FitzOperation.RunAsync(Operations.KvUnsubscribe, _observability, pattern, (this, pattern, session, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.pattern, s.session, s.ct))
+            : UnsubscribeWireCoreAsync(pattern, session, ct);
+
+    async Task UnsubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);

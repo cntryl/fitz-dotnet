@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -29,6 +30,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
     readonly TimeSpan _responseTimeout;
     readonly TimeProvider _time;
+    readonly FitzObservabilityOptions? _observability;
     readonly Lock _responseSync = new();
     readonly Dictionary<Guid, RpcCallState> _calls = [];
     readonly Dictionary<Guid, PendingCancellation> _pendingCancellations = [];
@@ -49,6 +51,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             onWorkerError: connection.ReportAsyncHandlerError,
             sendInSession: (type, payload, onWrite, ct) => connection.SendInSessionAsync(type, payload, correlate: true, ct, onWriteAttempt: onWrite),
             timeProvider: connection.Time,
+            observability: connection.Observability,
             sendOnSession: async (type, payload, session, ct) =>
             {
                 var correlate = RpcWire.UsesRequestCorrelation(type, payload.Span);
@@ -107,9 +110,11 @@ sealed class RpcClient : IRpcClient, IDisposable
         Action<Exception>? onWorkerError = null,
         Func<ushort, ReadOnlyMemory<byte>, Action, CancellationToken, ValueTask<CancellationToken>>? sendInSession = null,
         TimeProvider? timeProvider = null,
-        RpcSessionSend? sendOnSession = null
+        RpcSessionSend? sendOnSession = null,
+        FitzObservabilityOptions? observability = null
     )
     {
+        _observability = observability;
         _time = timeProvider ?? TimeProvider.System;
         _send = send;
         _sendOnSession = sendOnSession ?? ((type, payload, _, ct) => send(type, payload, ct));
@@ -129,7 +134,8 @@ sealed class RpcClient : IRpcClient, IDisposable
                 getConnectionClosedToken,
                 dispatchAsyncHandler,
                 onWorkerError,
-                _time);
+                _time,
+                observability);
     }
 
     async ValueTask<CancellationToken> SendWithCapturedSessionAsync(
@@ -187,7 +193,50 @@ sealed class RpcClient : IRpcClient, IDisposable
         }
 
         var cancellation = new TaskCompletionSource<RpcCancellationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
-        return new RpcCall(CallCoreAsync(route, body, timeout, cancellation, ct), cancellation.Task);
+        var frames = Operations.RpcCall.IsEnabled
+            ? ObserveCallAsync(route, body, timeout, cancellation, ct)
+            : CallCoreAsync(route, body, timeout, cancellation, operation: null, ct);
+        return new RpcCall(frames, cancellation.Task);
+    }
+
+    // One span covers the whole call. An async iterator loses ambient values at every yield, so the
+    // operation is made current again before each step of the inner sequence.
+    async IAsyncEnumerable<RpcResponseFrame> ObserveCallAsync(
+        string route,
+        ReadOnlyMemory<byte> body,
+        TimeSpan? timeout,
+        TaskCompletionSource<RpcCancellationOutcome> cancellation,
+        [EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        using var operation = FitzOperation.Start(Operations.RpcCall, _observability, route);
+        var frames = CallCoreAsync(route, body, timeout, cancellation, operation, ct).GetAsyncEnumerator(ct);
+
+        try
+        {
+            while (true)
+            {
+                operation.Enter();
+
+                try
+                {
+                    if (!await frames.MoveNextAsync().ConfigureAwait(false))
+                        break;
+                }
+                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+                {
+                    operation.Fail(error);
+                    throw;
+                }
+
+                yield return frames.Current;
+            }
+        }
+        finally
+        {
+            operation.Enter();
+            await frames.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     async IAsyncEnumerable<RpcResponseFrame> CallCoreAsync(
@@ -195,6 +244,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         ReadOnlyMemory<byte> body,
         TimeSpan? timeout,
         TaskCompletionSource<RpcCancellationOutcome> cancellation,
+        FitzOperation? operation,
         [EnumeratorCancellation] CancellationToken ct
     )
     {
@@ -288,6 +338,10 @@ sealed class RpcClient : IRpcClient, IDisposable
         }
         finally
         {
+            // The broker ended the response stream, even if the caller stopped reading it early.
+            if (call.IsTerminal)
+                operation?.Succeed();
+
             lock (_responseSync)
             {
                 _calls.Remove(correlationId);

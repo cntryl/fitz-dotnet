@@ -1,3 +1,4 @@
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -12,6 +13,8 @@ sealed class StreamSession : IStreamSession
 
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly ulong _sessionId;
+    readonly string? _route;
+    readonly FitzObservabilityOptions? _observability;
     readonly TimeProvider _time;
     readonly SessionLatch _session;
     readonly SemaphoreSlim _finalizationGate = new(1, 1);
@@ -23,9 +26,13 @@ sealed class StreamSession : IStreamSession
         Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> request,
         ulong sessionId,
         Func<Action, IDisposable>? registerOnDisconnect = null,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        string? route = null,
+        FitzObservabilityOptions? observability = null
     )
     {
+        _route = route;
+        _observability = observability;
         _request = request;
         _sessionId = sessionId;
         _time = timeProvider ?? TimeProvider.System;
@@ -34,7 +41,13 @@ sealed class StreamSession : IStreamSession
     }
 
     /// <inheritdoc />
-    public async Task<ulong?> AppendAsync(ulong expectedOffset, ReadOnlyMemory<byte> body, ReadOnlyMemory<byte>? metadata = null, string? discriminator = null, CancellationToken ct = default)
+    public Task<ulong?> AppendAsync(ulong expectedOffset, ReadOnlyMemory<byte> body, ReadOnlyMemory<byte>? metadata = null, string? discriminator = null, CancellationToken ct = default) =>
+        Operations.StreamAppend.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamAppend, _observability, _route, (this, expectedOffset, body, metadata, discriminator, ct),
+                static s => s.Item1.AppendCoreAsync(s.expectedOffset, s.body, s.metadata, s.discriminator, s.ct))
+            : AppendCoreAsync(expectedOffset, body, metadata, discriminator, ct);
+
+    async Task<ulong?> AppendCoreAsync(ulong expectedOffset, ReadOnlyMemory<byte> body, ReadOnlyMemory<byte>? metadata, string? discriminator, CancellationToken ct)
     {
         ThrowIfClosed();
 
@@ -74,7 +87,13 @@ sealed class StreamSession : IStreamSession
     }
 
     /// <inheritdoc />
-    public async Task CommitAsync(StreamCommitMode mode, CancellationToken ct = default)
+    public Task CommitAsync(StreamCommitMode mode, CancellationToken ct = default) =>
+        Operations.StreamCommit.IsEnabled
+            ? FitzOperation.RunAsync(Operations.StreamCommit, _observability, _route, (this, mode, ct),
+                static s => s.Item1.CommitCoreAsync(s.mode, s.ct))
+            : CommitCoreAsync(mode, ct);
+
+    async Task CommitCoreAsync(StreamCommitMode mode, CancellationToken ct)
     {
         var wireMode = mode switch
         {
@@ -158,7 +177,16 @@ sealed class StreamSession : IStreamSession
 
         using var writer = new BinaryBufferWriter();
         writer.WriteU64(_sessionId);
-        await ExpectStatusAsync(MessageTypes.StreamRollback, writer.WrittenMemory, "ROLLBACK", ct).ConfigureAwait(false);
+
+        if (Operations.StreamRollback.IsEnabled)
+        {
+            await FitzOperation.RunAsync(Operations.StreamRollback, _observability, _route, (this, Payload: writer.WrittenMemory, ct),
+                static s => s.Item1.ExpectStatusAsync(MessageTypes.StreamRollback, s.Payload, "ROLLBACK", s.ct)).ConfigureAwait(false);
+        }
+        else
+        {
+            await ExpectStatusAsync(MessageTypes.StreamRollback, writer.WrittenMemory, "ROLLBACK", ct).ConfigureAwait(false);
+        }
     }
 
     async Task ExpectStatusAsync(ushort messageType, ReadOnlyMemory<byte> payload, string operation, CancellationToken ct)

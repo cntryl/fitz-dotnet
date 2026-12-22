@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using Cntryl.Fitz.Observability;
 
@@ -20,6 +21,13 @@ sealed class Multiplexer : IDisposable
 
     /// <summary>Notification frames queued for the dispatch pump before delivery fails.</summary>
     internal const int NotificationQueueCapacity = 1024;
+
+    // Set by the pump around each handler call, so decoders can read it without a signature change.
+    [ThreadStatic]
+    static ActivityContext CurrentDelivery;
+
+    /// <summary>The sender's trace context of the notification being handled on this thread.</summary>
+    internal static ActivityContext DeliveryTraceContext => CurrentDelivery;
 
     readonly Lock _gate = new();
     readonly Dictionary<ulong, PendingRequest> _correlated = [];
@@ -259,16 +267,24 @@ sealed class Multiplexer : IDisposable
     /// <param name="messageType">Notification message type.</param>
     /// <param name="payload">Frame payload; copied once before queuing.</param>
     /// <param name="ct">The receive loop's lifetime, which identifies the source of the frame.</param>
-    public void DispatchNotification(ushort messageType, ReadOnlyMemory<byte> payload, CancellationToken ct = default)
+    public void DispatchNotification(ushort messageType, ReadOnlyMemory<byte> payload, CancellationToken ct = default) =>
+        DispatchNotification(messageType, payload, default, ct);
+
+    /// <summary>Queues a notification frame together with the trace context it carried.</summary>
+    /// <param name="messageType">Notification message type.</param>
+    /// <param name="payload">Frame payload; copied once before queuing.</param>
+    /// <param name="traceContext">The sender's trace context, when the frame carried one.</param>
+    /// <param name="ct">The receive loop's lifetime, which identifies the source of the frame.</param>
+    internal void DispatchNotification(ushort messageType, ReadOnlyMemory<byte> payload, ActivityContext traceContext, CancellationToken ct)
     {
         _metrics?.NotificationReceived(messageType);
-        var dropReason = EnqueueNotification(messageType, payload, ct);
+        var dropReason = EnqueueNotification(messageType, payload, traceContext, ct);
 
         if (dropReason is not null)
             _metrics?.NotificationDropped(messageType, dropReason);
     }
 
-    string? EnqueueNotification(ushort messageType, ReadOnlyMemory<byte> payload, CancellationToken ct)
+    string? EnqueueNotification(ushort messageType, ReadOnlyMemory<byte> payload, ActivityContext traceContext, CancellationToken ct)
     {
         NotificationSession session;
         lock (_gate)
@@ -290,7 +306,7 @@ sealed class Multiplexer : IDisposable
 
             if (restore is null || restore.Count < NotificationQueueCapacity)
             {
-                var dispatch = new NotificationDispatch(messageType, handlers, payload.IsEmpty ? [] : payload.ToArray(), session, restore);
+                var dispatch = new NotificationDispatch(messageType, handlers, payload.IsEmpty ? [] : payload.ToArray(), session, restore, traceContext);
 
                 if (_notificationQueue.Writer.TryWrite(dispatch))
                 {
@@ -414,6 +430,7 @@ sealed class Multiplexer : IDisposable
 
                 try
                 {
+                    CurrentDelivery = notification.TraceContext;
                     handler(notification.Payload, notification.Session);
                 }
                 catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
@@ -422,6 +439,10 @@ sealed class Multiplexer : IDisposable
                     // others, nor end the pump for every later frame.
                     _metrics?.NotificationDropped(notification.MessageType, "handler_error");
                     _onDispatchError(error, notification.Session);
+                }
+                finally
+                {
+                    CurrentDelivery = default;
                 }
             }
         }
@@ -664,7 +685,7 @@ sealed class Multiplexer : IDisposable
     /// subscribers does not consume capacity proportional to the subscriber count.
     /// </summary>
     readonly record struct NotificationDispatch(
-        ushort MessageType, Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore);
+        ushort MessageType, Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore, ActivityContext TraceContext);
 
     sealed class NotificationRestore
     {

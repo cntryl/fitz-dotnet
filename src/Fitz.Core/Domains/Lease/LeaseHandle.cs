@@ -1,3 +1,4 @@
+using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -17,6 +18,7 @@ sealed class LeaseHandle : ILease
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly SessionLatch _session;
     readonly TimeProvider _time;
+    readonly FitzObservabilityOptions? _observability;
     bool _disposed;
     readonly SemaphoreSlim _operationGate = new(1, 1);
     readonly CancellationTokenSource _closing = new();
@@ -29,9 +31,11 @@ sealed class LeaseHandle : ILease
         string route,
         ulong token,
         Func<Action, IDisposable>? registerOnDisconnect = null,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        FitzObservabilityOptions? observability = null
     )
     {
+        _observability = observability;
         _request = request;
         _time = timeProvider ?? TimeProvider.System;
         _closingToken = _closing.Token;
@@ -65,7 +69,15 @@ sealed class LeaseHandle : ILease
 
             try
             {
-                await SendTokenTtlAsync(MessageTypes.LeaseRenew, ttlSecs, "EXTEND", ct).ConfigureAwait(false);
+                if (Operations.LeaseRenew.IsEnabled)
+                {
+                    await FitzOperation.RunAsync(Operations.LeaseRenew, _observability, Route, (this, ttlSecs, ct),
+                        static s => s.Item1.SendTokenTtlAsync(MessageTypes.LeaseRenew, s.ttlSecs, "EXTEND", s.ct)).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SendTokenTtlAsync(MessageTypes.LeaseRenew, ttlSecs, "EXTEND", ct).ConfigureAwait(false);
+                }
             }
             catch (Exception error) when (error is not LeaseException { Status: 1, ErrorEffect: 0 } &&
                 !FitzRequestOutcome.WasNotSent(error))
@@ -136,7 +148,13 @@ sealed class LeaseHandle : ILease
     }
 
     // Callers hold the gate, or have drained it during disposal.
-    async Task ReleaseCoreAsync(CancellationToken ct)
+    Task ReleaseCoreAsync(CancellationToken ct) =>
+        Operations.LeaseRelease.IsEnabled
+            ? FitzOperation.RunAsync(Operations.LeaseRelease, _observability, Route, (this, ct),
+                static s => s.Item1.SendReleaseAsync(s.ct))
+            : SendReleaseAsync(ct);
+
+    async Task SendReleaseAsync(CancellationToken ct)
     {
         ThrowIfClosed();
         using var writer = new BinaryBufferWriter();
