@@ -23,8 +23,22 @@ Connection
   transport opens. (#124)
 - A token rejected during a reconnect ends reconnection and closes the client, as documented. The
   client used to keep retrying. (#125)
-- Cancelling a request no longer closes the connection it shares. A frame that has started to write
-  still goes out, so the broker may act on it. (#134)
+- Cancelling a request no longer closes the connection it shares, and returns at once instead of
+  waiting for a stalled write. A frame that has started to write still goes out, so the broker may
+  act on it. Requests cancelled before they were sent no longer count towards the 1,024 late
+  responses that reset the connection. (#134)
+- `ClientConfig.Timeout` also covers the wait for a request slot and for the connection to be free to
+  write. A request that times out there is never sent, and `FitzRequestOutcome.WasNotSent` is true for
+  it. An RPC call's wait to write is limited by its own budget and cancellation instead. (#133)
+- A request holds its in-flight slot for as long as the broker counts it: an RPC call until it ends,
+  and a canceled or timed-out request until its late response. With the broker's limit of 64, at most
+  62 RPC calls are open at once and more calls wait. If late responses stay overdue and block new
+  requests for a whole `Timeout`, the client reconnects. (#131)
+- Lease renew and release keep the reserved request slot, and lease acquire no longer has priority.
+  Queue complete, nack and extend go ahead of other waiting requests, and requests that the broker may
+  hold leave a slot free for short ones. One-way sends no longer wait for a slot. (#132)
+- Broken WebSocket and TCP connections count as retryable and are reported as `transport_error`. A
+  payload over the frame limit is reported as not sent. (#140)
 - Closing a transport takes at most two seconds, even when the peer does not answer or a write has
   stalled. Sends still queued when a transport is disposed fail at once as not sent. (#136)
 - On Linux, a TCP connection notices a peer that vanishes while a request is in flight, after about
@@ -32,6 +46,13 @@ Connection
   throw or give the strictest keepalive. (#137)
 - Each `fitz.reconnect` span starts its own trace, and background loops no longer inherit the
   caller's `Activity` or other `AsyncLocal` values. (#139)
+
+Telemetry
+
+- Duration histograms advise buckets from 1 ms to 60 s, and `fitz.async_handlers.active` and
+  `fitz.async_handlers.queued` have a `domain` attribute. Dashboards that use the old buckets or the
+  gauges without a domain need a change. (#165)
+- Retried reads that run out of time are counted as `timeout` instead of `canceled`. (#133)
 
 RPC
 
