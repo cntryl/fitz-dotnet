@@ -23,6 +23,9 @@ sealed class RpcWorkerHost : IDisposable
     // How long the broker has to confirm that an abandoned registration is gone.
     static readonly TimeSpan WithdrawalBudget = TimeSpan.FromSeconds(5);
 
+    // Upper bound for registrations in flight while a reconnect restores them.
+    const int MaxConcurrentRestores = 16;
+
     readonly object _owner;
     readonly FitzConnection? _connection;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
@@ -676,30 +679,36 @@ sealed class RpcWorkerHost : IDisposable
             snapshot = [.. _workers.Where(static entry => entry.Value.Session is not null).Select(static entry => (entry.Key, entry.Value))];
 
         var session = CurrentSession();
-        var restored = new List<string>(snapshot.Length);
+        var degree = session.Connection?.SubscriptionRequestConcurrency(MaxConcurrentRestores) ?? MaxConcurrentRestores;
+        var mayBeRegistered = new bool[snapshot.Length];
+
+        async ValueTask RestoreOneAsync(int index, CancellationToken token)
+        {
+            var (pattern, worker) = snapshot[index];
+            mayBeRegistered[index] = true;
+
+            try
+            {
+                await SubscribeWireAsync(pattern, worker.MaxConcurrency, session, token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (!MayBeRegistered(error))
+            {
+                mayBeRegistered[index] = false;
+                throw;
+            }
+        }
 
         try
         {
-            foreach (var (pattern, worker) in snapshot)
-            {
-                await SubscribeWireAsync(pattern, worker.MaxConcurrency, session, ct).ConfigureAwait(false);
-                restored.Add(pattern);
-            }
+            await Parallel.ForEachAsync(
+                Enumerable.Range(0, snapshot.Length),
+                new ParallelOptions { MaxDegreeOfParallelism = degree, CancellationToken = ct },
+                RestoreOneAsync).ConfigureAwait(false);
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
-            foreach (var pattern in restored)
-            {
-                try
-                {
-                    await UnsubscribeWireAsync(pattern, session, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception cleanupError) when (ExceptionPolicy.IsRecoverable(cleanupError))
-                {
-                    // Best effort; preserve the original restore failure.
-                }
-            }
-
+            var registered = snapshot.Where((_, index) => mayBeRegistered[index]).Select(static entry => entry.Pattern);
+            await RollBackRestoreAsync(registered, session, degree).ConfigureAwait(false);
             throw;
         }
 
@@ -718,6 +727,23 @@ sealed class RpcWorkerHost : IDisposable
         // These workers were dropped while REGISTER was in flight.
         foreach (var pattern in left)
             await UnsubscribeWireAsync(pattern, session, ct).ConfigureAwait(false);
+    }
+
+    // Best effort, so that the caller reports the original restore failure.
+    async Task RollBackRestoreAsync(IEnumerable<string> patterns, SubscriptionSession session, int degree)
+    {
+        using var budget = new CancellationTokenSource(WithdrawalBudget, _time);
+        var budgetToken = budget.Token;
+        await Parallel.ForEachAsync(patterns, new ParallelOptions { MaxDegreeOfParallelism = degree }, async (pattern, _) =>
+        {
+            try
+            {
+                await UnsubscribeWireAsync(pattern, session, budgetToken).ConfigureAwait(false);
+            }
+            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+            {
+            }
+        }).ConfigureAwait(false);
     }
 
     Task SubscribeWireAsync(string pattern, uint maxConcurrency, SubscriptionSession session, CancellationToken ct) =>
