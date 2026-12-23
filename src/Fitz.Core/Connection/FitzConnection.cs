@@ -46,7 +46,6 @@ sealed class FitzConnection : IAsyncDisposable
     Task? _reconnectTask;
     Task? _connectionLossTask;
     CancellationTokenSource? _reconnectCts;
-    volatile bool _authAttemptIsReconnect;
     volatile bool _closeRequested;
     volatile bool _authRejected;
     volatile bool _hasEstablishedSession;
@@ -176,6 +175,7 @@ sealed class FitzConnection : IAsyncDisposable
     static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
     const string SessionLostWhileEstablishing = "Connection closed while establishing the session.";
+    const string AuthenticationRejected = "Authentication rejected";
 
     internal TimeSpan Timeout => _config.Timeout ?? DefaultTimeout;
 
@@ -374,7 +374,6 @@ sealed class FitzConnection : IAsyncDisposable
 
             if (connectTask is null && !waitForReady)
             {
-                _authRejected = false;
                 _reconnectExhausted = false;
                 var isReconnect = _hasEstablishedSession;
                 _connectCts = new CancellationTokenSource();
@@ -952,6 +951,11 @@ sealed class FitzConnection : IAsyncDisposable
         // here; otherwise its remaining steps would land on the session this attempt establishes.
         await PendingConnectionLoss().WaitAsync(ct).ConfigureAwait(false);
 
+        if (_authRejected)
+        {
+            throw AuthenticationException.BeforeSend(AuthenticationRejected);
+        }
+
         ResetSessionState(isReconnect);
         Interlocked.Exchange(ref _requestGate, CreateRequestGate()).Close();
         SetState(isReconnect ? ConnectionState.Reconnecting : ConnectionState.Connecting);
@@ -993,7 +997,6 @@ sealed class FitzConnection : IAsyncDisposable
             SetState(ConnectionState.Connected);
             Interlocked.Exchange(ref _nextCorrelationId, 0);
             SetState(ConnectionState.Authenticating);
-            _authAttemptIsReconnect = isReconnect;
             var receiveLoop = StartReceiveLoop();
             byte[] connectPayload;
             using (var writer = new BinaryBufferWriter())
@@ -1065,16 +1068,16 @@ sealed class FitzConnection : IAsyncDisposable
             if (failure is AuthenticationException)
             {
                 _authRejected = true;
-                SetState(ConnectionState.Closed);
+            }
+
+            PublishSessionEnd();
+
+            if (failure is AuthenticationException)
+            {
                 _telemetry.LifecycleEvent("auth_rejected", failure);
             }
-            else if (_closeRequested)
+            else if (!_closeRequested)
             {
-                SetState(ConnectionState.Closed);
-            }
-            else
-            {
-                SetState(ConnectionState.Disconnected);
                 _telemetry.LifecycleEvent(isReconnect ? "reconnect_failed" : "connect_failed", failure);
             }
 
@@ -1105,7 +1108,6 @@ sealed class FitzConnection : IAsyncDisposable
         {
             ConnectionTelemetry.FinishSpan(customSpan);
             _authFailure = null;
-            _authAttemptIsReconnect = false;
         }
     }
 
@@ -1397,31 +1399,24 @@ sealed class FitzConnection : IAsyncDisposable
         _requestGate.Close();
         _multiplexer.SetDisconnected();
 
-        var stateAtLoss = State;
+        // Only CONNECT_REJECTED answers CONNECT, so only it reaches the caller as it is. Any other
+        // loss is a transport failure, and connecting again may succeed.
+        var rejection = exception is AuthenticationException or ProtocolException { RejectionCode: not null }
+            ? exception
+            : null;
 
-        if (exception is ProtocolException { RejectionCode: not null })
-        {
-            _authFailure?.TrySetException(exception);
-        }
-        else if (_authAttemptIsReconnect || exception is not AuthenticationException)
-        {
-            // Only CONNECT_REJECTED judges the token. Without an answer to CONNECT, the close is a
-            // transport failure and connecting again may succeed.
-            _authFailure?.TrySetException(new ConnectionException(DescribeConnectionLoss(exception), exception));
-        }
-        else if (stateAtLoss == ConnectionState.Authenticating)
+        if (rejection is AuthenticationException)
         {
             _authRejected = true;
-            _authFailure?.TrySetException(exception);
         }
+
+        _authFailure?.TrySetException(rejection ?? new ConnectionException(DescribeConnectionLoss(exception), exception));
+        PublishSessionEnd();
 
         if (_closeRequested)
         {
-            SetState(ConnectionState.Closed);
             return;
         }
-
-        SetState(_authRejected ? ConnectionState.Closed : ConnectionState.Disconnected);
 
         if (transport is not null)
         {
@@ -1489,18 +1484,15 @@ sealed class FitzConnection : IAsyncDisposable
                 {
                     break;
                 }
-                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error) && !_closeRequested && !_authRejected)
+                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
                 {
-                    // Try again after the next backoff delay.
+                    // Try again after the next backoff delay, unless the client closed or the
+                    // broker rejected the token.
                 }
             }
 
             _reconnectExhausted = true;
-
-            if (!_closeRequested && !_authRejected)
-            {
-                SetState(ConnectionState.Disconnected);
-            }
+            PublishSessionEnd();
         }
         finally
         {
@@ -1582,8 +1574,6 @@ sealed class FitzConnection : IAsyncDisposable
 
     void ResetSessionState(bool isReconnect)
     {
-        _authRejected = false;
-
         if (!isReconnect)
         {
             _hasEstablishedSession = false;
@@ -1798,7 +1788,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         if (_authRejected)
         {
-            return AuthenticationException.BeforeSend("Authentication rejected");
+            return AuthenticationException.BeforeSend(AuthenticationRejected);
         }
 
         if (_closeRequested || State == ConnectionState.Closed)
@@ -1851,6 +1841,17 @@ sealed class FitzConnection : IAsyncDisposable
         }
 
         previous.TrySetResult(true);
+    }
+
+    // Publishes the state of a connection without a session. A close and a rejected token are both
+    // final, so they are read under the lock that publishes the state: whichever of the loss
+    // handler, the attempt and the reconnect loop comes last, a final state stays.
+    void PublishSessionEnd()
+    {
+        lock (_gate)
+        {
+            SetState(_closeRequested || _authRejected ? ConnectionState.Closed : ConnectionState.Disconnected);
+        }
     }
 
     AsyncHandlerDispatcher[] SnapshotAsyncHandlerDispatchers()
