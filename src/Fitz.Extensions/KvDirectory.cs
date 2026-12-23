@@ -186,7 +186,14 @@ public sealed class KvDirectory<T, TKey>
         if (!PrimaryKey(_identity(previous)).Span.SequenceEqual(current.Key.Span))
             throw new ArgumentException("A replacement cannot change the entity identity.", nameof(current));
 
-        await DeleteIndexesAsync(transaction, IndexKeys(previous), ct).ConfigureAwait(false);
+        // Every current row is written again because it holds the entity, so only a key that is gone
+        // needs a delete. The comparison spans all indexes: a delete can never remove a current row.
+        var removed = IndexKeys(previous).SelectMany(static keys => keys)
+            .Except(current.Indexes.SelectMany(static keys => keys));
+
+        foreach (var key in removed)
+            await transaction.DeleteAsync(key.AsMemory(), ct).ConfigureAwait(false);
+
         await transaction.PutAsync(current.Key, current.Bytes, ct).ConfigureAwait(false);
         await PutIndexesAsync(transaction, current.Indexes, current.Bytes, ct).ConfigureAwait(false);
     }
@@ -315,7 +322,10 @@ public sealed class KvDirectory<T, TKey>
         return result is KvFound { Value: var stored } ? Deserialize(stored) : default;
     }
 
-    /// <summary>Reads one primary record in a short read-only transaction.</summary>
+    /// <summary>
+    /// Reads one primary record. This is one request when the broker supports batch reads, and a short
+    /// read-only transaction when it does not.
+    /// </summary>
     public async ValueTask<T?> GetAsync(
         IKvClient client,
         string route,
@@ -324,11 +334,10 @@ public sealed class KvDirectory<T, TKey>
     )
     {
         ArgumentNullException.ThrowIfNull(client);
-        var transaction = await client.BeginAsync(route, KvMode.ReadOnly, ct).ConfigureAwait(false);
-        await using (transaction.ConfigureAwait(false))
-        {
-            return await GetAsync(transaction, identity, ct).ConfigureAwait(false);
-        }
+        ArgumentException.ThrowIfNullOrWhiteSpace(route);
+        KvGetBatchRequest[] requests = [new(route, PrimaryKey(identity))];
+        var results = await client.GetBatchAsync(requests, ct).ConfigureAwait(false);
+        return results[0] is KvFound { Value: var stored } ? Deserialize(stored) : default;
     }
 
     /// <summary>
@@ -483,8 +492,8 @@ public sealed class KvDirectory<T, TKey>
 
                 foreach (var key in IndexKeys(index, value))
                 {
-                    EnsureFitsCursor(key, index);
-                    await transaction.PutAsync(key, record.Value, ct).ConfigureAwait(false);
+                    EnsureFitsCursor(key.AsMemory(), index);
+                    await transaction.PutAsync(key.AsMemory(), record.Value, ct).ConfigureAwait(false);
                 }
             }
 
@@ -528,7 +537,7 @@ public sealed class KvDirectory<T, TKey>
 
     static async ValueTask PutIndexesAsync(
         IKvTransaction transaction,
-        IReadOnlyList<ReadOnlyMemory<byte>[]> indexes,
+        IReadOnlyList<LexKey[]> indexes,
         ReadOnlyMemory<byte> bytes,
         CancellationToken ct
     )
@@ -536,25 +545,25 @@ public sealed class KvDirectory<T, TKey>
         foreach (var index in indexes)
         {
             foreach (var key in index)
-                await transaction.PutAsync(key, bytes, ct).ConfigureAwait(false);
+                await transaction.PutAsync(key.AsMemory(), bytes, ct).ConfigureAwait(false);
         }
     }
 
     static async ValueTask DeleteIndexesAsync(
         IKvTransaction transaction,
-        IReadOnlyList<ReadOnlyMemory<byte>[]> indexes,
+        IReadOnlyList<LexKey[]> indexes,
         CancellationToken ct
     )
     {
         foreach (var index in indexes)
         {
             foreach (var key in index)
-                await transaction.DeleteAsync(key, ct).ConfigureAwait(false);
+                await transaction.DeleteAsync(key.AsMemory(), ct).ConfigureAwait(false);
         }
     }
 
     // Everything a write stores for one entity, worked out and checked before anything is sent.
-    readonly record struct EncodedEntity(ReadOnlyMemory<byte> Key, byte[] Bytes, ReadOnlyMemory<byte>[][] Indexes);
+    readonly record struct EncodedEntity(ReadOnlyMemory<byte> Key, byte[] Bytes, LexKey[][] Indexes);
 
     EncodedEntity Encode(T value)
     {
@@ -566,7 +575,7 @@ public sealed class KvDirectory<T, TKey>
         for (var position = 0; position < _indexes.Length; position++)
         {
             foreach (var indexKey in indexes[position])
-                EnsureFitsCursor(indexKey, _indexes[position]);
+                EnsureFitsCursor(indexKey.AsMemory(), _indexes[position]);
         }
 
         return new EncodedEntity(key, bytes, indexes);
@@ -592,9 +601,9 @@ public sealed class KvDirectory<T, TKey>
 
     LexKeyPart[] PrimaryPrefix() => [_name, "record"];
 
-    ReadOnlyMemory<byte>[][] IndexKeys(T value)
+    LexKey[][] IndexKeys(T value)
     {
-        var result = new ReadOnlyMemory<byte>[_indexes.Length][];
+        var result = new LexKey[_indexes.Length][];
 
         for (var position = 0; position < _indexes.Length; position++)
             result[position] = IndexKeys(_indexes[position], value);
@@ -602,7 +611,7 @@ public sealed class KvDirectory<T, TKey>
         return result;
     }
 
-    ReadOnlyMemory<byte>[] IndexKeys(KvDirectoryIndex<T> index, T value)
+    LexKey[] IndexKeys(KvDirectoryIndex<T> index, T value)
     {
         var selected = index.Select(value);
 
@@ -613,13 +622,13 @@ public sealed class KvDirectory<T, TKey>
         }
 
         var identity = IdentityParts(_identity(value));
-        var result = new ReadOnlyMemory<byte>[selected.Count];
+        var result = new LexKey[selected.Count];
 
         for (var position = 0; position < selected.Count; position++)
         {
             var key = selected[position]
                 ?? throw new InvalidOperationException($"Index '{index.Name}' returned a null key.");
-            result[position] = LexKey.EncodeComposite(Combine(IndexPrefix(index, key), identity)).AsMemory();
+            result[position] = LexKey.EncodeComposite(Combine(IndexPrefix(index, key), identity));
         }
 
         return result;

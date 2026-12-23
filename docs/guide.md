@@ -300,9 +300,10 @@ var primaryPage = await teams.QueryPrimaryAsync(transaction, limit: 50, cursor: 
 ```
 
 Record operations and queries accept a caller-owned `IKvTransaction`. The `(client, route)`
-read forms open a short read-only transaction. Cursors are bound to the route
-the query ran on, taken from `IKvTransaction.Route`, so a cursor from one route is rejected on
-another.
+query forms open a short read-only transaction. `GetAsync(client, route, id)` sends one batch
+read, or opens a short transaction if the broker does not support batch reads. Cursors are bound
+to the route the query ran on, taken from `IKvTransaction.Route`, so a cursor from one route is
+rejected on another.
 
 `WithPrefix` restricts a query to the rows whose index key begins with the given parts. Parts match
 as a whole: `byTenant.Query().WithPrefix(["acme"])` returns the rows of `acme` and not those of
@@ -318,8 +319,10 @@ default `KvDirectoryOptions.MaximumCursorBytes` of 2,048, a key can be 2,027 byt
 longer key fails before it sends anything; raise the option if your keys are longer.
 
 `UpsertAsync` reads the previous primary record so it can remove old index rows. Hot paths that
-already know the previous value use `ReplaceAsync(previous, current)` instead. To add an index
-generation, deploy a schema containing both generations (ordinary writes then dual-write), backfill
+already know the previous value use `ReplaceAsync(previous, current)` instead. Both write every
+current row and delete only the index rows whose key is gone.
+
+To add an index generation, deploy a schema containing both generations (ordinary writes then dual-write), backfill
 the new generation in bounded batches, switch application reads, deploy a schema that no longer
 writes the old generation, and finally delete the old range.
 
