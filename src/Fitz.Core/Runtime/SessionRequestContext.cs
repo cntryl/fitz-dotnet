@@ -57,6 +57,39 @@ sealed class SessionRequestContext : IDisposable
         return response;
     }
 
+    /// <summary>Sends a request whose success reply opens something the caller must close.</summary>
+    /// <param name="type">Request message type.</param>
+    /// <param name="payload">Request payload. It is copied, because the request can outlive the caller.</param>
+    /// <param name="release">
+    /// Closes what a reply opened if the caller left before it arrived. Receives this context, bound
+    /// to the reply's session, then the request payload and the reply.
+    /// </param>
+    /// <param name="ct">Ends the caller's wait.</param>
+    /// <param name="extraResponseTime">How long the broker may deliberately hold the request.</param>
+    /// <returns>The reply payload.</returns>
+    internal async ValueTask<ReadOnlyMemory<byte>> RequestHandleAsync(
+        ushort type,
+        ReadOnlyMemory<byte> payload,
+        Func<SessionRequestContext, ReadOnlyMemory<byte>, ReadOnlyMemory<byte>, Task> release,
+        CancellationToken ct,
+        TimeSpan extraResponseTime = default
+    )
+    {
+        if (_connection is null)
+            return await RequestAsync(type, payload, ct, extraResponseTime).ConfigureAwait(false);
+
+        var request = new AbandonableRequest(_connection, type, payload.ToArray(), extraResponseTime, (sent, late) =>
+        {
+            // The caller has already left, so nothing else uses this context.
+            _session = late.Closed;
+            return release(this, sent, late.Payload);
+        });
+        var response = await request.SendAsync(ct).ConfigureAwait(false);
+        _session = response.Closed;
+        EnsureValid();
+        return response.Payload;
+    }
+
     internal void EnsureValid()
     {
         lock (_gate)

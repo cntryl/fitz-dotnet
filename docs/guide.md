@@ -235,6 +235,10 @@ Canceled and timed-out correlated requests retain only bounded late-response ide
 If 1,024 unanswered cancellations accumulate, the connection resets rather than forgetting
 identifiers that a late broker response may still use.
 
+Canceling or timing out `BeginAsync` ends only your wait. If the broker still opens the KV
+transaction or Stream session, the client rolls it back on that session as soon as the reply
+arrives. A begin that was canceled before it was sent is never sent.
+
 Overlapping RPC worker patterns use available matching handler capacity. When broker and
 local capacity become available in different orders, admitted calls wait locally within a
 bounded queue; their cancellation and remaining budget still apply during that wait.
@@ -365,6 +369,12 @@ foreach (var item in items)
 
 A reserved item not completed within its lease returns to the queue. Call `ExtendAsync` if
 processing legitimately runs long.
+
+Canceling a waiting `ReserveAsync` ends only your wait. The broker still holds that request until
+it has a message or the wait runs out, and it counts against `MaxInFlightRequests` until then.
+The client returns any message that arrives afterwards with NACK, so another consumer can reserve
+it at once. It has still used one delivery attempt. If the broker did not negotiate NACK, the
+message stays hidden until its lease expires.
 
 The queue wire carries no delivery-attempt count, so the client does not expose one. Do not
 build redelivery logic that depends on counting attempts.
@@ -569,6 +579,14 @@ code, never on the message.
 `Replay` yields the first caught-up batch and completes. `Follow` subscribes before reading
 and resumes at the last yielded `NextOffset` after commits and successful reconnections.
 Use `StreamReadOptions` to set `BatchSize` (default 100), `Filter`, and `MaxBytes`.
+
+One `Replay` reads one snapshot of the stream. If the client reconnects between two batches, the
+replay continues at the last yielded `NextOffset` with a newer snapshot. Nothing is skipped or
+repeated, but events committed after the replay started can be included.
+
+Both modes read one batch ahead while you process the current one, so a reader can hold two
+batches. An error on the batch read ahead is raised when you ask for that batch. Leaving the loop
+early cancels the pending read.
 
 Each batch includes its requested `FromOffset` and its `NextOffset` on the selector’s axis.
 Process empty and filtered-only batches too. `Items` contains the delivered events and

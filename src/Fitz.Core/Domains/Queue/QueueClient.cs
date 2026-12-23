@@ -17,6 +17,11 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
     // The broker returns at most this many items per RESERVE (queue spec, "RESERVE Long Polling").
     const int MaxReserveBatch = 1024;
 
+    const uint TtlCapability = 1;
+
+    // Bounds returning a whole late batch. What is left over returns when its lease expires.
+    static readonly TimeSpan LateReleaseBudget = TimeSpan.FromSeconds(30);
+
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly FitzConnection? _connection;
     readonly FitzObservabilityOptions? _observability;
@@ -150,8 +155,11 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
         if (configuredTtlHours is { } ttlHours)
         {
-            if (_handleContext.SupportsCapability?.Invoke(1) != true || _requestWithFlags is null)
+            if (_connection is not { } connection || _requestWithFlags is null ||
+                !await SessionCapabilities.SupportsWhenReadyAsync(connection, TtlCapability, ct).ConfigureAwait(false))
+            {
                 throw new NotSupportedException("Queue TTL capability was not negotiated.");
+            }
 
             var ttl = new byte[4];
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ttl, ttlHours);
@@ -273,7 +281,36 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         using var session = new SessionRequestContext(_connection, _request, _registerOnDisconnect);
         // The broker parks a waiting RESERVE for up to wait_seconds before answering.
         var parkedFor = TimeSpan.FromSeconds(waitSeconds ?? 0UL);
-        var response = await session.RequestAsync(MessageTypes.QueueReserve, writer.WrittenMemory, ct, parkedFor).ConfigureAwait(false);
+        var response = await session.RequestHandleAsync(
+            MessageTypes.QueueReserve, writer.WrittenMemory, ReleaseLateReservationAsync, ct, parkedFor).ConfigureAwait(false);
+        return ReadReservedItems(session, route, response);
+    }
+
+    // The caller left before the broker handed out these items, so nobody will complete them.
+    async Task ReleaseLateReservationAsync(SessionRequestContext session, ReadOnlyMemory<byte> request, ReadOnlyMemory<byte> response)
+    {
+        var items = ReadReservedItems(session, new BinaryBufferReader(request).ReadString(), response);
+        using var budget = new CancellationTokenSource(LateReleaseBudget, _handleContext.Time);
+
+        foreach (var item in items)
+        {
+            try
+            {
+                await item.NackAsync(ct: budget.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+            {
+                // This item returns when its lease expires. Still try to return the others now.
+            }
+            finally
+            {
+                await item.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    IQueueReservedItem[] ReadReservedItems(SessionRequestContext session, string route, ReadOnlyMemory<byte> response)
+    {
         var reader = QueueWireHelpers.ReadSuccess(response, "RESERVE");
 
         var wildcard = route.Split('/').Any(static segment => segment.Contains('*', StringComparison.Ordinal));
