@@ -1,13 +1,14 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Sockets;
+using Cntryl.Fitz.Connection;
 
 namespace Cntryl.Fitz;
 
 /// <summary>
 /// Connects to a Fitz broker over raw TCP, with socket keepalive when configured.
 /// </summary>
-public sealed class TcpTransport : ITransport
+public sealed class TcpTransport : ITransport, ITrackedTransport
 {
     readonly Uri _uri;
     readonly TimeSpan _timeout;
@@ -15,7 +16,7 @@ public sealed class TcpTransport : ITransport
     readonly HeartbeatOptions _heartbeat;
     readonly TimeProvider _time;
     readonly byte[] _receiveHeaderBuffer = new byte[4];
-    readonly SemaphoreSlim _sendLock = new(1, 1);
+    readonly TransportSendLock _sendLock = new();
     TcpClient? _client;
     NetworkStream? _stream;
 
@@ -112,7 +113,25 @@ public sealed class TcpTransport : ITransport
     }
 
     /// <inheritdoc />
-    public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
+    /// <remarks>
+    /// Cancellation before the frame starts to write leaves the connection open. Cancellation during
+    /// the write closes it, because a partial frame cannot be followed by another.
+    /// </remarks>
+    public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default) => SendCoreAsync(data, null, ct, ct);
+
+    Task ITrackedTransport.SendAsync(
+        ReadOnlyMemory<byte> data,
+        IWriteObserver observer,
+        CancellationToken session,
+        CancellationToken admission
+    ) => SendCoreAsync(data, observer, session, admission);
+
+    async Task SendCoreAsync(
+        ReadOnlyMemory<byte> data,
+        IWriteObserver? observer,
+        CancellationToken session,
+        CancellationToken admission
+    )
     {
         var frameLength = data.Length;
 
@@ -122,26 +141,34 @@ public sealed class TcpTransport : ITransport
         }
 
 
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.EnterAsync(session, admission).ConfigureAwait(false);
         byte[]? frame = null;
 
         try
         {
+            admission.ThrowIfCancellationRequested();
+            session.ThrowIfCancellationRequested();
             var stream = EnsureStream(beforeSend: true);
             frame = ArrayPool<byte>.Shared.Rent(checked(frameLength + 4));
             BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)frameLength);
             data.Span.CopyTo(frame.AsSpan(4, frameLength));
 
-            using var deadline = new TransportDeadline(_timeout, _time, ct);
+            using var deadline = new TransportDeadline(_timeout, _time, session);
+
+            // The sender may have given up since it was granted the lock. Nothing is written yet,
+            // so that must not cost the connection every other caller shares.
+            admission.ThrowIfCancellationRequested();
+            session.ThrowIfCancellationRequested();
+            observer?.WriteStarted();
 
             try
             {
                 await stream.WriteAsync(frame.AsMemory(0, frameLength + 4), deadline.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException exception) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException exception) when (session.IsCancellationRequested)
             {
                 AbortFrameWrite();
-                throw new TransportSendCanceledException(exception, ct);
+                throw new TransportSendCanceledException(exception, session);
             }
             catch (OperationCanceledException exception)
             {
@@ -156,7 +183,7 @@ public sealed class TcpTransport : ITransport
                 ReturnCleared(frame, frameLength + 4);
             }
 
-            _sendLock.Release();
+            _sendLock.Exit();
         }
     }
 
@@ -250,7 +277,7 @@ public sealed class TcpTransport : ITransport
     /// <inheritdoc />
     public async Task CloseAsync(CancellationToken ct = default)
     {
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.EnterForCloseAsync(ct).ConfigureAwait(false);
 
         try
         {
@@ -266,7 +293,7 @@ public sealed class TcpTransport : ITransport
         }
         finally
         {
-            _sendLock.Release();
+            _sendLock.Exit();
         }
     }
 

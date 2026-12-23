@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using Cntryl.Fitz.Connection;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
 
@@ -78,13 +79,13 @@ public sealed class WebSocketTransportTests
         using var activeCaller = new CancellationTokenSource();
         using var queuedCaller = new CancellationTokenSource();
         using var queuedSession = new CancellationTokenSource();
-        var attempts = 0;
-        var active = transport.SendRpcRequestAsync("rpc"u8.ToArray(), () => attempts++, CancellationToken.None, activeCaller.Token);
+        var observer = new RecordingWriteObserver();
+        var active = ((ITrackedTransport)transport).SendAsync("rpc"u8.ToArray(), observer, CancellationToken.None, activeCaller.Token);
 
         try
         {
             await stream.FirstWrite.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            var queued = transport.SendRpcRequestAsync("queued"u8.ToArray(), () => attempts++, queuedSession.Token, queuedCaller.Token);
+            var queued = ((ITrackedTransport)transport).SendAsync("queued"u8.ToArray(), observer, queuedSession.Token, queuedCaller.Token);
 
             // Act
             await (queuedSessionEnds ? queuedSession : queuedCaller).CancelAsync();
@@ -96,7 +97,7 @@ public sealed class WebSocketTransportTests
             await active.WaitAsync(TimeSpan.FromSeconds(2));
             await transport.SendAsync("next"u8.ToArray());
             Assert.Equal(WebSocketState.Open, socket.State);
-            Assert.Equal(1, attempts);
+            Assert.Equal(1, observer.Starts);
             Assert.Equal(2, stream.Writes);
         }
         finally
@@ -114,7 +115,8 @@ public sealed class WebSocketTransportTests
         using var socket = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions());
         await using var transport = new WebSocketTransport(socket, new Uri("ws://localhost/ws"), Timeout.InfiniteTimeSpan, 1024);
         using var session = new CancellationTokenSource();
-        var active = transport.SendRpcRequestAsync("rpc"u8.ToArray(), () => { }, session.Token, CancellationToken.None);
+        var active = ((ITrackedTransport)transport).SendAsync(
+            "rpc"u8.ToArray(), new RecordingWriteObserver(), session.Token, CancellationToken.None);
 
         try
         {
