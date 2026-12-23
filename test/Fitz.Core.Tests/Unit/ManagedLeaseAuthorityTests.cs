@@ -93,7 +93,7 @@ public sealed class ManagedLeaseAuthorityTests
 
             var reader = new BinaryBufferReader(payload);
             Assert.Equal("lease://prod/app/lock", reader.ReadString());
-            Assert.Equal(string.Empty, reader.ReadString());
+            Assert.NotEmpty(reader.ReadString());
             releaseToken = reader.ReadU64();
             Assert.True(reader.IsEof);
             return Task.FromResult(SuccessResponse());

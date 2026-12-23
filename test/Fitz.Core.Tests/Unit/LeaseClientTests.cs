@@ -366,7 +366,7 @@ public sealed class LeaseClientTests
 
         var reader = new BinaryBufferReader(seenPayload!);
         Assert.Equal("lease://prod/app/lock", reader.ReadString());
-        Assert.Equal(string.Empty, reader.ReadString());
+        Assert.NotEmpty(reader.ReadString());
         Assert.Equal((ulong)30, reader.ReadU64());
         Assert.Equal((uint)5, reader.ReadU32());
         Assert.True(reader.IsEof);
@@ -467,7 +467,7 @@ public sealed class LeaseClientTests
 
         var extendReader = new BinaryBufferReader(calls[1].Payload);
         Assert.Equal("lease://prod/app/lock", extendReader.ReadString());
-        Assert.Equal(string.Empty, extendReader.ReadString());
+        Assert.Equal(OwnerId(calls[0].Payload), extendReader.ReadString());
         Assert.Equal((ulong)77, extendReader.ReadU64());
         Assert.Equal((ulong)45, extendReader.ReadU64());
     }
@@ -507,7 +507,7 @@ public sealed class LeaseClientTests
 
         var releaseReader = new BinaryBufferReader(calls[1].Payload);
         Assert.Equal("lease://prod/app/lock", releaseReader.ReadString());
-        Assert.Equal(string.Empty, releaseReader.ReadString());
+        Assert.Equal(OwnerId(calls[0].Payload), releaseReader.ReadString());
         Assert.Equal((ulong)77, releaseReader.ReadU64());
     }
 
@@ -953,5 +953,12 @@ public sealed class LeaseClientTests
         Assert.Equal("lease://prod/app/lock", restoredEvent.Route);
 
         await connection.CloseAsync();
+    }
+
+    static string OwnerId(byte[] acquirePayload)
+    {
+        var reader = new BinaryBufferReader(acquirePayload);
+        _ = reader.ReadString();
+        return reader.ReadString();
     }
 }
