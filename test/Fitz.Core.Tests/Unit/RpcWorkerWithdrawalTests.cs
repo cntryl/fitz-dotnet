@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-using System.Threading.Channels;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Domains.Rpc;
 using Cntryl.Fitz.Protocol;
@@ -9,15 +7,14 @@ namespace Cntryl.Fitz.Core.Tests.Unit;
 public sealed class RpcWorkerWithdrawalTests
 {
     static readonly TimeSpan WithdrawalBudget = TimeSpan.FromSeconds(5);
-    static readonly byte[] Accepted = [0, 0, 0, 0, 0];
 
     [Fact]
     public async Task ShouldUnregisterGivenCancellationWhenRegisterWasSent()
     {
         // Arrange
-        var broker = new RegistrationBroker();
+        var broker = new RpcRegistrationBroker();
         using var rpc = broker.CreateClient();
-        broker.HoldRegister();
+        broker.HoldNext(MessageTypes.RpcSubscribeWorker);
         using var cancellation = new CancellationTokenSource();
         var registering = RegisterAsync(rpc, cancellation.Token);
         await broker.NextAsync(MessageTypes.RpcSubscribeWorker);
@@ -35,10 +32,10 @@ public sealed class RpcWorkerWithdrawalTests
     public async Task ShouldFinishWithdrawalFirstGivenAbandonedRegisterWhenRegisteringAgain()
     {
         // Arrange
-        var broker = new RegistrationBroker();
+        var broker = new RpcRegistrationBroker();
         using var rpc = broker.CreateClient();
-        broker.HoldRegister();
-        var withdrawal = broker.HoldUnregister();
+        broker.HoldNext(MessageTypes.RpcSubscribeWorker);
+        var withdrawal = broker.HoldNext(MessageTypes.RpcUnsubscribeWorker);
         using var cancellation = new CancellationTokenSource();
         var abandoned = RegisterAsync(rpc, cancellation.Token);
         await cancellation.CancelAsync();
@@ -59,9 +56,9 @@ public sealed class RpcWorkerWithdrawalTests
     public async Task ShouldNotUnregisterGivenBrokerRejectionWhenRegistering()
     {
         // Arrange
-        var broker = new RegistrationBroker();
+        var broker = new RpcRegistrationBroker();
         using var rpc = broker.CreateClient();
-        broker.RejectRegister(FitzErrorCodes.RpcSubscriptionLimit);
+        broker.RejectNext(MessageTypes.RpcSubscribeWorker, FitzErrorCodes.RpcSubscriptionLimit);
 
         // Act
         await Assert.ThrowsAsync<RpcException>(() => RegisterAsync(rpc));
@@ -132,55 +129,4 @@ public sealed class RpcWorkerWithdrawalTests
     }
 
     static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    /// <summary>Answers worker registration requests, and holds or rejects the next one on demand.</summary>
-    sealed class RegistrationBroker
-    {
-        readonly ConcurrentQueue<ushort> _sent = new();
-        readonly Channel<string> _registers = Channel.CreateUnbounded<string>();
-        readonly Channel<string> _unregisters = Channel.CreateUnbounded<string>();
-        TaskCompletionSource? _registerHold;
-        TaskCompletionSource? _unregisterHold;
-        byte[]? _registerReply;
-
-        internal ushort[] Sent => [.. _sent];
-
-        internal RpcClient CreateClient() => new(
-            request: RequestAsync,
-            send: static (_, _, _) => ValueTask.CompletedTask,
-            registerNotificationHandler: static (_, _) => new TestRegistration());
-
-        internal void HoldRegister() => _registerHold = Signal();
-
-        internal TaskCompletionSource HoldUnregister() => _unregisterHold = Signal();
-
-        internal void RejectRegister(uint code)
-        {
-            using var writer = new BinaryBufferWriter();
-            writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, code);
-            writer.WriteString("rejected");
-            _registerReply = writer.Build();
-        }
-
-        /// <summary>Waits for a request of <paramref name="type"/> and returns the pattern it named.</summary>
-        internal Task<string> NextAsync(ushort type) =>
-            Arrivals(type).Reader.ReadAsync().AsTask().WaitAsync(RpcWorkerHarness.Patience);
-
-        Channel<string> Arrivals(ushort type) => type == MessageTypes.RpcSubscribeWorker ? _registers : _unregisters;
-
-        async ValueTask<ReadOnlyMemory<byte>> RequestAsync(ushort type, ReadOnlyMemory<byte> payload, CancellationToken ct)
-        {
-            var isRegister = type == MessageTypes.RpcSubscribeWorker;
-            var hold = isRegister ? Interlocked.Exchange(ref _registerHold, null) : _unregisterHold;
-            var reply = (isRegister ? Interlocked.Exchange(ref _registerReply, null) : null) ?? Accepted;
-            _sent.Enqueue(type);
-            Arrivals(type).Writer.TryWrite(new BinaryBufferReader(payload).ReadString());
-
-            if (hold is not null)
-                await hold.Task.WaitAsync(ct);
-
-            return reply;
-        }
-    }
 }
