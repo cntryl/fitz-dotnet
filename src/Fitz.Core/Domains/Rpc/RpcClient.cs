@@ -52,6 +52,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             sendInSession: (type, payload, onWrite, ct) => connection.SendInSessionAsync(type, payload, correlate: true, ct, onWriteAttempt: onWrite),
             timeProvider: connection.Time,
             observability: connection.Observability,
+            connection: connection,
             sendOnSession: async (type, payload, session, ct) =>
             {
                 var correlate = RpcWire.UsesRequestCorrelation(type, payload.Span);
@@ -111,7 +112,8 @@ sealed class RpcClient : IRpcClient, IDisposable
         Func<ushort, ReadOnlyMemory<byte>, Action, CancellationToken, ValueTask<CancellationToken>>? sendInSession = null,
         TimeProvider? timeProvider = null,
         RpcSessionSend? sendOnSession = null,
-        FitzObservabilityOptions? observability = null
+        FitzObservabilityOptions? observability = null,
+        FitzConnection? connection = null
     )
     {
         _observability = observability;
@@ -135,7 +137,8 @@ sealed class RpcClient : IRpcClient, IDisposable
                 dispatchAsyncHandler,
                 onWorkerError,
                 _time,
-                observability);
+                observability,
+                connection);
     }
 
     async ValueTask<CancellationToken> SendWithCapturedSessionAsync(

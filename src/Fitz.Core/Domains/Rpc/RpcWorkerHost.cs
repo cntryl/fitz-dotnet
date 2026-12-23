@@ -20,7 +20,11 @@ namespace Cntryl.Fitz.Domains.Rpc;
 /// </remarks>
 sealed class RpcWorkerHost : IDisposable
 {
+    // How long the broker has to confirm that an abandoned registration is gone.
+    static readonly TimeSpan WithdrawalBudget = TimeSpan.FromSeconds(5);
+
     readonly object _owner;
+    readonly FitzConnection? _connection;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly RpcSessionSend _send;
     readonly Func<ushort, Action<ReadOnlyMemory<byte>>, IDisposable> _registerNotificationHandler;
@@ -34,6 +38,7 @@ sealed class RpcWorkerHost : IDisposable
 
     readonly Lock _sync = new();
     readonly Dictionary<string, LocalWorker> _workers = [with(StringComparer.Ordinal)];
+    readonly Dictionary<string, Task> _withdrawals = [with(StringComparer.Ordinal)];
     readonly Dictionary<Guid, QueuedInvocation> _queued = [];
     readonly HashSet<Guid> _claimed = [];
     readonly HashSet<Guid> _cancelled = [];
@@ -55,9 +60,11 @@ sealed class RpcWorkerHost : IDisposable
         AsyncHandlerDispatch? dispatchAsyncHandler,
         Action<Exception>? onWorkerError,
         TimeProvider time,
-        FitzObservabilityOptions? observability
+        FitzObservabilityOptions? observability,
+        FitzConnection? connection
     )
     {
+        _connection = connection;
         _observability = observability;
         _time = time;
         _owner = owner;
@@ -79,34 +86,109 @@ sealed class RpcWorkerHost : IDisposable
         CancellationToken ct
     )
     {
-        lock (_sync)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, _owner);
-
-            if (_workers.ContainsKey(pattern))
-                throw new RpcException($"worker pattern '{pattern}' is already registered", "ALREADY_REGISTERED");
-
-
-            _workers[pattern] = new LocalWorker(handler, maxConcurrency);
-            EnsureRequestHandlerLocked();
-            NotifyAvailabilityLocked();
-        }
+        ct.ThrowIfCancellationRequested();
+        await AddAsync(pattern, new LocalWorker(handler, maxConcurrency), ct).ConfigureAwait(false);
+        SubscriptionSession? session = null;
 
         try
         {
-            await SubscribeWireAsync(pattern, maxConcurrency, ct).ConfigureAwait(false);
+            session = await ReadySessionAsync(ct).ConfigureAwait(false);
+            await SubscribeWireAsync(pattern, maxConcurrency, session.Value, ct).ConfigureAwait(false);
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, _owner);
+                _reconnectRegistration ??= _onReconnect?.Invoke(ResubscribeAsync);
+
+                if (!session.Value.IsCurrent)
+                    throw new ConnectionException("The worker registration belongs to an ended session.");
+            }
         }
-        catch
+        catch (Exception error)
         {
             lock (_sync)
+            {
                 RemoveLocked(pattern);
+
+                if (session is { } used && MayBeRegistered(error))
+                    StartWithdrawalLocked(pattern, used);
+            }
             throw;
         }
 
-        lock (_sync)
-            _reconnectRegistration ??= _onReconnect?.Invoke(ResubscribeAsync);
-
         return new RpcWorkerRegistration(pattern, token => new ValueTask(UnregisterAsync(pattern, token)), _time);
+    }
+
+    // Claims the pattern. An earlier registration still being withdrawn goes first, because its
+    // UNREGISTER would otherwise remove the new one.
+    async ValueTask AddAsync(string pattern, LocalWorker worker, CancellationToken ct)
+    {
+        while (true)
+        {
+            Task? withdrawal;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, _owner);
+
+                if (_workers.ContainsKey(pattern))
+                    throw new RpcException($"worker pattern '{pattern}' is already registered", "ALREADY_REGISTERED");
+
+                if (!_withdrawals.TryGetValue(pattern, out withdrawal))
+                {
+                    _workers[pattern] = worker;
+                    EnsureRequestHandlerLocked();
+                    NotifyAvailabilityLocked();
+                    return;
+                }
+            }
+
+            await withdrawal.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    // Only a pre-send failure or a broker rejection without effect rules a registration out.
+    static bool MayBeRegistered(Exception error) =>
+        !FitzRequestOutcome.WasNotSent(error) && error is not RpcException { ErrorEffect: 0 };
+
+    void StartWithdrawalLocked(string pattern, SubscriptionSession session)
+    {
+        // The broker drops every registration of a session that ended.
+        if (_disposed || session.Closed.IsCancellationRequested)
+            return;
+
+        _withdrawals[pattern] = Task.Run(() => WithdrawAsync(pattern, session));
+    }
+
+    // Removes a registration the broker may still hold. Ends the session if the broker does not
+    // confirm, so calls cannot keep arriving for a worker that is gone.
+    async Task WithdrawAsync(string pattern, SubscriptionSession session)
+    {
+        using var budget = new CancellationTokenSource(WithdrawalBudget, _time);
+
+        try
+        {
+            if (session.IsCurrent)
+                await UnsubscribeWireAsync(pattern, session, budget.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            session.Connection?.InvalidateSubscriptionSession(error, session.Closed);
+        }
+        finally
+        {
+            lock (_sync)
+                _withdrawals.Remove(pattern);
+        }
+    }
+
+    SubscriptionSession CurrentSession() => new(_connection, CurrentConnectionClosed());
+
+    async ValueTask<SubscriptionSession> ReadySessionAsync(CancellationToken ct)
+    {
+        var session = CurrentSession();
+
+        return session.IsCurrent || session.Connection is not { } connection
+            ? session
+            : new SubscriptionSession(connection, await connection.WaitUntilReadyAsync(connection.Timeout, ct).ConfigureAwait(false));
     }
 
     /// <summary>Applies a broker cancellation to the request with <paramref name="invocationId"/>.</summary>
@@ -197,14 +279,26 @@ sealed class RpcWorkerHost : IDisposable
             return;
 
 
+        bool matched;
         var parent = Multiplexer.DeliveryTraceContext;
         var queued = parent == default
             ? new QueuedInvocation(request, receivedAt, connectionClosed)
             : new TracedInvocation(request, receivedAt, parent, connectionClosed);
         lock (_sync)
         {
-            if (FindWorkerLocked(request.Route, requireCapacity: false) is null || !_queued.TryAdd(queued.Id, queued))
+            if (_disposed)
                 return;
+
+            matched = FindWorkerLocked(request.Route, requireCapacity: false) is not null;
+
+            if (matched && !_queued.TryAdd(queued.Id, queued))
+                return;
+        }
+
+        if (!matched)
+        {
+            _ = RejectUnmatchedAsync(request, connectionClosed);
+            return;
         }
 
         if (_dispatchAsyncHandler is null)
@@ -251,7 +345,7 @@ sealed class RpcWorkerHost : IDisposable
 
     Task ProcessAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct) =>
         reject
-            ? SendBusyAsync(request, queued.ConnectionClosed)
+            ? RejectAsync(request, Busy(), queued.ConnectionClosed)
             : InvokeAsync(request, queued.ReceivedAt, queued.ConnectionClosed, ct);
 
     async Task ObserveProcessingAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct)
@@ -311,7 +405,7 @@ sealed class RpcWorkerHost : IDisposable
                     if (reserved is null)
                     {
                         FitzOperation.Performing(Operations.RpcProcess)?.Fail(FitzErrorCodes.RpcBackpressure);
-                        await SendBusyAsync(request, connectionClosed).ConfigureAwait(false);
+                        await RejectAsync(request, Busy(), connectionClosed).ConfigureAwait(false);
                         return;
                     }
 
@@ -529,7 +623,8 @@ sealed class RpcWorkerHost : IDisposable
 
     async Task UnregisterAsync(string pattern, CancellationToken ct)
     {
-        await UnsubscribeWireAsync(pattern, ct).ConfigureAwait(false);
+        var session = await ReadySessionAsync(ct).ConfigureAwait(false);
+        await UnsubscribeWireAsync(pattern, session, ct).ConfigureAwait(false);
         lock (_sync)
         {
             RemoveLocked(pattern);
@@ -548,13 +643,14 @@ sealed class RpcWorkerHost : IDisposable
         lock (_sync)
             snapshot = [.. _workers.Select(static entry => (entry.Key, entry.Value.MaxConcurrency))];
 
+        var session = CurrentSession();
         var restored = new List<string>(snapshot.Length);
 
         try
         {
             foreach (var (pattern, maxConcurrency) in snapshot)
             {
-                await SubscribeWireAsync(pattern, maxConcurrency, ct).ConfigureAwait(false);
+                await SubscribeWireAsync(pattern, maxConcurrency, session, ct).ConfigureAwait(false);
                 restored.Add(pattern);
             }
         }
@@ -564,7 +660,7 @@ sealed class RpcWorkerHost : IDisposable
             {
                 try
                 {
-                    await UnsubscribeWireAsync(pattern, CancellationToken.None).ConfigureAwait(false);
+                    await UnsubscribeWireAsync(pattern, session, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception cleanupError) when (ExceptionPolicy.IsRecoverable(cleanupError))
                 {
@@ -576,48 +672,59 @@ sealed class RpcWorkerHost : IDisposable
         }
     }
 
-    Task SubscribeWireAsync(string pattern, uint maxConcurrency, CancellationToken ct) =>
+    Task SubscribeWireAsync(string pattern, uint maxConcurrency, SubscriptionSession session, CancellationToken ct) =>
         Operations.RpcRegister.IsEnabled
-            ? FitzOperation.RunAsync(Operations.RpcRegister, _observability, pattern, (this, pattern, maxConcurrency, ct),
-                static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.maxConcurrency, s.ct))
-            : SubscribeWireCoreAsync(pattern, maxConcurrency, ct);
+            ? FitzOperation.RunAsync(Operations.RpcRegister, _observability, pattern, (this, pattern, maxConcurrency, session, ct),
+                static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.maxConcurrency, s.session, s.ct))
+            : SubscribeWireCoreAsync(pattern, maxConcurrency, session, ct);
 
-    async Task SubscribeWireCoreAsync(string pattern, uint maxConcurrency, CancellationToken ct)
+    async Task SubscribeWireCoreAsync(string pattern, uint maxConcurrency, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
         writer.WriteU32(maxConcurrency);
         writer.WriteU8(1);
-        var response = await _request(MessageTypes.RpcSubscribeWorker, writer.WrittenMemory, ct).ConfigureAwait(false);
+        var response = await session.RequestAsync(_request, MessageTypes.RpcSubscribeWorker, writer.WrittenMemory, ct).ConfigureAwait(false);
         _ = RpcWire.ReadSuccess(response, "REGISTER");
     }
 
-    Task UnsubscribeWireAsync(string pattern, CancellationToken ct) =>
+    Task UnsubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
         Operations.RpcUnregister.IsEnabled
-            ? FitzOperation.RunAsync(Operations.RpcUnregister, _observability, pattern, (this, pattern, ct),
-                static s => s.Item1.UnsubscribeWireCoreAsync(s.pattern, s.ct))
-            : UnsubscribeWireCoreAsync(pattern, ct);
+            ? FitzOperation.RunAsync(Operations.RpcUnregister, _observability, pattern, (this, pattern, session, ct),
+                static s => s.Item1.UnsubscribeWireCoreAsync(s.pattern, s.session, s.ct))
+            : UnsubscribeWireCoreAsync(pattern, session, ct);
 
-    async Task UnsubscribeWireCoreAsync(string pattern, CancellationToken ct)
+    async Task UnsubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteString(pattern);
-        var response = await _request(MessageTypes.RpcUnsubscribeWorker, writer.WrittenMemory, ct).ConfigureAwait(false);
+        var response = await session.RequestAsync(_request, MessageTypes.RpcUnsubscribeWorker, writer.WrittenMemory, ct).ConfigureAwait(false);
         _ = RpcWire.ReadSuccess(response, "UNREGISTER");
     }
 
-    async Task SendBusyAsync(RpcInboundRequest request, CancellationToken connectionClosed)
+    static byte[] Busy() =>
+        RpcWire.EncodeTerminalError(FitzErrorCodes.RpcBackpressure, "Local RPC worker is overloaded", errorClass: 5, effect: 0);
+
+    // The broker still routes here, for example while a worker is being withdrawn.
+    async Task RejectUnmatchedAsync(RpcInboundRequest request, CancellationToken connectionClosed)
+    {
+        await RejectAsync(
+            request,
+            RpcWire.EncodeTerminalError(FitzErrorCodes.RpcRouteNotRegistered, "No local RPC worker matches the route", errorClass: 9, effect: 0),
+            connectionClosed).ConfigureAwait(false);
+        await SendCleanupAckAsync(request.CorrelationId, connectionClosed).ConfigureAwait(false);
+    }
+
+    // Ends a request that no handler ran. A lost reply only means that the caller times out.
+    async Task RejectAsync(RpcInboundRequest request, byte[] error, CancellationToken connectionClosed)
     {
         try
         {
             var writer = new RpcResponseWriter(_send, request.CorrelationId, connectionClosed);
             await using var writerScope = writer.ConfigureAwait(false);
-            await writer.SendAsync(
-                RpcWire.EncodeTerminalError(FitzErrorCodes.RpcBackpressure, "Local RPC worker is overloaded", 5, 0),
-                isEnd: true,
-                connectionClosed).ConfigureAwait(false);
+            await writer.SendAsync(error, isEnd: true, connectionClosed).ConfigureAwait(false);
         }
-        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
         {
         }
     }

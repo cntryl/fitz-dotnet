@@ -39,7 +39,10 @@ public interface IRpcClient
     /// the remaining budget to a downstream RPC call.
     /// </param>
     /// <param name="options">Worker options, including concurrency. Defaults to one at a time.</param>
-    /// <param name="ct">Cancellation token for the registration request.</param>
+    /// <param name="ct">
+    /// Cancellation token for the registration request. If the broker may already hold the
+    /// registration, the SDK withdraws it in the background.
+    /// </param>
     /// <returns>A registration that withdraws the worker when disposed.</returns>
     Task<RpcWorkerRegistration> RegisterWorkerAsync(string pattern, Func<RpcRequest, IRpcResponseWriter, CancellationToken, ValueTask> handler, RpcWorkerOptions? options = null, CancellationToken ct = default);
 }
