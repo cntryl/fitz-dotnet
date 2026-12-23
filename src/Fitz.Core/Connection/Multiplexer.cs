@@ -33,7 +33,9 @@ sealed class Multiplexer : IDisposable
     readonly Dictionary<ulong, PendingRequest> _correlated = [];
     // A canceled or timed-out request's identifier is remembered until its late response
     // arrives, so that response is recognised and dropped rather than treated as a protocol error.
-    readonly HashSet<ulong> _correlationTombstones = [];
+    // It keeps its slot for as long, because the broker still counts the request.
+    readonly Dictionary<ulong, RequestGate.Releaser> _correlationTombstones = [];
+    readonly Dictionary<RpcSlot, RequestGate.Releaser> _rpcSlots = [];
     readonly int _maxCorrelationTombstones;
     readonly Dictionary<ushort, Dictionary<long, Action<ReadOnlyMemory<byte>, NotificationSession>>> _notificationHandlers = [];
     // Registration is rare and dispatch is per frame, so the fan-out array is rebuilt on
@@ -162,15 +164,13 @@ sealed class Multiplexer : IDisposable
     /// <summary>Marks the session lost and fails every pending request.</summary>
     public void SetDisconnected()
     {
-        List<PendingRequest> pending;
-        Dictionary<ushort, int>? dropped;
+        EndedSession ended;
         lock (_gate)
         {
-            pending = ResetSessionUnsafe(out dropped);
+            ended = ResetSessionUnsafe();
         }
 
-        FailAll(pending, new ConnectionException("Connection closed or reset"));
-        RecordRetiredNotifications(dropped);
+        Retire(ended, new ConnectionException("Connection closed or reset"));
     }
 
     /// <summary>Registers a handler for one notification message type.</summary>
@@ -224,6 +224,7 @@ sealed class Multiplexer : IDisposable
     public void DispatchCorrelated(ulong correlationId, ReadOnlyMemory<byte> payload, bool responseFinal = true, CancellationToken ct = default)
     {
         PendingRequest? pending;
+        RequestGate.Releaser slot;
         lock (_gate)
         {
             if (ct.IsCancellationRequested)
@@ -243,31 +244,89 @@ sealed class Multiplexer : IDisposable
 
             if (!_correlated.TryGetValue(correlationId, out pending))
             {
-                if (!_correlationTombstones.Contains(correlationId))
+                if (!_correlationTombstones.TryGetValue(correlationId, out slot))
                 {
                     throw new ProtocolException($"Unexpected response correlation {correlationId}.");
                 }
 
-                if (responseFinal)
+                if (!responseFinal)
                 {
-                    _correlationTombstones.Remove(correlationId);
+                    return;
                 }
 
-                return;
+                _correlationTombstones.Remove(correlationId);
             }
-
-            if (!responseFinal)
+            else if (!responseFinal)
             {
                 // Wire 3 deferred response: the broker accepted the request and owes a final
                 // frame on this correlation, so the response timeout no longer applies.
                 pending.Acknowledge();
                 return;
             }
-
-            _correlated.Remove(correlationId);
+            else
+            {
+                _correlated.Remove(correlationId);
+                slot = pending.Slot;
+            }
         }
 
-        pending.CompleteResponse(payload.IsEmpty ? [] : payload.ToArray());
+        slot.Dispose();
+
+        if (pending is null)
+            _metrics?.AdmissionChanged();
+        else
+            pending.CompleteResponse(payload.IsEmpty ? [] : payload.ToArray());
+    }
+
+    /// <summary>
+    /// Keeps the slot of an RPC call or cancellation until the broker answers it or the session ends.
+    /// </summary>
+    /// <param name="rpc">What the slot is held for.</param>
+    /// <param name="slot">The slot, which this call takes over even when it throws.</param>
+    /// <param name="session">The session the frame will be sent on.</param>
+    /// <exception cref="ConnectionException">The session has ended; nothing was sent.</exception>
+    internal void HoldRpcSlot(RpcSlot rpc, RequestGate.Releaser slot, CancellationToken session)
+    {
+        lock (_gate)
+        {
+            if (_notificationSession is { IsCurrent: true } current && current.Closed == session && _rpcSlots.TryAdd(rpc, slot))
+            {
+                return;
+            }
+        }
+
+        slot.Dispose();
+        throw ConnectionException.BeforeSend("Connection closed or reset");
+    }
+
+    /// <summary>Gives back the slot of an RPC frame the broker will not answer, if it is still held.</summary>
+    /// <param name="rpc">What the slot was held for.</param>
+    internal void ReleaseRpcSlot(RpcSlot rpc)
+    {
+        RequestGate.Releaser slot;
+        lock (_gate)
+        {
+            if (!_rpcSlots.Remove(rpc, out slot))
+                return;
+        }
+
+        slot.Dispose();
+        _metrics?.AdmissionChanged();
+    }
+
+    void ReleaseAnsweredRpcSlots(ushort messageType, ReadOnlySpan<byte> payload)
+    {
+        if (RpcSlot.EndsCall(messageType, payload, out var call))
+        {
+            ReleaseRpcSlot(new RpcSlot(call, IsCancellation: false));
+        }
+        else if (RpcSlot.EndsCancellation(messageType, payload, out call, out var endsCall))
+        {
+            ReleaseRpcSlot(new RpcSlot(call, IsCancellation: true));
+
+            if (endsCall)
+                ReleaseRpcSlot(new RpcSlot(call, IsCancellation: false));
+        }
     }
 
     /// <summary>Queues a notification frame for every handler registered for its message type.</summary>
@@ -284,6 +343,7 @@ sealed class Multiplexer : IDisposable
     /// <param name="ct">The receive loop's lifetime, which identifies the source of the frame.</param>
     internal void DispatchNotification(ushort messageType, ReadOnlyMemory<byte> payload, ActivityContext traceContext, CancellationToken ct)
     {
+        ReleaseAnsweredRpcSlots(messageType, payload.Span);
         _metrics?.NotificationReceived(messageType);
         var dropReason = EnqueueNotification(messageType, payload, traceContext, ct);
 
@@ -361,13 +421,18 @@ sealed class Multiplexer : IDisposable
     )
     {
         ArgumentNullException.ThrowIfNull(send);
-        return RequestCoreAsync(new PendingRequest(this, messageType, correlationId, timeout, null, null, ct), frameData, send, expectedSession, ct);
+        return RequestCoreAsync(
+            new PendingRequest(this, messageType, correlationId, timeout, null, default, null, ct), frameData, send, expectedSession, ct);
     }
 
     /// <summary>Sends a correlated request frame on a transport and awaits its response.</summary>
     /// <param name="messageType">Request message type, used in diagnostics.</param>
     /// <param name="frameData">The encoded frame, already carrying <paramref name="correlationId"/>.</param>
     /// <param name="transport">Carries the frame.</param>
+    /// <param name="slot">
+    /// The request's in-flight slot, which this call takes over. It is given back once the broker
+    /// has answered or cannot answer any more, which may be after the returned task has completed.
+    /// </param>
     /// <param name="timeout">Deadline for the first response frame, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
     /// <param name="correlationId">Non-zero identifier the broker echoes on the response.</param>
     /// <param name="session">The session that owns <paramref name="transport"/>.</param>
@@ -378,6 +443,7 @@ sealed class Multiplexer : IDisposable
         ushort messageType,
         byte[] frameData,
         ITransport transport,
+        RequestGate.Releaser slot,
         TimeSpan timeout,
         ulong correlationId,
         CancellationToken session,
@@ -385,7 +451,7 @@ sealed class Multiplexer : IDisposable
         CancellationToken ct
     ) =>
         RequestCoreAsync(
-            new PendingRequest(this, messageType, correlationId, timeout, transport, onWriteStarted, ct), frameData, null, session, ct);
+            new PendingRequest(this, messageType, correlationId, timeout, transport, slot, onWriteStarted, ct), frameData, null, session, ct);
 
     async Task<byte[]> RequestCoreAsync(
         PendingRequest request,
@@ -395,21 +461,14 @@ sealed class Multiplexer : IDisposable
         CancellationToken ct
     )
     {
-        var correlationId = request.CorrelationId;
-        ArgumentOutOfRangeException.ThrowIfZero(correlationId);
-        lock (_gate)
+        try
         {
-            if (_disposed || _notificationSession is not { IsCurrent: true } session ||
-                (expectedSession is { } expected && session.Closed != expected))
-            {
-                throw ConnectionException.BeforeSend("Connection closed or reset");
-            }
-
-            if (_correlationTombstones.Contains(correlationId) || !_correlated.TryAdd(correlationId, request))
-            {
-                throw new ProtocolException(
-                    $"Correlation identifier {correlationId} is already in flight on this connection.");
-            }
+            Register(request, expectedSession);
+        }
+        catch
+        {
+            request.Slot.Dispose();
+            throw;
         }
 
         using var timeoutCts = request.ResponseTimeout == Timeout.InfiniteTimeSpan ? null : new CancellationTokenSource(request.ResponseTimeout, _time);
@@ -422,6 +481,26 @@ sealed class Multiplexer : IDisposable
         // wait for a stalled write that others still need to finish.
         _ = SendAsync(request, frameData, send, expectedSession.GetValueOrDefault(), ct);
         return await request.Response.ConfigureAwait(false);
+    }
+
+    void Register(PendingRequest request, CancellationToken? expectedSession)
+    {
+        var correlationId = request.CorrelationId;
+        ArgumentOutOfRangeException.ThrowIfZero(correlationId);
+        lock (_gate)
+        {
+            if (_disposed || _notificationSession is not { IsCurrent: true } session ||
+                (expectedSession is { } expected && session.Closed != expected))
+            {
+                throw ConnectionException.BeforeSend("Connection closed or reset");
+            }
+
+            if (_correlationTombstones.ContainsKey(correlationId) || !_correlated.TryAdd(correlationId, request))
+            {
+                throw new ProtocolException(
+                    $"Correlation identifier {correlationId} is already in flight on this connection.");
+            }
+        }
     }
 
     static async Task SendAsync(
@@ -506,8 +585,7 @@ sealed class Multiplexer : IDisposable
     // whether the broker may still answer.
     void ForgetRequest(PendingRequest request)
     {
-        List<PendingRequest> reset;
-        Dictionary<ushort, int>? dropped;
+        EndedSession? ended = null;
         lock (_gate)
         {
             // Only drop the entry if it is still this request's: a late duplicate response must
@@ -519,36 +597,38 @@ sealed class Multiplexer : IDisposable
 
             _correlated.Remove(request.CorrelationId);
 
-            if (!request.WasSent)
+            if (request.WasSent)
             {
-                return;
+                if (_correlationTombstones.Count < _maxCorrelationTombstones)
+                {
+                    _correlationTombstones.Add(request.CorrelationId, request.Slot);
+                    return;
+                }
+
+                // Evicting an arbitrary identifier could turn a valid late reply into an unknown
+                // response, so reset the session rather than keep unbounded cancellation history.
+                ended = ResetSessionUnsafe();
             }
-
-
-            if (_correlationTombstones.Count < _maxCorrelationTombstones)
-            {
-                _correlationTombstones.Add(request.CorrelationId);
-                return;
-            }
-
-            // Evicting an arbitrary identifier could turn a valid late reply into an unknown
-            // response, so reset the session rather than keep unbounded cancellation history.
-            reset = ResetSessionUnsafe(out dropped);
         }
 
+        request.Slot.Dispose();
+        _metrics?.AdmissionChanged();
+
+        if (ended is null)
+            return;
+
         var failure = new ConnectionException("The canceled-request correlation history is full; the connection was reset.");
-        FailAll(reset, failure);
+        Retire(ended, failure);
         _onSessionReset(failure);
-        RecordRetiredNotifications(dropped);
     }
 
-    List<PendingRequest> ResetSessionUnsafe(out Dictionary<ushort, int>? dropped)
+    EndedSession ResetSessionUnsafe()
     {
         _notificationSession?.Retire();
         _notificationSession = null;
         AbortRestoreUnsafe();
 
-        dropped = null;
+        Dictionary<ushort, int>? dropped = null;
 
         while (_notificationQueue.Reader.TryRead(out var frame))
         {
@@ -559,33 +639,41 @@ sealed class Multiplexer : IDisposable
             }
         }
 
-        List<PendingRequest> pending = [.. _correlated.Values];
+        var ended = new EndedSession(
+            [.. _correlated.Values],
+            [.. _correlated.Values.Select(static request => request.Slot), .. _correlationTombstones.Values, .. _rpcSlots.Values],
+            dropped);
         _correlated.Clear();
         _correlationTombstones.Clear();
-        return pending;
+        _rpcSlots.Clear();
+        return ended;
     }
 
-    void RecordRetiredNotifications(Dictionary<ushort, int>? dropped)
+    void Retire(EndedSession ended, ConnectionException failure)
     {
-        if (_metrics is null || dropped is null)
+        foreach (var slot in ended.Slots)
+            slot.Dispose();
+
+        foreach (var request in ended.Requests)
+            request.FailConnection(failure);
+
+        if (_metrics is null)
             return;
 
-        foreach (var (messageType, count) in dropped)
-            _metrics.NotificationDropped(messageType, "session_ended", count);
+        if (ended.DroppedNotifications is { } dropped)
+        {
+            foreach (var (messageType, count) in dropped)
+                _metrics.NotificationDropped(messageType, "session_ended", count);
+        }
+
+        if (ended.Slots.Count > 0)
+            _metrics.AdmissionChanged();
     }
 
     void AbortRestoreUnsafe()
     {
         _notificationRestore?.Completion.SetResult(false);
         _notificationRestore = null;
-    }
-
-    static void FailAll(List<PendingRequest> pending, ConnectionException failure)
-    {
-        foreach (var request in pending)
-        {
-            request.FailConnection(failure);
-        }
     }
 
     void RebuildHandlerSnapshotUnsafe(ushort messageType, Dictionary<long, Action<ReadOnlyMemory<byte>, NotificationSession>> registrations)
@@ -648,6 +736,7 @@ sealed class Multiplexer : IDisposable
             ulong correlationId,
             TimeSpan timeout,
             ITransport? transport,
+            RequestGate.Releaser slot,
             Action? onWriteStarted,
             CancellationToken ct
         )
@@ -657,6 +746,7 @@ sealed class Multiplexer : IDisposable
             CorrelationId = correlationId;
             ResponseTimeout = timeout;
             _transport = transport;
+            Slot = slot;
             _onWriteStarted = onWriteStarted;
             _cancellationToken = ct;
         }
@@ -664,6 +754,9 @@ sealed class Multiplexer : IDisposable
         internal ulong CorrelationId { get; }
 
         internal TimeSpan ResponseTimeout { get; }
+
+        /// <summary>Given back by whoever removes the request, or its remembered identifier, from the session.</summary>
+        internal RequestGate.Releaser Slot { get; }
 
         internal Task<byte[]> Response => _promise.Task;
 
@@ -810,6 +903,10 @@ sealed class Multiplexer : IDisposable
     /// </summary>
     readonly record struct NotificationDispatch(
         ushort MessageType, Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore, ActivityContext TraceContext);
+
+    /// <summary>What a session leaves behind, for release outside the lock.</summary>
+    sealed record EndedSession(
+        List<PendingRequest> Requests, List<RequestGate.Releaser> Slots, Dictionary<ushort, int>? DroppedNotifications);
 
     sealed class NotificationRestore
     {

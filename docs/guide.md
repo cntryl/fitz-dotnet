@@ -219,6 +219,10 @@ Canceled and timed-out correlated requests retain only bounded late-response ide
 If 1,024 unanswered cancellations accumulate, the connection resets rather than forgetting
 identifiers that a late broker response may still use.
 
+A request holds an in-flight slot for as long as the broker counts it. An RPC call holds one
+until its final response or its cancellation result. A request canceled or timed out after it
+was sent holds one until its late response. All slots are free again when the session ends.
+
 Overlapping RPC worker patterns use available matching handler capacity. When broker and
 local capacity become available in different orders, admitted calls wait locally within a
 bounded queue; their cancellation and remaining budget still apply during that wait.
@@ -465,8 +469,8 @@ handle. Managed leases retry a local queue rejection when enough time remains fo
 full attempt. If the acquired grant is already due for renewal, the callback waits for
 successful confirmation.
 
-Requests that the broker may hold, such as a queue reserve or a lease acquire, leave one more
-slot free for short requests when the limit is greater than two. Queue complete, nack, and
+Requests that the broker may hold, such as a queue reserve, a lease acquire, or an RPC call,
+leave one more slot free for short requests when the limit is greater than two. Queue complete, nack, and
 extend also go ahead of other waiting requests. RPC worker replies and notices published
 without an acknowledgement need no slot, because the broker does not count them.
 

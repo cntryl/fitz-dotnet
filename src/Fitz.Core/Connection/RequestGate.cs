@@ -6,9 +6,10 @@ sealed class RequestGate
     const int MaxConsecutiveSettlements = 8;
 
     readonly Lock _gate = new();
-    readonly LinkedList<RequestWaiter>[] _waiters = [new(), new(), new(), new()];
-    readonly int[] _active = new int[4];
+    readonly LinkedList<RequestWaiter>[] _waiters = [new(), new(), new(), new(), new()];
+    readonly int[] _active = new int[5];
     int _maxConcurrency;
+    int _brokerLimit;
     readonly int _maxQueueSize;
     readonly bool _reservePriority;
     int _activeCount;
@@ -19,7 +20,7 @@ sealed class RequestGate
 
     internal RequestGate(int maxConcurrency, int maxQueueSize, bool reservePriority = false)
     {
-        _maxConcurrency = Math.Max(1, maxConcurrency);
+        _maxConcurrency = _brokerLimit = Math.Max(1, maxConcurrency);
         _maxQueueSize = Math.Max(0, maxQueueSize);
         _reservePriority = reservePriority;
     }
@@ -57,13 +58,17 @@ sealed class RequestGate
         }
     }
 
-    internal void SetMaxConcurrency(int maxConcurrency)
+    /// <summary>Applies the limits of a new session and admits the requests they allow.</summary>
+    /// <param name="maxConcurrency">Slots for all requests.</param>
+    /// <param name="brokerLimit">What the broker itself allows, when that is more.</param>
+    internal void SetMaxConcurrency(int maxConcurrency, int brokerLimit = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxConcurrency);
         List<RequestWaiter> granted = [];
         lock (_gate)
         {
             _maxConcurrency = maxConcurrency;
+            _brokerLimit = Math.Max(maxConcurrency, brokerLimit);
 
             while (TakeNextWaiter() is { } waiter)
             {
@@ -113,13 +118,15 @@ sealed class RequestGate
 
     bool HasCapacity(RequestLane lane)
     {
-        if (_activeCount >= _maxConcurrency)
+        var limit = lane == RequestLane.Cancellation ? _brokerLimit : _maxConcurrency;
+
+        if (_activeCount >= limit)
             return false;
 
         if (!_reservePriority || lane == RequestLane.Renewal)
             return true;
 
-        var shared = BulkCapacity(_maxConcurrency);
+        var shared = BulkCapacity(limit);
         return _activeCount - _active[(int)RequestLane.Renewal] < shared &&
             (lane != RequestLane.LongWait || _active[(int)RequestLane.LongWait] < BulkCapacity(shared));
     }
@@ -144,8 +151,8 @@ sealed class RequestGate
 
     RequestWaiter? SelectWaiter()
     {
-        if (FirstAdmissible(RequestLane.Renewal) is { } renewal)
-            return renewal;
+        if ((FirstAdmissible(RequestLane.Renewal) ?? FirstAdmissible(RequestLane.Cancellation)) is { } urgent)
+            return urgent;
 
         var ordinary = FirstAdmissible(RequestLane.Ordinary);
         var longWait = FirstAdmissible(RequestLane.LongWait);

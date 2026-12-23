@@ -49,8 +49,9 @@ public sealed record ClientConfig(Uri Url)
     /// <summary>Maximum requests admitted at once, subject to the negotiated broker limit.</summary>
     /// <remarks>
     /// One slot is reserved for lease renewals and releases when the effective limit exceeds one.
-    /// Requests the broker may hold, such as a queue reserve, leave a second slot free for short
-    /// requests when it exceeds two.
+    /// Requests the broker may hold, such as a queue reserve or an RPC call, leave a second slot
+    /// free for short requests when it exceeds two. An RPC call holds its slot until it ends, and
+    /// a request canceled or timed out after it was sent holds its slot until its late response.
     /// </remarks>
     public int MaxInFlightRequests { get; init; } = 256;
 

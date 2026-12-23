@@ -133,7 +133,7 @@ sealed class FitzConnection : IAsyncDisposable
 
             Volatile.Write(ref _capabilities, capabilities);
             var inFlightLimit = Math.Min(capabilities.MaxInFlightRequests, (uint)_config.MaxInFlightRequests);
-            _requestGate.SetMaxConcurrency((int)inFlightLimit);
+            _requestGate.SetMaxConcurrency((int)inFlightLimit, (int)Math.Min(capabilities.MaxInFlightRequests, int.MaxValue));
             authentication = _authFailure;
         }
         authentication?.TrySetResult(true);
@@ -548,10 +548,23 @@ sealed class FitzConnection : IAsyncDisposable
         else
             await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
-        using var slot = await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false);
-        var (requestTransport, session) = CaptureTransportSession(expectedSession);
-        var correlationId = NextCorrelationId();
-        var frame = EncodeRequestFrame(messageType, payload.Span, flags, correlationId);
+        var slot = await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false);
+        ITransport requestTransport;
+        CancellationToken session;
+        ulong correlationId;
+        byte[] frame;
+
+        try
+        {
+            (requestTransport, session) = CaptureTransportSession(expectedSession);
+            correlationId = NextCorrelationId();
+            frame = EncodeRequestFrame(messageType, payload.Span, flags, correlationId);
+        }
+        catch
+        {
+            slot.Dispose();
+            throw;
+        }
 
         try
         {
@@ -559,6 +572,7 @@ sealed class FitzConnection : IAsyncDisposable
                 messageType,
                 frame,
                 requestTransport,
+                slot,
                 ResponseTimeout(extraResponseTime),
                 correlationId,
                 session,
@@ -661,12 +675,22 @@ sealed class FitzConnection : IAsyncDisposable
             await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
         // The broker counts only requests it answers, so a one-way frame never waits for one of them.
-        using var slot = correlate ? await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false) : default;
-        var (sendTransport, session) = CaptureTransportSession(expectedSession);
-        var correlationId = correlate ? NextCorrelationId() : 0UL;
-        var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlationId);
+        var slot = correlate ? await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false) : default;
+        CancellationToken session;
+        Task send;
 
-        var send = SendFrameAsync(sendTransport, frame, onWriteAttempt, session, ct);
+        try
+        {
+            (var sendTransport, session) = CaptureTransportSession(expectedSession);
+            var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlate ? NextCorrelationId() : 0UL);
+            RpcSlot? rpc = correlate ? RpcSlot.TakenBy(messageType, payload.Span) : null;
+            send = SendFrameAsync(sendTransport, frame, rpc, slot, onWriteAttempt, session, ct);
+        }
+        catch
+        {
+            slot.Dispose();
+            throw;
+        }
 
         try
         {
@@ -690,9 +714,12 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
+    // Takes over the slot, which an RPC frame keeps until the broker answers it.
     async Task SendFrameAsync(
         ITransport transport,
         byte[] frame,
+        RpcSlot? rpc,
+        RequestGate.Releaser slot,
         Action? onWriteAttempt,
         CancellationToken session,
         CancellationToken ct
@@ -700,6 +727,10 @@ sealed class FitzConnection : IAsyncDisposable
     {
         try
         {
+            // Before the write, because the answer can arrive before the write returns.
+            if (rpc is { } held)
+                _multiplexer.HoldRpcSlot(held, slot, session);
+
             if (transport is ITrackedTransport tracked)
             {
                 var observer = onWriteAttempt is null ? WriteObserver.None : new WriteObserver(onWriteAttempt);
@@ -712,10 +743,17 @@ sealed class FitzConnection : IAsyncDisposable
                 await transport.SendAsync(frame, ct).ConfigureAwait(false);
             }
         }
-        catch (Exception error) when (error is TransportSendCanceledException or not OperationCanceledException
-            || !(ct.IsCancellationRequested || session.IsCancellationRequested))
+        catch (Exception error)
         {
-            ScheduleConnectionLoss(error, transport);
+            if (rpc is { } unsent)
+                _multiplexer.ReleaseRpcSlot(unsent);
+
+            if (error is TransportSendCanceledException or not OperationCanceledException
+                || !(ct.IsCancellationRequested || session.IsCancellationRequested))
+            {
+                ScheduleConnectionLoss(error, transport);
+            }
+
             throw;
         }
     }
@@ -1718,7 +1756,8 @@ sealed class FitzConnection : IAsyncDisposable
     {
         MessageTypes.LeaseRenew or MessageTypes.LeaseRelease => RequestLane.Renewal,
         MessageTypes.QueueComplete or MessageTypes.QueueNack or MessageTypes.QueueExtend => RequestLane.Settlement,
-        MessageTypes.QueueReserve or MessageTypes.LeaseAcquire => RequestLane.LongWait,
+        MessageTypes.RpcCancel => RequestLane.Cancellation,
+        MessageTypes.QueueReserve or MessageTypes.LeaseAcquire or MessageTypes.RpcRequest => RequestLane.LongWait,
         _ => RequestLane.Ordinary,
     };
 
