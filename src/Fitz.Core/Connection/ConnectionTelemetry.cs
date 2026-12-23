@@ -209,7 +209,7 @@ sealed class ConnectionTelemetry
             ObservabilityHook.Invoke((meter, name), static s => s.meter.Counter(s.name, 1));
     }
 
-    void Gauge(string name, double value, IReadOnlyDictionary<string, object?> attributes)
+    void Gauge(string name, double value, Dictionary<string, object?> attributes)
     {
         if (_config.Observability?.Meter is { } meter)
             ObservabilityHook.Invoke((meter, name, value, attributes), static s => s.meter.Gauge(s.name, s.value, s.attributes));
