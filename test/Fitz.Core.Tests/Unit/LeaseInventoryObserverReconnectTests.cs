@@ -64,6 +64,14 @@ public sealed class LeaseInventoryObserverReconnectTests
         await WaitUntilAsync(() => second.Requests.Any(frame => frame.MessageType == MessageTypes.LeaseList));
         second.Drop();
         await sessions.LastSessionStarting.WaitAsync(Deadline);
+
+        // The failed rebuild is retried after a delay. Let that delay pass while no session is ready.
+        for (var step = 0; step < 20; step++)
+        {
+            time.Advance(TimeSpan.FromMilliseconds(100));
+            await Task.Delay(TimeSpan.FromMilliseconds(5));
+        }
+
         sessions.AdmitLastSession();
         await using var transaction = await client.Kv.BeginAsync(KvRoute).WaitAsync(Deadline);
         await WaitUntilAsync(() => observer.IsReady);
