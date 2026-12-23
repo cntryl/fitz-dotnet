@@ -583,6 +583,7 @@ connection state. The client also emits standard `System.Diagnostics` activities
 | `fitz.request_gate.in_flight` and `fitz.request_gate.queued` | Active and queued request counts sampled at admission and completion. |
 | `fitz.request_gate.waiting_for_connection` | Waiters held before the connection is ready. |
 | `fitz.request_gate.full` | Requests shed by either connection admission queue. |
+| `fitz.async_handlers.active` and `fitz.async_handlers.queued` | Running and queued handlers of one domain, with a `domain` attribute. |
 | `fitz.subscription.notification.received` | Subscription notification frames received from the broker. |
 | `fitz.subscription.notification.dropped` | Frames discarded during dispatch or activation, and failed local deliveries. One frame can fan out to several handles. |
 
@@ -609,6 +610,7 @@ using var meterProvider = Sdk.CreateMeterProviderBuilder()
 ```
 
 Every operation produces one span and one duration measurement, whether it succeeds or fails.
+Duration instruments record seconds and advise buckets from 1 ms to 60 s, so no view is needed.
 Span names are `{operation} {destination}`.
 
 | Domain | Operations | Duration instrument |

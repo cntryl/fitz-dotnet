@@ -122,10 +122,15 @@ sealed class ConnectionTelemetry
         });
     }
 
-    internal void HandlerMetricsChanged(int activeCount, int queuedCount)
+    // Each domain has its own dispatcher, so its gauges need their own series.
+    internal Action<int, int> HandlerMetricsChanged(string domain)
     {
-        Gauge("fitz.async_handlers.active", activeCount);
-        Gauge("fitz.async_handlers.queued", queuedCount);
+        var attributes = new Dictionary<string, object?> { ["domain"] = domain };
+        return (activeCount, queuedCount) =>
+        {
+            Gauge("fitz.async_handlers.active", activeCount, attributes);
+            Gauge("fitz.async_handlers.queued", queuedCount, attributes);
+        };
     }
 
     internal void HandlerSaturated(int activeCount, int queuedCount)
@@ -204,9 +209,9 @@ sealed class ConnectionTelemetry
             ObservabilityHook.Invoke((meter, name), static s => s.meter.Counter(s.name, 1));
     }
 
-    void Gauge(string name, double value)
+    void Gauge(string name, double value, IReadOnlyDictionary<string, object?> attributes)
     {
         if (_config.Observability?.Meter is { } meter)
-            ObservabilityHook.Invoke((meter, name, value), static s => s.meter.Gauge(s.name, s.value));
+            ObservabilityHook.Invoke((meter, name, value, attributes), static s => s.meter.Gauge(s.name, s.value, s.attributes));
     }
 }

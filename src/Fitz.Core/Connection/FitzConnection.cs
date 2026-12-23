@@ -268,7 +268,7 @@ sealed class FitzConnection : IAsyncDisposable
                     _config.ResolvedAsyncHandlers.Timeout ?? System.Threading.Timeout.InfiniteTimeSpan,
                     Math.Max(_config.ResolvedAsyncHandlers.QueueCapacity, 0),
                     _telemetry.HandlerFailed,
-                    onMetricsChanged: _telemetry.HandlerMetricsChanged,
+                    onMetricsChanged: _telemetry.HandlerMetricsChanged(domain),
                     onSaturated: _telemetry.HandlerSaturated,
                     timeProvider: Time);
                 _asyncHandlerDispatchers.Add(domain, dispatcher);
