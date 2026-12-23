@@ -33,9 +33,11 @@ static class AnalyzerHarness
     internal static async Task<List<string>> GetRetainFixTitlesAsync(string source)
     {
         using var workspace = CreateWorkspace(source, OutputKind.DynamicallyLinkedLibrary, out var document);
+        var diagnostics = await GetDiscardedHandlesAsync(document);
+        Assert.NotEmpty(diagnostics);
         var titles = new List<string>();
 
-        foreach (var diagnostic in await GetDiscardedHandlesAsync(document))
+        foreach (var diagnostic in diagnostics)
         {
             titles.AddRange((await GetFixesAsync(document, diagnostic)).Select(static action => action.Title));
         }
