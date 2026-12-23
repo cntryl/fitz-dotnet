@@ -49,11 +49,12 @@ sealed class ScriptedBroker : ITransport
         var reply = Replies.TryGetValue(frame.MessageType, out var script) ? script() : [0];
 
         if (reply is not null)
-        {
-            _inner.QueueIncomingFrame(FrameCodec.Encode(
-                frame.MessageType, reply, FrameCodec.ResponseFinalFlag, frame.CorrelationId));
-        }
+            Answer(frame, reply);
     }
+
+    internal void Answer(Frame request, byte[] reply) =>
+        _inner.QueueIncomingFrame(FrameCodec.Encode(
+            request.MessageType, reply, FrameCodec.ResponseFinalFlag, request.CorrelationId));
 
     internal void Deliver(ushort messageType, byte[] core, byte[]? traceValue = null, ulong correlationId = 0) =>
         _inner.QueueIncomingFrame(traceValue is null
