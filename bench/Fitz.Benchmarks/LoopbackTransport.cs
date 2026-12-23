@@ -64,7 +64,7 @@ public sealed class LoopbackTransport : ITransport
         return Task.CompletedTask;
     }
 
-    static byte[] HelloFrame()
+    internal static byte[] HelloFrame()
     {
         var core = new byte[22];
         BinaryPrimitives.WriteUInt16BigEndian(core, 3);

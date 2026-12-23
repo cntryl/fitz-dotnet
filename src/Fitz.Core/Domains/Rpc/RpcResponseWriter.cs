@@ -44,20 +44,45 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
                 throw new InvalidOperationException("The RPC response stream has already ended.");
             }
 
-            using var writer = new BinaryBufferWriter();
-            writer.WriteBytes(_correlationId);
-            writer.WriteU64(_sequence);
-            writer.WriteU8(isEnd ? RpcWire.ResponseFlagStreamEnd : (byte)0);
-            writer.WriteLengthPrefixed(body.Span);
-
-            await _send(MessageTypes.RpcResponse, writer.WrittenMemory, _connectionClosed, sendToken).ConfigureAwait(false);
-            _sequence++;
-            _ended = isEnd;
+            await SendFrameAsync(body, isEnd, sendToken).ConfigureAwait(false);
         }
         finally
         {
             _sendGate.Release();
         }
+    }
+
+    // Ends the response unless the handler already did. Sends the handler left running go first.
+    internal async ValueTask<bool> TryEndAsync(ReadOnlyMemory<byte> body)
+    {
+        await _sendGate.EnterAsync(this, _closingToken, _connectionClosed).ConfigureAwait(false);
+
+        try
+        {
+            if (_ended)
+                return false;
+
+            await SendFrameAsync(body, isEnd: true, _connectionClosed).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _sendGate.Release();
+        }
+    }
+
+    // Callers hold the send gate.
+    async ValueTask SendFrameAsync(ReadOnlyMemory<byte> body, bool isEnd, CancellationToken ct)
+    {
+        using var writer = new BinaryBufferWriter();
+        writer.WriteBytes(_correlationId);
+        writer.WriteU64(_sequence);
+        writer.WriteU8(isEnd ? RpcWire.ResponseFlagStreamEnd : (byte)0);
+        writer.WriteLengthPrefixed(body.Span);
+
+        await _send(MessageTypes.RpcResponse, writer.WrittenMemory, _connectionClosed, ct).ConfigureAwait(false);
+        _sequence++;
+        _ended = isEnd;
     }
 
     public async ValueTask DisposeAsync()

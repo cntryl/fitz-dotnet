@@ -1,3 +1,4 @@
+using System.Text;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
@@ -276,8 +277,9 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
             throw new ArgumentException($"pattern '{selector}' must use whole-segment wildcards and match a four-segment schedule route", nameof(selector));
         }
 
-        // The broker has no selector filter on LIST, so this pages the whole keyspace and
-        // filters locally. Every cursor must be new: a repeated one would page forever.
+        // The broker has no selector filter on LIST, so this pages in route order and filters
+        // locally until no later route can match. Every cursor must be new: a repeated one would
+        // page forever.
 
         const ulong pageSize = 1000;
         var entries = new List<ScheduleEntry>();
@@ -289,7 +291,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
             var page = await ListAsync(continuation, pageSize, ct).ConfigureAwait(false);
             entries.AddRange(page.Entries.Where(entry => RouteValidation.MatchesPattern(entry.Route, selector)));
 
-            if (!page.HasMore)
+            if (!page.HasMore || (page.Entries.Count > 0 && IsPastSelector(page.Entries[page.Entries.Count - 1].Route, selector)))
             {
                 return entries;
             }
@@ -303,6 +305,24 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
             continuation = next;
         }
     }
+
+    // LIST orders entries by the bytes of their route. Every match starts with the text before the
+    // first wildcard, so nothing after the routes with that prefix can match.
+    static bool IsPastSelector(string route, string selector)
+    {
+        var wildcard = selector.IndexOf('*', StringComparison.Ordinal);
+
+        if (wildcard < 0)
+            return CompareRoutes(route, selector) >= 0;
+
+        var prefix = selector[..wildcard];
+        return !route.StartsWith(prefix, StringComparison.Ordinal) && CompareRoutes(route, prefix) > 0;
+    }
+
+    // Ordinal string comparison orders UTF-16 code units, which differs from the broker's order for
+    // characters outside the basic plane.
+    static int CompareRoutes(string left, string right) =>
+        Encoding.UTF8.GetBytes(left).AsSpan().SequenceCompareTo(Encoding.UTF8.GetBytes(right));
 
     /// <inheritdoc />
     public Task<ScheduleSubscription> SubscribeAsync(

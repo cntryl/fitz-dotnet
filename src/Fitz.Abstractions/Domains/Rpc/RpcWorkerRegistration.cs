@@ -6,13 +6,14 @@ namespace Cntryl.Fitz;
 /// <remarks>
 /// Unregistering twice is safe. Disposal is bounded best-effort and never replaces an
 /// exception already leaving an <c>await using</c> scope. The registration is restored
-/// automatically after a reconnect.
+/// automatically after a reconnect until it is unregistered or disposed.
 /// </remarks>
 public sealed class RpcWorkerRegistration : IAsyncDisposable
 {
     static readonly TimeSpan CleanupBudget = TimeSpan.FromSeconds(5);
 
     readonly Func<CancellationToken, ValueTask> _unregister;
+    readonly Func<CancellationToken, ValueTask> _release;
     readonly TimeProvider _time;
     readonly SemaphoreSlim _unregisterGate = new(1, 1);
     readonly CancellationTokenSource _closing = new();
@@ -42,9 +43,25 @@ public sealed class RpcWorkerRegistration : IAsyncDisposable
         Func<CancellationToken, ValueTask> unregister,
         TimeProvider timeProvider
     )
+        : this(pattern, unregister, unregister, timeProvider)
+    {
+    }
+
+    /// <summary>Initializes a registration that disposal ends even if the broker does not confirm it.</summary>
+    /// <param name="pattern">Route or pattern this worker serves.</param>
+    /// <param name="unregister">Callback that withdraws the registration from the broker, and can be repeated if it fails.</param>
+    /// <param name="release">Callback that ends the registration on disposal, whether or not the broker confirms it.</param>
+    /// <param name="timeProvider">The clock for the cleanup timeout.</param>
+    public RpcWorkerRegistration(
+        string pattern,
+        Func<CancellationToken, ValueTask> unregister,
+        Func<CancellationToken, ValueTask> release,
+        TimeProvider timeProvider
+    )
     {
         Pattern = pattern;
         _unregister = unregister;
+        _release = release;
         _time = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _closingToken = _closing.Token;
     }
@@ -58,8 +75,9 @@ public sealed class RpcWorkerRegistration : IAsyncDisposable
     /// <param name="ct">Cancellation token bounding the unregister request.</param>
     /// <returns>A task that completes once the broker accepts the withdrawal.</returns>
     /// <remarks>
-    /// Once the registration is disposed this returns without contacting the broker, because
-    /// disposal already unregistered.
+    /// If this fails the worker stays registered, and the call can be repeated. Once the
+    /// registration is disposed this returns without contacting the broker, because disposal
+    /// already unregistered.
     /// </remarks>
     public async ValueTask UnregisterAsync(CancellationToken ct = default)
     {
@@ -71,7 +89,7 @@ public sealed class RpcWorkerRegistration : IAsyncDisposable
 
         try
         {
-            await UnregisterOnceAsync(ct).ConfigureAwait(false);
+            await UnregisterOnceAsync(_unregister, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -80,12 +98,14 @@ public sealed class RpcWorkerRegistration : IAsyncDisposable
     }
 
     /// <summary>
-    /// Unregisters on a best-effort basis, bounded to five seconds, and swallows failures.
+    /// Ends the registration and swallows failures. Waits up to five seconds for the broker.
     /// </summary>
     /// <returns>A task that completes once cleanup finishes.</returns>
     /// <remarks>
-    /// Waits for an in-progress <see cref="UnregisterAsync"/> to finish first. Calls that are
-    /// still queued, or that start afterwards, return without contacting the broker.
+    /// The worker is dropped even if the broker does not confirm in time, so a reconnect does not
+    /// restore it and its pattern can be registered again. Waits for an in-progress
+    /// <see cref="UnregisterAsync"/> to finish first. Calls that are still queued, or that start
+    /// afterwards, return without contacting the broker.
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
@@ -99,7 +119,7 @@ public sealed class RpcWorkerRegistration : IAsyncDisposable
         try
         {
             using var cleanupDeadline = new CancellationTokenSource(CleanupBudget, _time);
-            await UnregisterOnceAsync(cleanupDeadline.Token).ConfigureAwait(false);
+            await UnregisterOnceAsync(_release, cleanupDeadline.Token).ConfigureAwait(false);
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
@@ -108,12 +128,12 @@ public sealed class RpcWorkerRegistration : IAsyncDisposable
     }
 
     // Callers hold the gate, or have drained it during disposal.
-    async ValueTask UnregisterOnceAsync(CancellationToken ct)
+    async ValueTask UnregisterOnceAsync(Func<CancellationToken, ValueTask> unregister, CancellationToken ct)
     {
         if (Volatile.Read(ref _unregistered))
             return;
 
-        await _unregister(ct).ConfigureAwait(false);
+        await unregister(ct).ConfigureAwait(false);
         Volatile.Write(ref _unregistered, true);
     }
 }

@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Text;
 using System.Threading.Channels;
 
@@ -17,9 +18,10 @@ namespace Cntryl.Fitz.Testing;
 /// begins; a second read-write <c>BeginAsync</c> on a route whose lock is held fails immediately
 /// with a <see cref="KvException"/> whose <see cref="KvException.DomainCode"/> is
 /// <see cref="FitzErrorCodes.KvIsolationConflict"/>. The lock is released when the transaction
-/// commits, rolls back, is disposed, or is lost (see <see cref="ExpireOpenTransactions"/> and
-/// <see cref="Reset"/>). Read-only transactions never take or wait on the lock and read the
-/// committed state as of their <c>BeginAsync</c>. Commit does not validate reads. A mutating
+/// commits, rolls back, is disposed, or is lost (see <see cref="ExpireOpenTransactions"/>,
+/// <see cref="DisconnectOpenTransactions"/> and <see cref="Reset"/>). Read-only transactions never
+/// take or wait on the lock and read the committed state as of their <c>BeginAsync</c>. Commit does
+/// not validate reads. A mutating
 /// commit also fails with the same isolation conflict when <see cref="Seed(string, ReadOnlyMemory{byte}, ReadOnlyMemory{byte})"/>
 /// or <see cref="Clear"/> changed the route after the transaction began (an approximation, at
 /// route granularity, of the broker's storage write-conflict check).
@@ -44,11 +46,13 @@ namespace Cntryl.Fitz.Testing;
 /// client's: <see cref="KvException.Code"/> is <c>{OPERATION}_FAILED</c> (for example
 /// <c>INSERT_FAILED</c>) and <see cref="KvException.DomainCode"/> carries the broker code (1054
 /// write in read-only, 1055 key exists, 1050 transaction not found, 1053 isolation conflict, 1002
-/// for a rejected request). Client-side rejections keep the real client's codes
-/// (<c>INVALID_ROUTE</c>, <c>TX_CLOSED</c>). A request whose encoded frame would exceed
-/// <see cref="InMemoryKvClientOptions.MaxFrameSize"/> throws <see cref="ProtocolException"/> before
-/// anything is recorded as sent. The broker has no separate key or value size limit and accepts an
-/// empty key, so this type does not either.
+/// for a rejected request), with the broker's error class and effect, so
+/// <see cref="Retryability.IsRetryable"/> answers as it does in production. An operation on a closed
+/// handle fails with the code <c>TX_CLOSED</c>. As with the real client, broker and injected failures
+/// arrive on the returned task and are not thrown by the call itself. A request whose encoded frame
+/// would exceed <see cref="InMemoryKvClientOptions.MaxFrameSize"/> fails with
+/// <see cref="ProtocolException"/> before anything is recorded as sent. The broker has no separate
+/// key or value size limit and accepts an empty key, so this type does not either.
 /// </para>
 /// <para>
 /// <b>Scans.</b> Bounds are directional: forward scans return <c>start &lt;= key &lt; end</c>,
@@ -57,6 +61,10 @@ namespace Cntryl.Fitz.Testing;
 /// broker's 1024 items or 65,529 bytes of encoded pairs, whichever is reached first, so a consumer
 /// that ignores <see cref="KvScanResult.HasMore"/> fails here as it would against the broker.
 /// <see cref="IKvTransaction.SupportsExclusiveScan"/> is <see langword="true"/>.
+/// </para>
+/// <para>
+/// <b>Batch reads.</b> The client behaves as if the broker supports them, so a batch is one operation
+/// over one snapshot and opens no transaction.
 /// </para>
 /// <para>
 /// <b>Not modeled:</b> authorization, realm validation, idle transaction expiry on a clock,
@@ -70,12 +78,16 @@ public sealed class InMemoryKvClient : IKvClient
     const int BrokerMaxScanItems = 1024;
     const int BrokerScanItemOverheadBytes = 8;
     const int BrokerScanResponseCeilingBytes = ushort.MaxValue - 6;
+    const int BrokerMaxBatchItems = 1024;
 
     // Broker KV codes not exposed by FitzErrorCodes (docs/clients/spec/error-codes.md).
     const uint TransactionNotFoundCode = 1050;
     const uint WriteInReadOnlyCode = 1054;
     const uint KeyExistsCode = 1055;
     const uint InvalidRequestCode = 1002;
+
+    const string Scheme = "kv";
+    const int RouteSegments = 3;
 
     readonly Lock _gate = new();
     readonly Dictionary<string, RouteState> _routes = [with(StringComparer.Ordinal)];
@@ -90,6 +102,7 @@ public sealed class InMemoryKvClient : IKvClient
     long _nextSubscriptionId;
     long _nextTransactionId;
     long _generation;
+    long _session;
 
     /// <summary>Initializes an in-memory client with default behavior.</summary>
     public InMemoryKvClient()
@@ -227,28 +240,53 @@ public sealed class InMemoryKvClient : IKvClient
     public Task<IReadOnlyList<KvGetResult>> GetBatchAsync(
         IReadOnlyList<KvGetBatchRequest> requests,
         CancellationToken ct = default
-    )
+    ) =>
+        RunAsync<IReadOnlyList<KvGetResult>>(() => GetBatch(requests, ct));
+
+    ReadOnlyCollection<KvGetResult> GetBatch(IReadOnlyList<KvGetBatchRequest> requests, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(requests);
-        ct.ThrowIfCancellationRequested();
-        var results = new KvGetResult[requests.Count];
 
-        lock (_gate)
+        if (requests.Count == 0)
         {
-            for (var index = 0; index < requests.Count; index++)
+            return ReadOnlyCollection<KvGetResult>.Empty;
+        }
+
+        foreach (var request in requests)
+        {
+            if (request is null)
             {
-                ct.ThrowIfCancellationRequested();
-                var request = requests[index] ?? throw new ArgumentException("Batch requests cannot contain null items.", nameof(requests));
-                ArgumentException.ThrowIfNullOrWhiteSpace(request.Route);
-                ValidateRoute(request.Route);
-                results[index] = _routes.TryGetValue(request.Route, out var state) &&
-                    state.Values.TryGetValue(request.Key.ToArray(), out var value)
-                        ? new KvFound(value.ToArray())
-                        : KvNotFound.Instance;
+                throw new ArgumentException("Batch requests cannot contain null items.", nameof(requests));
+            }
+
+            if (!IsRoute(request.Route))
+            {
+                throw new ArgumentException($"route '{request.Route}' must be kv://{{realm}}/{{area}}/{{resource}}", nameof(requests));
             }
         }
 
-        return Task.FromResult<IReadOnlyList<KvGetResult>>(Array.AsReadOnly(results));
+        ct.ThrowIfCancellationRequested();
+        var batch = CloneBatch([.. requests]);
+
+        // The real client sends a larger batch as several requests, each limited to one frame.
+        foreach (var page in batch.Chunk(BrokerMaxBatchItems))
+        {
+            ValidateFrame(sizeof(uint) + page.Sum(static request =>
+                (long)sizeof(int) + Encoding.UTF8.GetByteCount(request.Route) + sizeof(int) + request.Key.Length));
+        }
+
+        lock (_gate)
+        {
+            _operations.Add(new OperationEntry(
+                null, KvTestOperation.GetBatch, batch[0].Route, null, null, null, null, null, null, batch));
+
+            if (TakeFault(KvTestOperation.GetBatch, [.. batch.Select(static request => request.Route)]) is { } fault)
+            {
+                throw fault;
+            }
+
+            return Array.AsReadOnly(Array.ConvertAll(batch, request => Read(request.Route, request.Key)));
+        }
     }
 
     /// <summary>Returns a sorted, deeply cloned snapshot of committed route contents.</summary>
@@ -303,12 +341,12 @@ public sealed class InMemoryKvClient : IKvClient
     }
 
     /// <summary>
-    /// Clears committed data, history, faults, write locks, and active subscriptions, and
-    /// invalidates every open transaction.
+    /// Clears committed data, history, faults, and write locks, ends active subscriptions as if they
+    /// had been unsubscribed, and invalidates every open transaction.
     /// </summary>
     public void Reset()
     {
-        List<Channel<KvNotification>> subscriptions;
+        SubscriptionEntry[] subscriptions;
         lock (_gate)
         {
             _routes.Clear();
@@ -317,23 +355,23 @@ public sealed class InMemoryKvClient : IKvClient
             _writers.Clear();
             _openTransactions.Clear();
             _generation++;
-            _nextSubscriptionId = 0;
             _nextTransactionId = 0;
-            subscriptions = _subscriptions.Values.Select(static entry => entry.Channel).ToList();
+            // Subscription ids do not restart: a handle from before the reset still removes its own id.
+            subscriptions = [.. _subscriptions.Values];
             _subscriptions.Clear();
         }
 
         foreach (var subscription in subscriptions)
         {
-            subscription.Writer.TryComplete();
+            subscription.End();
         }
     }
 
     /// <summary>
-    /// Simulates the broker discarding open transactions, as idle expiry or a disconnect does:
-    /// each affected transaction is rolled back on the broker and releases its write lock, while
-    /// the handles callers hold stay open and fail with "transaction not found" (domain code 1050)
-    /// on their next use.
+    /// Simulates the broker discarding idle transactions: each affected transaction is rolled back
+    /// on the broker and releases its write lock, while the handles callers hold stay open and fail
+    /// with "transaction not found" (domain code 1050) on their next use. Use
+    /// <see cref="DisconnectOpenTransactions"/> to simulate a lost connection.
     /// </summary>
     /// <param name="route">Optional exact route filter; every route when omitted.</param>
     /// <returns>The number of transactions discarded.</returns>
@@ -356,6 +394,23 @@ public sealed class InMemoryKvClient : IKvClient
             }
 
             return expired.Length;
+        }
+    }
+
+    /// <summary>
+    /// Simulates the client losing its connection to the broker and connecting again: the broker
+    /// rolls back every open transaction and releases its write lock, and every handle callers hold
+    /// is closed. A closed handle fails with the code <c>TX_CLOSED</c>, except that
+    /// <c>RollbackAsync</c> succeeds without sending anything.
+    /// </summary>
+    /// <returns>The number of transactions the broker discarded.</returns>
+    /// <remarks>Subscriptions stay active, because the real client restores them when it reconnects.</remarks>
+    public int DisconnectOpenTransactions()
+    {
+        lock (_gate)
+        {
+            _session++;
+            return ExpireOpenTransactions();
         }
     }
 
@@ -414,9 +469,11 @@ public sealed class InMemoryKvClient : IKvClient
         string route,
         KvMode mode = KvMode.ReadWrite,
         CancellationToken ct = default
-    )
+    ) =>
+        RunAsync<IKvTransaction>(() => Begin(route, mode, ct));
+
+    InMemoryKvTransaction Begin(string route, KvMode mode, CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
         ValidateRoute(route);
 
         if (mode is not KvMode.ReadOnly and not KvMode.ReadWrite)
@@ -424,6 +481,7 @@ public sealed class InMemoryKvClient : IKvClient
             throw new ArgumentOutOfRangeException(nameof(mode));
         }
 
+        ct.ThrowIfCancellationRequested();
         ValidateFrame(sizeof(int) + Encoding.UTF8.GetByteCount(route) + sizeof(byte));
 
         lock (_gate)
@@ -447,6 +505,7 @@ public sealed class InMemoryKvClient : IKvClient
                 route,
                 mode,
                 _generation,
+                _session,
                 state.Version,
                 CloneValues(state.Values),
                 _scanPageSize);
@@ -457,27 +516,46 @@ public sealed class InMemoryKvClient : IKvClient
                 _writers[route] = transaction;
             }
 
-            return Task.FromResult<IKvTransaction>(transaction);
+            return transaction;
         }
     }
 
     /// <inheritdoc />
     public Task<KvSubscription> SubscribeAsync(string pattern, CancellationToken ct = default)
     {
-        ct.ThrowIfCancellationRequested();
         ValidatePattern(pattern);
+        return RunAsync(() => Subscribe(pattern, ct));
+    }
+
+    KvSubscription Subscribe(string pattern, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         lock (_gate)
         {
             RecordAndFault(null, KvTestOperation.Subscribe, pattern);
             var id = ++_nextSubscriptionId;
-            var channel = CreateSubscriptionChannel();
-            _subscriptions[id] = new SubscriptionEntry(pattern, channel);
-            var subscription = new KvSubscription(
+            var entry = new SubscriptionEntry(pattern, CreateSubscriptionChannel());
+            _subscriptions[id] = entry;
+            return new KvSubscription(
                 pattern,
-                channel.Reader.ReadAllAsync(CancellationToken.None),
-                _ => RemoveSubscriptionAsync(id));
-            return Task.FromResult(subscription);
+                entry.Reader.ReadAllAsync(CancellationToken.None),
+                _ => RemoveSubscriptionAsync(id),
+                entry.Completion);
         }
+    }
+
+    // The real client's operations are asynchronous, so their failures arrive on the returned task.
+    // Awaiting a completed task keeps the operation itself on the calling thread.
+    static async Task<T> RunAsync<T>(Func<T> operation)
+    {
+        await Task.CompletedTask.ConfigureAwait(false);
+        return operation();
+    }
+
+    static async Task RunAsync(Action operation)
+    {
+        await Task.CompletedTask.ConfigureAwait(false);
+        operation();
     }
 
     Channel<KvNotification> CreateSubscriptionChannel() => _subscriptionBufferCapacity is { } capacity
@@ -496,7 +574,22 @@ public sealed class InMemoryKvClient : IKvClient
         });
 
     static KvException BrokerError(string operation, uint domainCode, string detail) =>
-        new($"{operation} failed: {detail}", $"{operation}_FAILED", 1, domainCode);
+        new($"{operation} failed: {detail}", $"{operation}_FAILED", 1, domainCode)
+        {
+            ErrorClass = BrokerErrorClass(domainCode),
+            // Every code this type raises has the effect NOT_APPLIED.
+            ErrorEffect = 0,
+        };
+
+    // Source: fitz docs/clients/spec/error-codes.md.
+    static byte BrokerErrorClass(uint domainCode) => domainCode switch
+    {
+        FitzErrorCodes.KvIsolationConflict or KeyExistsCode => 0,
+        InvalidRequestCode => 2,
+        WriteInReadOnlyCode => 8,
+        TransactionNotFoundCode => 9,
+        _ => throw new ArgumentOutOfRangeException(nameof(domainCode)),
+    };
 
     static string OperationName(KvTestOperation operation) => operation switch
     {
@@ -510,6 +603,7 @@ public sealed class InMemoryKvClient : IKvClient
         KvTestOperation.Commit => "COMMIT",
         KvTestOperation.Rollback => "ROLLBACK",
         KvTestOperation.Subscribe => "SUBSCRIBE",
+        KvTestOperation.GetBatch => "GET_BATCH",
         _ => throw new ArgumentOutOfRangeException(nameof(operation)),
     };
 
@@ -573,10 +667,17 @@ public sealed class InMemoryKvClient : IKvClient
             key?.ToArray(),
             value?.ToArray(),
             endKey?.ToArray(),
-            CloneQuery(scanQuery)));
+            CloneQuery(scanQuery),
+            null));
+        return TakeFault(operation, [route]);
+    }
+
+    // Removes the first queued fault for this operation on any of these routes. The caller holds _gate.
+    Exception? TakeFault(KvTestOperation operation, string[] routes)
+    {
         var index = _faults.FindIndex(fault =>
             fault.Operation == operation &&
-            (fault.Route is null || string.Equals(fault.Route, route, StringComparison.Ordinal)));
+            (fault.Route is null || routes.Contains(fault.Route, StringComparer.Ordinal)));
 
         if (index < 0)
         {
@@ -603,7 +704,7 @@ public sealed class InMemoryKvClient : IKvClient
     {
         lock (_gate)
         {
-            EnsureGeneration(transaction.Generation);
+            EnsureSession(transaction);
             RecordAndFault(
                 transaction.Id,
                 operation,
@@ -637,7 +738,7 @@ public sealed class InMemoryKvClient : IKvClient
     {
         lock (_gate)
         {
-            EnsureGeneration(transaction.Generation);
+            EnsureSession(transaction);
             var fault = RecordAndTakeFault(
                 transaction.Id,
                 KvTestOperation.Commit,
@@ -695,6 +796,12 @@ public sealed class InMemoryKvClient : IKvClient
     {
         lock (_gate)
         {
+            // The disconnect already rolled this transaction back, so there is nothing to send.
+            if (IsDisconnected(transaction))
+            {
+                return;
+            }
+
             EnsureGeneration(transaction.Generation);
             RecordAndFault(transaction.Id, KvTestOperation.Rollback, transaction.Route, transaction.Mode);
 
@@ -730,16 +837,17 @@ public sealed class InMemoryKvClient : IKvClient
 
         var notification = new KvNotification(route, mutationCount);
 
-        foreach (var subscription in _subscriptions.Values)
+        foreach (var (id, subscription) in _subscriptions.ToArray())
         {
             if (!PatternMatches(subscription.Pattern, route))
             {
                 continue;
             }
 
-            if (!subscription.Channel.Writer.TryWrite(notification))
+            if (!subscription.TryWrite(notification))
             {
-                subscription.Channel.Writer.TryComplete(new SubscriptionBackpressureException(
+                _subscriptions.Remove(id);
+                subscription.End(new SubscriptionBackpressureException(
                     "The in-memory KV subscription buffer overflowed."));
             }
         }
@@ -768,6 +876,9 @@ public sealed class InMemoryKvClient : IKvClient
             EndKey = CloneMemory(query.EndKey),
         };
 
+    static KvGetBatchRequest[] CloneBatch(KvGetBatchRequest[] requests) =>
+        Array.ConvertAll(requests, static request => new KvGetBatchRequest(request.Route, request.Key.ToArray()));
+
     static ReadOnlyMemory<byte>? CloneMemory(ReadOnlyMemory<byte>? value) =>
         value.HasValue ? new ReadOnlyMemory<byte>(value.Value.ToArray()) : null;
 
@@ -782,7 +893,7 @@ public sealed class InMemoryKvClient : IKvClient
         return state;
     }
 
-    internal void EnsureGeneration(long generation)
+    void EnsureGeneration(long generation)
     {
         lock (_gate)
         {
@@ -793,23 +904,49 @@ public sealed class InMemoryKvClient : IKvClient
         }
     }
 
+    // Fails for a handle that a reset or a disconnect has closed.
+    void EnsureSession(InMemoryKvTransaction transaction)
+    {
+        lock (_gate)
+        {
+            EnsureGeneration(transaction.Generation);
+
+            if (IsDisconnected(transaction))
+            {
+                throw TransactionClosed();
+            }
+        }
+    }
+
+    bool IsDisconnected(InMemoryKvTransaction transaction)
+    {
+        lock (_gate)
+        {
+            return transaction.Session != _session;
+        }
+    }
+
+    // The real client uses this one message for every closed handle.
+    static KvException TransactionClosed() =>
+        new("Transaction is no longer valid after disconnect", "TX_CLOSED");
+
     ValueTask RemoveSubscriptionAsync(long id)
     {
         lock (_gate)
         {
             if (_subscriptions.Remove(id, out var entry))
             {
-                entry.Channel.Writer.TryComplete();
+                entry.End();
             }
         }
         return ValueTask.CompletedTask;
     }
 
+    static bool IsRoute(string route) => RouteGrammar.TryValidateFixedRoute(route, Scheme, RouteSegments, out _);
+
     static void ValidateRoute(string route)
     {
-        if (!TrySegments(route, out var segments) ||
-            segments.Length != 3 ||
-            segments.Any(static segment => segment.Contains('*', StringComparison.Ordinal)))
+        if (!IsRoute(route))
         {
             throw new ArgumentException($"route '{route}' must be kv://{{realm}}/{{area}}/{{resource}}", nameof(route));
         }
@@ -817,39 +954,16 @@ public sealed class InMemoryKvClient : IKvClient
 
     static void ValidatePattern(string pattern)
     {
-        if (!TrySegments(pattern, out var segments) ||
-            segments.Any(static segment =>
-                segment.Contains('*', StringComparison.Ordinal) && segment is not "*" and not "**") ||
-            segments.Zip(segments.Skip(1), static (left, right) => left == "**" && right == "**").Any(static adjacent => adjacent) ||
-            (segments.Length - segments.Count(static segment => segment == "**") > 3) ||
-            (segments.All(static segment => segment != "**") && segments.Length != 3))
+        if (!RouteGrammar.TryValidateRegistrationPattern(pattern, Scheme, RouteSegments, out _))
         {
             throw new ArgumentException($"pattern '{pattern}' must use whole-segment wildcards and match a three-segment KV route", nameof(pattern));
         }
     }
 
-    static bool TrySegments(string route, out string[] segments)
-    {
-        segments = [];
-        const string prefix = "kv://";
-
-        if (!route.StartsWith(prefix, StringComparison.Ordinal) ||
-            route.Length == prefix.Length ||
-            route.Contains('?', StringComparison.Ordinal) ||
-            route.Contains('#', StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-
-        segments = route[prefix.Length..].Split('/');
-        return segments.All(static segment => segment.Length > 0);
-    }
-
     static bool PatternMatches(string pattern, string route)
     {
-        _ = TrySegments(pattern, out var patternSegments);
-        _ = TrySegments(route, out var routeSegments);
+        var patternSegments = RouteGrammar.Segments(pattern);
+        var routeSegments = RouteGrammar.Segments(route);
         var routeIndex = 0;
         var patternIndex = 0;
         var lastDoubleWildcard = -1;
@@ -906,7 +1020,8 @@ public sealed class InMemoryKvClient : IKvClient
         byte[]? Key,
         byte[]? Value,
         byte[]? EndKey,
-        KvScanQuery? ScanQuery)
+        KvScanQuery? ScanQuery,
+        KvGetBatchRequest[]? BatchRequests)
     {
         internal KvTestOperationRecord ToPublic() => new(
             TransactionId,
@@ -917,7 +1032,10 @@ public sealed class InMemoryKvClient : IKvClient
             Copy(Key),
             Copy(Value),
             Copy(EndKey),
-            CloneQuery(ScanQuery));
+            CloneQuery(ScanQuery))
+        {
+            BatchRequests = BatchRequests is null ? null : CloneBatch(BatchRequests),
+        };
 
         // A conditional with a null arm would pick ReadOnlyMemory<byte> through its implicit
         // array conversion and yield an empty value rather than null.
@@ -926,7 +1044,35 @@ public sealed class InMemoryKvClient : IKvClient
     }
 
     sealed record FaultEntry(KvTestOperation Operation, string? Route, Exception Exception);
-    sealed record SubscriptionEntry(string Pattern, Channel<KvNotification> Channel);
+
+    sealed class SubscriptionEntry(string pattern, Channel<KvNotification> channel)
+    {
+        readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal string Pattern { get; } = pattern;
+
+        internal ChannelReader<KvNotification> Reader => channel.Reader;
+
+        internal Task Completion => _completion.Task;
+
+        internal bool TryWrite(KvNotification notification) => channel.Writer.TryWrite(notification);
+
+        // Ends delivery and the handle's Completion together, with the reason when it is abnormal.
+        internal void End(Exception? error = null)
+        {
+            channel.Writer.TryComplete(error);
+
+            if (error is null)
+            {
+                _completion.TrySetResult();
+                return;
+            }
+
+            // A caller that never looks at Completion must not raise an unobserved task exception.
+            _completion.TrySetException(error);
+            _ = _completion.Task.Exception;
+        }
+    }
 
     internal sealed class ByteArrayComparer : IComparer<byte[]>, IEqualityComparer<byte[]>
     {
@@ -978,6 +1124,7 @@ public sealed class InMemoryKvClient : IKvClient
             string route,
             KvMode mode,
             long generation,
+            long session,
             long snapshotVersion,
             SortedDictionary<byte[], byte[]> values,
             int? scanPageSize
@@ -988,6 +1135,7 @@ public sealed class InMemoryKvClient : IKvClient
             Route = route;
             Mode = mode;
             Generation = generation;
+            Session = session;
             SnapshotVersion = snapshotVersion;
             _values = values;
             _scanPageSize = scanPageSize;
@@ -1003,6 +1151,8 @@ public sealed class InMemoryKvClient : IKvClient
 
         internal long Generation { get; }
 
+        internal long Session { get; }
+
         internal long SnapshotVersion { get; }
 
         // Set by the owner under its lock; read here under this transaction's lock.
@@ -1012,52 +1162,104 @@ public sealed class InMemoryKvClient : IKvClient
 
         internal void MarkBrokerEnded() => _brokerEnded = true;
 
-        public Task<KvGetResult> GetAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default)
+        public Task<KvGetResult> GetAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default) =>
+            RunAsync(() => Get(key, ct));
+
+        // Put, insert and commit check for a closed handle before they return a task, as the real client does.
+        public Task PutAsync(ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> value, CancellationToken ct = default)
         {
-            ct.ThrowIfCancellationRequested();
-            lock (_gate)
-            {
-                EnsureOpen();
-                _owner.ValidateFrame(_requestPrefixBytes + sizeof(int) + key.Length);
-                _owner.Dispatch(this, KvTestOperation.Get, isWrite: false, key);
-                return Task.FromResult<KvGetResult>(_values.TryGetValue(key.ToArray(), out var value)
-                    ? new KvFound(value.ToArray())
-                    : KvNotFound.Instance);
-            }
+            EnsureOpen();
+            return RunAsync(() => Write(KvTestOperation.Put, key, value, insertOnly: false, ct));
         }
 
-        public Task PutAsync(ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> value, CancellationToken ct = default) =>
-            WriteAsync(KvTestOperation.Put, key, value, insertOnly: false, ct);
-
-        public Task InsertAsync(ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> value, CancellationToken ct = default) =>
-            WriteAsync(KvTestOperation.Insert, key, value, insertOnly: true, ct);
-
-        public Task DeleteAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default)
+        public Task InsertAsync(ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> value, CancellationToken ct = default)
         {
-            ct.ThrowIfCancellationRequested();
-            lock (_gate)
-            {
-                EnsureOpen();
-                _owner.ValidateFrame(_requestPrefixBytes + sizeof(int) + key.Length);
-                _owner.Dispatch(this, KvTestOperation.Delete, isWrite: true, key);
-                // The broker counts every accepted delete, whether or not the key exists.
-                _values.Remove(key.ToArray());
-                _mutationCount++;
-                return Task.CompletedTask;
-            }
+            EnsureOpen();
+            return RunAsync(() => Write(KvTestOperation.Insert, key, value, insertOnly: true, ct));
         }
+
+        public Task DeleteAsync(ReadOnlyMemory<byte> key, CancellationToken ct = default) =>
+            RunAsync(() => Delete(key, ct));
 
         public Task DeleteRangeAsync(
             ReadOnlyMemory<byte> startKey,
             ReadOnlyMemory<byte> endKey,
             CancellationToken ct = default
-        )
+        ) =>
+            RunAsync(() => DeleteRange(startKey, endKey, ct));
+
+        public Task<KvScanResult> ScanAsync(KvScanQuery query, CancellationToken ct = default) =>
+            RunAsync(() => Scan(query, ct));
+
+        public Task CommitAsync(KvDurability durability, CancellationToken ct = default)
         {
-            ct.ThrowIfCancellationRequested();
+            EnsureOpen();
+
+            if (durability is not KvDurability.Buffered and not KvDurability.Sync)
+            {
+                throw new ArgumentOutOfRangeException(nameof(durability));
+            }
+
+            return RunAsync(() => Commit(durability, ct));
+        }
+
+        public Task RollbackAsync(CancellationToken ct = default) => RunAsync(() => Rollback(ct));
+
+        public ValueTask DisposeAsync() => new(RunAsync(RollBackAndClose));
+
+        KvGetResult Get(ReadOnlyMemory<byte> key, CancellationToken ct)
+        {
             lock (_gate)
             {
-                EnsureOpen();
-                _owner.ValidateFrame(_requestPrefixBytes + sizeof(int) + startKey.Length + sizeof(int) + endKey.Length);
+                EnsureSendable(_requestPrefixBytes + sizeof(int) + key.Length, ct);
+                _owner.Dispatch(this, KvTestOperation.Get, isWrite: false, key);
+                return _values.TryGetValue(key.ToArray(), out var value)
+                    ? new KvFound(value.ToArray())
+                    : KvNotFound.Instance;
+            }
+        }
+
+        void Write(
+            KvTestOperation operation,
+            ReadOnlyMemory<byte> key,
+            ReadOnlyMemory<byte> value,
+            bool insertOnly,
+            CancellationToken ct
+        )
+        {
+            lock (_gate)
+            {
+                EnsureSendable(_requestPrefixBytes + sizeof(int) + key.Length + sizeof(int) + value.Length, ct);
+                _owner.Dispatch(this, operation, isWrite: true, key, value);
+                var keyBytes = key.ToArray();
+
+                if (insertOnly && _values.ContainsKey(keyBytes))
+                {
+                    throw BrokerError("INSERT", KeyExistsCode, "Key already exists");
+                }
+
+                _values[keyBytes] = value.ToArray();
+                _mutationCount++;
+            }
+        }
+
+        void Delete(ReadOnlyMemory<byte> key, CancellationToken ct)
+        {
+            lock (_gate)
+            {
+                EnsureSendable(_requestPrefixBytes + sizeof(int) + key.Length, ct);
+                _owner.Dispatch(this, KvTestOperation.Delete, isWrite: true, key);
+                // The broker counts every accepted delete, whether or not the key exists.
+                _values.Remove(key.ToArray());
+                _mutationCount++;
+            }
+        }
+
+        void DeleteRange(ReadOnlyMemory<byte> startKey, ReadOnlyMemory<byte> endKey, CancellationToken ct)
+        {
+            lock (_gate)
+            {
+                EnsureSendable(_requestPrefixBytes + sizeof(int) + startKey.Length + sizeof(int) + endKey.Length, ct);
                 _owner.Dispatch(this, KvTestOperation.DeleteRange, isWrite: true, startKey, endKey: endKey);
                 var start = startKey.ToArray();
                 var end = endKey.ToArray();
@@ -1082,59 +1284,48 @@ public sealed class InMemoryKvClient : IKvClient
                 // An empty range still counts, as on the broker.
 
                 _mutationCount++;
-                return Task.CompletedTask;
             }
         }
 
-        public Task<KvScanResult> ScanAsync(KvScanQuery query, CancellationToken ct = default)
+        KvScanResult Scan(KvScanQuery query, CancellationToken ct)
         {
             ArgumentNullException.ThrowIfNull(query);
-            ct.ThrowIfCancellationRequested();
             lock (_gate)
             {
-                EnsureOpen();
-                _owner.ValidateFrame(ScanRequestBytes(query));
+                EnsureSendable(ScanRequestBytes(query), ct);
                 _owner.Dispatch(this, KvTestOperation.Scan, isWrite: false, query.StartKey, scanQuery: query);
-                return Task.FromResult(Scan(query));
+                return ReadPage(query);
             }
         }
 
-        public Task CommitAsync(KvDurability durability, CancellationToken ct = default)
+        void Commit(KvDurability durability, CancellationToken ct)
         {
-            if (durability is not KvDurability.Buffered and not KvDurability.Sync)
-            {
-                throw new ArgumentOutOfRangeException(nameof(durability));
-            }
-
-            ct.ThrowIfCancellationRequested();
             lock (_gate)
             {
-                EnsureOpen();
-                _owner.ValidateFrame(_requestPrefixBytes + sizeof(byte));
+                EnsureSendable(_requestPrefixBytes + sizeof(byte), ct);
                 _owner.Commit(this, durability, _values, _mutationCount);
                 _closed = true;
-                return Task.CompletedTask;
             }
         }
 
-        public Task RollbackAsync(CancellationToken ct = default)
+        void Rollback(CancellationToken ct)
         {
-            ct.ThrowIfCancellationRequested();
             lock (_gate)
             {
-                if (_closed)
+                // A closed handle has nothing to roll back, even when the caller's token is canceled.
+                if (_closed || _owner.IsDisconnected(this))
                 {
-                    return Task.CompletedTask;
+                    return;
                 }
 
+                ct.ThrowIfCancellationRequested();
                 _owner.ValidateFrame(_requestPrefixBytes);
                 _owner.Rollback(this);
                 _closed = true;
-                return Task.CompletedTask;
             }
         }
 
-        public ValueTask DisposeAsync()
+        void RollBackAndClose()
         {
             lock (_gate)
             {
@@ -1171,39 +1362,11 @@ public sealed class InMemoryKvClient : IKvClient
                     _closed = true;
                 }
             }
-            return ValueTask.CompletedTask;
-        }
-
-        Task WriteAsync(
-            KvTestOperation operation,
-            ReadOnlyMemory<byte> key,
-            ReadOnlyMemory<byte> value,
-            bool insertOnly,
-            CancellationToken ct
-        )
-        {
-            ct.ThrowIfCancellationRequested();
-            lock (_gate)
-            {
-                EnsureOpen();
-                _owner.ValidateFrame(_requestPrefixBytes + sizeof(int) + key.Length + sizeof(int) + value.Length);
-                _owner.Dispatch(this, operation, isWrite: true, key, value);
-                var keyBytes = key.ToArray();
-
-                if (insertOnly && _values.ContainsKey(keyBytes))
-                {
-                    throw BrokerError("INSERT", KeyExistsCode, "Key already exists");
-                }
-
-                _values[keyBytes] = value.ToArray();
-                _mutationCount++;
-                return Task.CompletedTask;
-            }
         }
 
         // Mirrors the broker's SCAN: directional bounds, strict start on request, empty result for
         // inverted bounds, and a page capped by item count and by response bytes.
-        KvScanResult Scan(KvScanQuery query)
+        KvScanResult ReadPage(KvScanQuery query)
         {
             var comparer = ByteArrayComparer.Instance;
             var start = query.StartKey?.ToArray();
@@ -1310,12 +1473,23 @@ public sealed class InMemoryKvClient : IKvClient
 
         void EnsureOpen()
         {
-            if (_closed)
+            lock (_gate)
             {
-                throw new KvException("The transaction is closed.", "TX_CLOSED");
-            }
+                if (_closed)
+                {
+                    throw TransactionClosed();
+                }
 
-            _owner.EnsureGeneration(Generation);
+                _owner.EnsureSession(this);
+            }
+        }
+
+        // The checks the real client makes before it sends a request, in its order.
+        void EnsureSendable(long payloadBytes, CancellationToken ct)
+        {
+            EnsureOpen();
+            ct.ThrowIfCancellationRequested();
+            _owner.ValidateFrame(payloadBytes);
         }
     }
 }

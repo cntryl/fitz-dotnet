@@ -48,7 +48,8 @@ class TestQueuedTransport : ITransport
         {
             var index = _responses.FindIndex(response => response.Type == sent.MessageType);
 
-            if (index >= 0)
+            // A response queued on another thread may already have answered this frame.
+            if (index >= 0 && !_answered.Contains(sent.CorrelationId))
             {
                 var response = _responses[index];
                 _responses.RemoveAt(index);
@@ -89,9 +90,11 @@ class TestQueuedTransport : ITransport
 
     public void QueueResponse(ushort messageType, ReadOnlySpan<byte> payload, byte flags = 0, ulong correlationId = 0)
     {
-        if (correlationId == 0 && messageType is not (1 or 2 or 3 or 4 or 111 or 209 or 302 or 303 or 304 or 305 or 409 or 504 or 609 or 705))
+        // Choosing the request and marking it answered is one step, so that a send on another thread
+        // cannot answer it as well.
+        lock (_sentFramesGate)
         {
-            lock (_sentFramesGate)
+            if (correlationId == 0 && messageType is not (1 or 2 or 3 or 4 or 111 or 209 or 302 or 303 or 304 or 305 or 409 or 504 or 609 or 705))
             {
                 var request = SentFrames.Select(frame => FrameCodec.DecodeStrict(frame))
                     .FirstOrDefault(frame => frame.MessageType == messageType && !_answered.Contains(frame.CorrelationId));
@@ -104,11 +107,8 @@ class TestQueuedTransport : ITransport
 
                 correlationId = request.CorrelationId;
             }
-        }
 
-        if (messageType != MessageTypes.LeaseAcquire || !payload.StartsWith(new byte[] { 0, 2 }))
-        {
-            lock (_sentFramesGate)
+            if (messageType != MessageTypes.LeaseAcquire || !payload.StartsWith(new byte[] { 0, 2 }))
             {
                 _answered.Add(correlationId);
             }

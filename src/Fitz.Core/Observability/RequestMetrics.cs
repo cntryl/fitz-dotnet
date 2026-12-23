@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
+using System.Net.Sockets;
+using System.Net.WebSockets;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Observability;
@@ -40,7 +42,7 @@ sealed class RequestMetrics(
             OperationCanceledException => "canceled",
             RequestTimeoutException or TimeoutException or ConnectionException { InnerException: TimeoutException } => "timeout",
             FitzException { RequestWasNotSent: true } => "not_sent",
-            ConnectionException or IOException => "transport_error",
+            ConnectionException or IOException or SocketException or WebSocketException => "transport_error",
             _ => "error",
         };
         Complete(messageType, started, outcome);

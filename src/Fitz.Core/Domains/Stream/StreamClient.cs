@@ -149,16 +149,25 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
 
         using var session = new SessionRequestContext(_connection, _request, _registerOnDisconnect);
-        var response = await session.RequestAsync(MessageTypes.StreamBegin, writer.WrittenMemory, ct).ConfigureAwait(false);
+        var response = await session.RequestHandleAsync(MessageTypes.StreamBegin, writer.WrittenMemory, ReleaseLateBeginAsync, ct).ConfigureAwait(false);
+        return OpenSession(session, writer.WrittenMemory, response);
+    }
+
+    // The caller left before the broker opened this session, so nobody else can end it.
+    async Task ReleaseLateBeginAsync(SessionRequestContext session, ReadOnlyMemory<byte> request, ReadOnlyMemory<byte> response) =>
+        await OpenSession(session, request, response).DisposeAsync().ConfigureAwait(false);
+
+    StreamSession OpenSession(SessionRequestContext session, ReadOnlyMemory<byte> request, ReadOnlyMemory<byte> response)
+    {
         var sessionId = StreamWireHelpers.ReadBeginSessionId(response);
         session.EnsureValid();
 
         if (!_handleContext.NeedsRoute)
             return new StreamSession(session.BoundRequest, sessionId, session.RegisterOnDisconnect, _handleContext);
 
-        // Read back from the request: using the parameter here would keep it alive across the wait
-        // above, which costs memory for clients that do not need it.
-        var requestedRoute = new BinaryBufferReader(writer.WrittenMemory).ReadString();
+        // Read back from the request: passing the parameter here would keep it alive across the wait
+        // for the reply, which costs memory for clients that do not need it.
+        var requestedRoute = new BinaryBufferReader(request).ReadString();
         return new RoutedStreamSession(
             session.BoundRequest, sessionId, session.RegisterOnDisconnect, _handleContext, requestedRoute);
     }
@@ -184,8 +193,31 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
         options ??= new StreamReadOptions();
         return mode == StreamReadMode.Replay
-            ? ReadSnapshotAsync(route, scope, fromOffset, options, default, ct)
+            ? ReplayAsync(route, scope, fromOffset, options, ct)
             : FollowAsync(route, scope, fromOffset, options, ct);
+    }
+
+    // Replay is one snapshot unless its session ends. The broker process that issued a cursor is the
+    // only one that accepts it, so what is left then comes from a new snapshot.
+    async IAsyncEnumerable<StreamReadBatch> ReplayAsync(
+        string route,
+        StreamSelectorScope scope,
+        ulong fromOffset,
+        StreamReadOptions options,
+        [EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        var caughtUp = false;
+
+        while (!caughtUp)
+        {
+            await foreach (var batch in ReadSnapshotAsync(route, scope, fromOffset, options, session: null, ct).ConfigureAwait(false))
+            {
+                yield return batch;
+                fromOffset = batch.NextOffset;
+                caughtUp = batch.CaughtUp;
+            }
+        }
     }
 
     async IAsyncEnumerable<StreamReadBatch> FollowAsync(
@@ -242,43 +274,56 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         }
     }
 
+    // Reads one snapshot on one session: the given one, or the one that answers the first page. If that
+    // session ends, so does the enumeration, without a caught-up batch. While the consumer holds a
+    // batch, the next page is already on its way; its failure waits until the consumer gets there.
     async IAsyncEnumerable<StreamReadBatch> ReadSnapshotAsync(
         string route,
         StreamSelectorScope scope,
         ulong fromOffset,
         StreamReadOptions options,
-        CancellationToken session,
+        CancellationToken? session,
         [EnumeratorCancellation] CancellationToken ct
     )
     {
-        ulong? fingerprint = null;
-        ulong? watermark = null;
         ulong? previousNext = null;
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<(StreamReadPage Page, CancellationToken Session)>? readAhead = null;
 
-        while (!session.IsCancellationRequested)
+        try
         {
-            StreamReadPage page;
-
-            try
+            while (true)
             {
-                ct.ThrowIfCancellationRequested();
-                page = await ReadPageAsync(route, fromOffset, options, fingerprint, watermark, session, ct).ConfigureAwait(false);
-            }
-            catch (Exception error) when (session.IsCancellationRequested &&
-                error is OperationCanceledException or ConnectionException or IOException)
-            {
-                yield break;
-            }
+                StreamReadPage page;
+                CancellationToken answeredOn;
 
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    readAhead ??= ReadPageAsync(route, fromOffset, options, cursorFingerprint: null, capturedWatermark: null, session, lifetime.Token);
+                    (page, answeredOn) = await readAhead.ConfigureAwait(false);
+                }
+                catch (Exception error) when (session is { IsCancellationRequested: true } &&
+                    error is OperationCanceledException or ConnectionException or IOException)
+                {
+                    yield break;
+                }
 
-            var next = page.NextOffset(scope, fromOffset);
+                session = answeredOn;
+                var next = page.NextOffset(scope, fromOffset);
 
-            if (page.Cursor.HasMore)
-            {
+                if (!page.Cursor.HasMore)
+                {
+                    yield return new StreamReadBatch(page.Items, fromOffset, next, caughtUp: true);
+                    yield break;
+                }
+
                 if (next == previousNext)
                     throw new StreamException("Two consecutive READ pages have a stalled cursor.", "READ_STALLED");
 
                 previousNext = next;
+                ulong? fingerprint = null;
+                ulong? watermark = null;
 
                 if (scope == StreamSelectorScope.Global)
                 {
@@ -287,24 +332,49 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
                     watermark = page.Cursor.CapturedWatermark
                         ?? throw new StreamException("READ response is missing the captured watermark", "READ_INVALID_RESPONSE");
                 }
+
+                readAhead = ReadPageAsync(route, next, options, fingerprint, watermark, session, lifetime.Token);
+                yield return new StreamReadBatch(page.Items, fromOffset, next, caughtUp: false);
+
+                // A page read ahead on a lost session belongs to a snapshot that cannot go on.
+                if (answeredOn.IsCancellationRequested)
+                    yield break;
+
+                fromOffset = next;
             }
-
-            yield return new StreamReadBatch(page.Items, fromOffset, next, !page.Cursor.HasMore);
-
-            if (!page.Cursor.HasMore)
-                yield break;
-
-            fromOffset = next;
+        }
+        finally
+        {
+            // The consumer may have stopped, or the session ended, before it needed the page read ahead.
+            await lifetime.CancelAsync().ConfigureAwait(false);
+            _ = DiscardAsync(readAhead ?? Task.CompletedTask, lifetime);
         }
     }
 
-    Task<StreamReadPage> ReadPageAsync(
+    // Not awaited by the reader, so a transport that is slow to cancel cannot hold it up. The
+    // lifetime must outlast the page that uses it.
+    static async Task DiscardAsync(Task page, CancellationTokenSource lifetime)
+    {
+        using var ended = lifetime;
+
+        try
+        {
+            await page.ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            // Nobody will use this page, so its cancellation or failure does not matter either.
+        }
+    }
+
+    // Returns the page with the session that answered it.
+    Task<(StreamReadPage Page, CancellationToken Session)> ReadPageAsync(
         string route,
         ulong startOffset,
         StreamReadOptions options,
         ulong? cursorFingerprint,
         ulong? capturedWatermark,
-        CancellationToken session,
+        CancellationToken? session,
         CancellationToken ct
     ) =>
         Operations.StreamRead.IsEnabled
@@ -314,13 +384,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
                     s.route, s.startOffset, s.options, s.cursorFingerprint, s.capturedWatermark, s.session, s.ct))
             : ReadPageCoreAsync(route, startOffset, options, cursorFingerprint, capturedWatermark, session, ct);
 
-    async Task<StreamReadPage> ReadPageCoreAsync(
+    async Task<(StreamReadPage Page, CancellationToken Session)> ReadPageCoreAsync(
         string route,
         ulong startOffset,
         StreamReadOptions options,
         ulong? cursorFingerprint,
         ulong? capturedWatermark,
-        CancellationToken session,
+        CancellationToken? session,
         CancellationToken ct
     )
     {
@@ -358,11 +428,33 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             writer.WriteU64(capturedWatermark.Value);
 
 
-        var response = session.CanBeCanceled && _connection is not null
-            ? await _connection.ExecuteWithRetryAsync(RetryOperations.StreamRead,
-                token => _connection.RequestOnSessionAsync(MessageTypes.StreamRead, writer.WrittenMemory, session, token), ct).ConfigureAwait(false)
-            : await RequestWithRetryAsync(RetryOperations.StreamRead, MessageTypes.StreamRead, writer.WrittenMemory, ct).ConfigureAwait(false);
-        return StreamWireHelpers.ReadReadPage(StreamWireHelpers.ReadOptionalPayload(response, "READ"), "READ", route);
+        var response = await RequestPageAsync(writer.WrittenMemory, session, ct).ConfigureAwait(false);
+        var page = StreamWireHelpers.ReadReadPage(StreamWireHelpers.ReadOptionalPayload(response.Payload, "READ"), "READ", route);
+        return (page, response.Closed);
+    }
+
+    // Without a session, a retry may move the read to a new one. That is safe only without a cursor.
+    async ValueTask<SessionResponse> RequestPageAsync(ReadOnlyMemory<byte> payload, CancellationToken? session, CancellationToken ct)
+    {
+        if (_connection is not { } connection)
+        {
+            var response = await RequestWithRetryAsync(RetryOperations.StreamRead, MessageTypes.StreamRead, payload, ct).ConfigureAwait(false);
+            return new SessionResponse(response, CancellationToken.None);
+        }
+
+        return await connection.ExecuteWithRetryAsync<SessionResponse>(
+            RetryOperations.StreamRead,
+            async token =>
+            {
+                if (session is not { } bound)
+                    return await connection.RequestInSessionAsync(MessageTypes.StreamRead, payload, ct: token).ConfigureAwait(false);
+
+                // Retrying on a session that has ended can only fail again.
+                bound.ThrowIfCancellationRequested();
+                return new SessionResponse(
+                    await connection.RequestOnSessionAsync(MessageTypes.StreamRead, payload, bound, token).ConfigureAwait(false), bound);
+            },
+            ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -583,12 +675,22 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     {
         lock (_sequenceGate)
         {
-            if (_sequenceByPattern.TryGetValue(pattern, out var state) && state.SubscriptionId is { } previousId)
+            if (_sequenceByPattern.TryGetValue(pattern, out var state))
             {
-                _sequenceById.Remove(previousId);
+                RemoveSequenceIdUnsafe(state);
             }
 
             _registeringPatterns.Add(pattern);
+        }
+    }
+
+    // A restarted broker numbers subscriptions from the beginning, so a pattern restored earlier
+    // can already own the id this one had on the previous session.
+    void RemoveSequenceIdUnsafe(StreamNotificationSequenceState state)
+    {
+        if (state.SubscriptionId is { } id && _sequenceById.TryGetValue(id, out var owner) && ReferenceEquals(owner, state))
+        {
+            _sequenceById.Remove(id);
         }
     }
 
@@ -649,7 +751,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             if (_sequenceByPattern.TryGetValue(pattern, out var state) && state.SubscriptionId == subscriptionId)
             {
                 _sequenceByPattern.Remove(pattern);
-                _sequenceById.Remove(subscriptionId);
+                RemoveSequenceIdUnsafe(state);
             }
         }
     }

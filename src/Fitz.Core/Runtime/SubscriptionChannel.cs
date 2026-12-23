@@ -10,7 +10,9 @@ namespace Cntryl.Fitz.Runtime;
 sealed class SubscriptionChannel<T>
 {
     readonly Channel<T> _channel;
-    bool _disposed;
+    // Makes ending the channel and posting to it one order, so the first outcome is the only one.
+    readonly Lock _gate = new();
+    bool _ended;
 
     internal SubscriptionChannel(int capacity = SubscriptionRegistration<T>.DefaultCapacity)
     {
@@ -25,16 +27,25 @@ sealed class SubscriptionChannel<T>
     /// <summary>
     /// Posts a notification to the channel. Called by Multiplexer notification handler.
     /// </summary>
-    internal void PostNotification(T notification)
+    /// <param name="notification">The notification to deliver.</param>
+    /// <param name="isLast">Whether the channel ends with this notification.</param>
+    internal void PostNotification(T notification, bool isLast = false)
     {
-        if (!_disposed && _channel.Writer.TryWrite(notification))
+        lock (_gate)
         {
-            return;
-        }
+            if (_ended)
+                return;
 
-        _disposed = true;
-        _channel.Writer.TryComplete(new SubscriptionBackpressureException(
-            "The local RPC response buffer is full"));
+            var accepted = _channel.Writer.TryWrite(notification);
+            _ended = isLast || !accepted;
+
+            if (_ended)
+            {
+                _channel.Writer.TryComplete(accepted
+                    ? null
+                    : new SubscriptionBackpressureException("The local RPC response buffer is full"));
+            }
+        }
     }
 
     /// <summary>
@@ -73,13 +84,14 @@ sealed class SubscriptionChannel<T>
 
     internal void Complete(Exception? error = null)
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
-        }
+            if (_ended)
+                return;
 
-        _disposed = true;
-        _channel.Writer.TryComplete(error);
+            _ended = true;
+            _channel.Writer.TryComplete(error);
+        }
     }
 }
 

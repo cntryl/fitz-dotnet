@@ -17,10 +17,17 @@ public sealed record ClientConfig(Uri Url)
     public ClientTransport Transport { get; init; } = ClientTransport.Auto;
 
     /// <summary>Per-request deadline. Defaults to 30 seconds.</summary>
+    /// <remarks>
+    /// The deadline starts when the request asks for an in-flight slot and also covers the wait to
+    /// send. A request that has not started to write by then is never sent, and its
+    /// <see cref="RequestTimeoutException"/> satisfies <see cref="FitzRequestOutcome.WasNotSent"/>.
+    /// </remarks>
     public TimeSpan? Timeout { get; init; }
 
     /// <summary>Supplies a bearer token per connection attempt. Invoked again on every reconnect, so it
-    /// can return a freshly minted token.</summary>
+    /// can return a freshly minted token. Called before the transport opens, so the broker's time limit
+    /// for authentication does not cover it. An exception from it, of any type, fails only that attempt:
+    /// reconnect tries again, and <c>ConnectAsync</c> reports it and can be called again.</summary>
     public Func<CancellationToken, ValueTask<string>>? TokenProvider { get; init; }
 
     /// <summary>Automatic reconnection behavior. Enabled by default.</summary>
@@ -44,14 +51,25 @@ public sealed record ClientConfig(Uri Url)
     /// <summary>Largest transport frame accepted or produced, including the fixed Wire 3 header. This is
     /// bounded by the protocol: see
     /// <see cref="FitzLimits.MinFrameSize"/> and <see cref="FitzLimits.MaxFrameSize"/>.</summary>
+    /// <remarks>
+    /// The connection uses the smaller of this and the limit the broker announces. If the broker allows
+    /// larger messages, a response over this limit is refused and ends the connection.
+    /// </remarks>
     public int MaxFrameSize { get; init; } = FitzLimits.MaxFrameSize;
 
     /// <summary>Maximum requests admitted at once, subject to the negotiated broker limit.</summary>
-    /// <remarks>One slot is reserved for lease operations when the effective limit exceeds one.</remarks>
+    /// <remarks>
+    /// One slot is reserved for lease renewals and releases when the effective limit exceeds one.
+    /// Requests the broker may hold, such as a queue reserve or an RPC call, leave a second slot
+    /// free for short requests when it exceeds two. An RPC call holds its slot until it ends, and
+    /// a request canceled or timed out after it was sent holds its slot until its late response.
+    /// With a limit of 2 or less, one open RPC call or waiting request blocks every other request
+    /// except lease renewals and releases.
+    /// </remarks>
     public int MaxInFlightRequests { get; init; } = 256;
 
     /// <summary>Maximum pending requests before admission rejects them with <see cref="RequestQueueFullException"/>.</summary>
-    /// <remarks>One waiting slot is reserved for lease operations when the limit exceeds one.</remarks>
+    /// <remarks>One waiting slot is reserved for lease renewals and releases when the limit exceeds one.</remarks>
     public int MaxRequestQueueSize { get; init; } = DefaultRequestQueueSize;
 
     internal const int DefaultRequestQueueSize = 1024;

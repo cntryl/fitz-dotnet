@@ -47,6 +47,8 @@ either a literal or exactly `*`.
 
 The same source file, `src/Shared/RouteGrammar.cs`, defines these rules for both the
 analyzer and the client runtime, so what the analyzer accepts is what the client accepts.
+The exception is the selector of `IKvClient.DropAsync` and `IStreamClient.DropAsync`: it has a
+narrower grammar, which only the client checks.
 
 <a id="fitz001"></a>
 ## FITZ001: Invalid Fitz route
@@ -72,8 +74,9 @@ and no wildcards. When the only problem is the scheme, the code fix offers to re
 <a id="fitz002"></a>
 ## FITZ002: Invalid Fitz pattern
 
-**What it catches.** A constant string passed as the `pattern` or `selector` argument of a
-subscription, listing, or worker registration, where the string is not a valid pattern.
+**What it catches.** A constant string that is not a valid pattern, passed to an operation that
+accepts one: a subscription, listing, or worker registration, `IQueueClient.ReserveAsync`, and
+`IStreamClient.ReadAsync` and `MetadataAsync`.
 
 **Why.** Patterns are matched segment by segment on the broker. A wildcard inside a segment,
 an empty segment, adjacent `**`, or a pattern that can never match the scheme's segment
@@ -93,9 +96,10 @@ code fix.
 ## FITZ003: Fitz lifecycle handle is discarded
 
 **What it catches.** Awaiting an operation that returns a handle and dropping the result,
-either as a bare `await x;` statement or as `_ = await x;`. The handles are leases,
-transactions, subscriptions, lease inventory observers, RPC worker registrations, and stream
-sessions. The awaited type is matched as a real `Task<T>` or `ValueTask<T>`, not by name.
+either as a bare `await x;` statement or as `_ = await x;`, with or without
+`.ConfigureAwait(...)`. The handles are leases, transactions, subscriptions, lease inventory
+observers, RPC worker registrations, and stream sessions. The awaited type is matched as a
+real `Task<T>` or `ValueTask<T>`, not by name.
 
 **Why.** Each handle owns state on the broker (a held lease, an open transaction, a live
 subscription) that is released when the handle is disposed. A discarded handle can never be
@@ -104,8 +108,9 @@ resource stays locked; for a subscription it means notifications keep arriving w
 reading them.
 
 ```csharp
-await client.Lease.AcquireAsync("lease://realm/area/name", ttl);    // FITZ003
+await client.Lease.AcquireAsync("lease://realm/area/name", ttl);     // FITZ003
 _ = await client.Lease.AcquireAsync("lease://realm/area/name", ttl); // FITZ003
+await client.Kv.SubscribeAsync("kv://realm/area/*");                 // FITZ003
 ```
 
 **How to fix.** Keep the handle and dispose it:
@@ -114,11 +119,16 @@ _ = await client.Lease.AcquireAsync("lease://realm/area/name", ttl); // FITZ003
 await using var lease = await client.Lease.AcquireAsync("lease://realm/area/name", ttl);
 ```
 
-The code fix does this. Fix All gives each retained handle a unique local name (`lease`,
-`lease2`, ...), and when the discarded call is the unbraced body of an `if` or loop it wraps
-the declaration in a block so the code still compiles. Comments and spacing around the
-statement are kept. If you really want a handle that lives as long as the connection, hold
-it in a field and dispose it with the owner instead of discarding it.
+The code fix does this for both forms, and Fix All gives each retained handle a unique local
+name (`lease`, `lease2`, ...). When the discarded call is the unbraced body of an `if` or loop,
+the fix wraps the declaration in a block. In a `switch` section it moves the rest of the section
+into the block as well, so the handle is held until the section ends. Comments around the
+statement are kept.
+
+No fix is offered where a declaration cannot go: in an expression-bodied lambda or member, next
+to a `goto` label, or in a `switch` section whose locals another section uses. If you really want
+a handle that lives as long as the connection, hold it in a field and dispose it with the owner
+instead of discarding it.
 
 <a id="fitz004"></a>
 ## FITZ004: Invalid Fitz operation argument

@@ -69,7 +69,9 @@ public sealed class RpcCancellationChainTests
         await chain.WaitForCleanupAsync();
 
         // Assert
-        Assert.True(error is OperationCanceledException || error is RpcException { DomainCode: FitzErrorCodes.RpcTimeout });
+        Assert.True(
+            error is OperationCanceledException || error is RpcException { DomainCode: FitzErrorCodes.RpcTimeout },
+            $"Expected a timeout, but the call ended with: {error?.ToString() ?? "no error"}");
         Assert.InRange(chain.Elapsed.TotalMilliseconds, 0, 1500);
     }
 

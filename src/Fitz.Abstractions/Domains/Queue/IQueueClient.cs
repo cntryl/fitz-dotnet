@@ -32,7 +32,8 @@ public interface IQueueClient
     /// <param name="ct">Cancellation token for the enqueue.</param>
     /// <returns>The broker-assigned message identifier.</returns>
     /// <exception cref="NotSupportedException">
-    /// A time-to-live was requested but the broker did not negotiate queue TTL support.
+    /// A time-to-live was requested but the connected broker did not negotiate queue TTL support.
+    /// A call made while the client connects or reconnects waits for the session first.
     /// </exception>
     Task<ulong> EnqueueAsync(
         string route,
@@ -60,6 +61,12 @@ public interface IQueueClient
     /// do not complete. If any item carries an invalid route the whole response fails;
     /// partial reservations are never returned.
     /// </returns>
+    /// <remarks>
+    /// Cancellation and the request timeout end only your wait: the broker cannot take back a
+    /// RESERVE it has received. The client returns messages that arrive afterwards with NACK, so
+    /// another consumer can reserve them at once. Each returned message has still used one delivery
+    /// attempt. A broker without NACK (capability 2) keeps them hidden until their lease expires.
+    /// </remarks>
     Task<IQueueReservedItem[]> ReserveAsync(
         string route,
         TimeSpan lease,

@@ -1,12 +1,9 @@
-using System.Net.WebSockets;
 using Amazon;
 using Amazon.SecurityToken;
 using Azure.Core;
 using Azure.Identity;
 using Cntryl.Fitz;
 using Fitz.WorkloadIdentity;
-using AwsClientException = Amazon.Runtime.AmazonClientException;
-using AwsServiceException = Amazon.Runtime.AmazonServiceException;
 
 if (args.Length < 3 || !Uri.TryCreate(args[1], UriKind.Absolute, out var endpoint)
     || endpoint.Scheme != "wss" || endpoint.UserInfo.Length != 0)
@@ -50,48 +47,13 @@ static int Usage()
     return 2;
 }
 
-static async Task<int> RunAsync(Uri endpoint, Func<CancellationToken, ValueTask<string>> provider)
-{
-    using var shutdown = new CancellationTokenSource();
-    Console.CancelKeyPress += Cancel;
-
-    try
+static Task<int> RunAsync(Uri endpoint, Func<CancellationToken, ValueTask<string>> provider) =>
+    WorkloadClient.RunAsync(new ClientConfig(endpoint)
     {
-        var client = new FitzClient(new ClientConfig(endpoint)
+        TokenProvider = provider,
+        Observability = new FitzObservabilityOptions(OnLifecycleEvent: update =>
         {
-            TokenProvider = provider,
-            Observability = new FitzObservabilityOptions(OnLifecycleEvent: update =>
-            {
-                if (update.Event == "reconnect_failed")
-                    Console.Error.WriteLine("Fitz reconnect attempt failed.");
-            }),
-        });
-        await using var clientLifetime = client.ConfigureAwait(false);
-        await client.ConnectAsync(shutdown.Token).ConfigureAwait(false);
-        Console.WriteLine("Connected to Fitz. Press Ctrl+C to close.");
-        await Task.Delay(Timeout.InfiniteTimeSpan, shutdown.Token).ConfigureAwait(false);
-        return 0;
-    }
-    catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
-    {
-        return 0;
-    }
-    catch (Exception error) when (error is FitzException or InvalidOperationException or WebSocketException or OperationCanceledException
-        or IOException or UnauthorizedAccessException or AuthenticationFailedException
-        or AwsServiceException or AwsClientException)
-    {
-        await Console.Error.WriteLineAsync("Fitz connection failed. Check the endpoint, identity configuration, and broker grant.")
-            .ConfigureAwait(false);
-        return 1;
-    }
-    finally
-    {
-        Console.CancelKeyPress -= Cancel;
-    }
-
-    void Cancel(object? sender, ConsoleCancelEventArgs args)
-    {
-        args.Cancel = true;
-        shutdown.Cancel();
-    }
-}
+            if (update.Event == "reconnect_failed")
+                Console.Error.WriteLine("Fitz reconnect attempt failed.");
+        }),
+    });

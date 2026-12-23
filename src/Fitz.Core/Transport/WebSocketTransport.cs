@@ -1,12 +1,13 @@
 using System.Buffers;
 using System.Net.WebSockets;
+using Cntryl.Fitz.Connection;
 
 namespace Cntryl.Fitz;
 
 /// <summary>
 /// Connects to a Fitz broker over WebSocket, using native PING/PONG for keepalive.
 /// </summary>
-public sealed class WebSocketTransport : ITransport
+public sealed class WebSocketTransport : ITransport, ITrackedTransport
 {
     readonly Uri _uri;
     readonly TimeSpan _timeout;
@@ -14,8 +15,9 @@ public sealed class WebSocketTransport : ITransport
     readonly WebSocketOptions? _options;
     readonly HeartbeatOptions _heartbeat;
     readonly TimeProvider _time;
-    readonly SemaphoreSlim _sendLock = new(1, 1);
+    readonly TransportSendLock _sendLock = new();
     WebSocket? _socket;
+    bool _disposed;
 
     /// <summary>Creates a WebSocket transport.</summary>
     public WebSocketTransport(
@@ -126,45 +128,85 @@ public sealed class WebSocketTransport : ITransport
     }
 
     /// <inheritdoc />
-    public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default) => SendCoreAsync(data, null, ct, ct);
+    /// <remarks>
+    /// A canceled send returns at once. A frame that has started to write still goes out, because
+    /// interrupting it would close the connection for every other caller.
+    /// </remarks>
+    public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default) =>
+        ct.CanBeCanceled ? SendDetachableAsync(data, ct) : SendCoreAsync(data, null, ct, ct);
 
-    // ClientWebSocket aborts the entire socket if its send token is canceled. Once an RPC
-    // request starts writing, only the session or transport timeout can interrupt the frame.
-    internal Task SendRpcRequestAsync(
+    // ClientWebSocket aborts the entire socket if its send token is canceled. Once a frame starts
+    // writing, only the session or transport timeout can interrupt it.
+    Task ITrackedTransport.SendAsync(
         ReadOnlyMemory<byte> data,
-        Action onWriteAttempt,
+        IWriteObserver observer,
         CancellationToken session,
         CancellationToken admission
-    ) => SendCoreAsync(data, onWriteAttempt, admission, session);
+    ) => SendCoreAsync(data, observer, session, admission);
+
+    async Task SendDetachableAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+    {
+        var send = SendCopyAsync(data, ct);
+
+        try
+        {
+            await send.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _ = ObserveAbandonedSendAsync(send);
+            throw;
+        }
+    }
+
+    // The caller may reuse its memory once it stops waiting, so the write works on a copy.
+    async Task SendCopyAsync(ReadOnlyMemory<byte> data, CancellationToken admission)
+    {
+        EnsureFrameFits(data.Length);
+        var copy = ArrayPool<byte>.Shared.Rent(data.Length);
+
+        try
+        {
+            data.CopyTo(copy);
+            await SendCoreAsync(copy.AsMemory(0, data.Length), null, CancellationToken.None, admission).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReturnCleared(copy, data.Length);
+        }
+    }
+
+    static async Task ObserveAbandonedSendAsync(Task send)
+    {
+        try
+        {
+            await send.ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            // The sender has gone. A write that failed aborted the socket, which ends the pending
+            // receive and reports the loss.
+        }
+    }
 
     async Task SendCoreAsync(
         ReadOnlyMemory<byte> data,
-        Action? onWriteAttempt,
-        CancellationToken admission,
-        CancellationToken writeLifetime
+        IWriteObserver? observer,
+        CancellationToken session,
+        CancellationToken admission
     )
     {
-        if (data.Length > _maxFrameSize)
-        {
-            throw new ProtocolException($"WebSocket frame length exceeds max frame size {_maxFrameSize}.");
-        }
-
-        if (!_sendLock.Wait(0))
-        {
-            using var queued = admission != writeLifetime
-                ? CancellationTokenSource.CreateLinkedTokenSource(admission, writeLifetime)
-                : null;
-            await _sendLock.WaitAsync(queued?.Token ?? admission).ConfigureAwait(false);
-        }
+        EnsureFrameFits(data.Length);
+        await _sendLock.EnterAsync(session, admission).ConfigureAwait(false);
 
         try
         {
             admission.ThrowIfCancellationRequested();
-            writeLifetime.ThrowIfCancellationRequested();
+            session.ThrowIfCancellationRequested();
             var socket = EnsureSocket(beforeSend: true);
-            using var deadline = new TransportDeadline(_timeout, _time, writeLifetime);
+            using var deadline = new TransportDeadline(_timeout, _time, session);
             admission.ThrowIfCancellationRequested();
-            onWriteAttempt?.Invoke();
+            observer?.WriteStarted();
 
             try
             {
@@ -175,15 +217,32 @@ public sealed class WebSocketTransport : ITransport
                 // A canceled native send may have written only part of the message.
                 socket.Abort();
 
-                if (writeLifetime.IsCancellationRequested)
+                if (session.IsCancellationRequested)
                     throw;
 
+                if (!deadline.Token.IsCancellationRequested)
+                    throw new ConnectionException("WebSocket closed while a frame was being written.", exception);
+
                 throw new TimeoutException($"WebSocket send exceeded {_timeout}.", exception);
+            }
+            catch
+            {
+                // The sender may no longer be waiting, so the socket itself has to show the loss.
+                socket.Abort();
+                throw;
             }
         }
         finally
         {
-            _sendLock.Release();
+            _sendLock.Exit();
+        }
+    }
+
+    void EnsureFrameFits(int length)
+    {
+        if (length > _maxFrameSize)
+        {
+            throw new ProtocolException($"WebSocket frame length exceeds max frame size {_maxFrameSize}.");
         }
     }
 
@@ -297,9 +356,24 @@ public sealed class WebSocketTransport : ITransport
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Waits at most two seconds in total for a write in progress and for the peer to answer the
+    /// close, then drops the connection.
+    /// </remarks>
     public async Task CloseAsync(CancellationToken ct = default)
     {
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        using var deadline = new TransportDeadline(TransportDeadline.CloseTimeout, _time, ct);
+
+        try
+        {
+            await _sendLock.EnterForCloseAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // A stalled write still holds the lock. Disposing its socket ends it.
+            Interlocked.Exchange(ref _socket, null)?.Dispose();
+            return;
+        }
 
         try
         {
@@ -314,8 +388,12 @@ public sealed class WebSocketTransport : ITransport
             {
                 if (socket.State == WebSocketState.Open)
                 {
-                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "client closing", ct).ConfigureAwait(false);
+                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "client closing", deadline.Token).ConfigureAwait(false);
                 }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // The peer did not answer in time. Disposing the socket drops the connection.
             }
             finally
             {
@@ -324,16 +402,22 @@ public sealed class WebSocketTransport : ITransport
         }
         finally
         {
-            _sendLock.Release();
+            _sendLock.Exit();
         }
     }
 
-    /// <summary>Closes the connection and releases transport resources.</summary>
+    /// <summary>Fails queued sends, closes the connection and releases transport resources.</summary>
     /// <returns>A task that completes once cleanup finishes.</returns>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, true))
+        {
+            return;
+        }
+
+        await _sendLock.FailQueuedAsync().ConfigureAwait(false);
         await CloseAsync().ConfigureAwait(false);
-        _sendLock.Dispose();
+        await _sendLock.DisposeAsync().ConfigureAwait(false);
     }
 
     WebSocket EnsureSocket(bool beforeSend = false)

@@ -25,7 +25,10 @@ public abstract class SubscriptionHandle : IAsyncDisposable
     /// Initializes the handle.
     /// </summary>
     /// <param name="pattern">Route or pattern this subscription was registered with.</param>
-    /// <param name="unsubscribe">Callback that withdraws the registration from the broker.</param>
+    /// <param name="unsubscribe">
+    /// Callback that withdraws the registration from the broker. If it fails during disposal it
+    /// is called once more with an already canceled token, to end the registration locally.
+    /// </param>
     /// <param name="completion">
     /// Externally owned completion signal, or <see langword="null"/> to have the handle own one.
     /// </param>
@@ -57,8 +60,8 @@ public abstract class SubscriptionHandle : IAsyncDisposable
     public string Pattern { get; }
 
     /// <summary>
-    /// Completes after normal unsubscribe and faults if local notification
-    /// delivery terminates, including async-handler queue overflow.
+    /// Completes after normal unsubscribe or when the client closes, and faults if local
+    /// notification delivery terminates, such as when this handle's buffer overflows.
     /// </summary>
     public Task Completion { get; }
 
@@ -95,7 +98,8 @@ public abstract class SubscriptionHandle : IAsyncDisposable
     /// <returns>A task that completes once cleanup finishes.</returns>
     /// <remarks>
     /// Waits for an in-progress <see cref="UnsubscribeAsync"/> to finish first. Calls that are
-    /// still queued, or that start afterwards, return without contacting the broker.
+    /// still queued, or that start afterwards, return without contacting the broker. The
+    /// registration always ends locally, so a reconnect never restores a disposed handle.
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
@@ -115,7 +119,22 @@ public abstract class SubscriptionHandle : IAsyncDisposable
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
             // Best-effort cleanup must not replace an exception leaving an await-using scope.
+            await AbandonAsync().ConfigureAwait(false);
         }
+    }
+
+    // Nobody can retry after disposal, so the owner must end the registration without the broker.
+    async ValueTask AbandonAsync()
+    {
+        try
+        {
+            await _unsubscribe(new CancellationToken(canceled: true)).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+
+        _ownedCompletion?.TrySetResult();
     }
 
     // Callers hold the gate, or have drained it during disposal.
@@ -149,7 +168,10 @@ public abstract class SubscriptionHandle<T> : SubscriptionHandle, IAsyncEnumerab
     /// </summary>
     /// <param name="pattern">Route or pattern this subscription was registered with.</param>
     /// <param name="notifications">Bounded source of notifications for this subscription.</param>
-    /// <param name="unsubscribe">Callback that withdraws the registration from the broker.</param>
+    /// <param name="unsubscribe">
+    /// Callback that withdraws the registration from the broker. If it fails during disposal it
+    /// is called once more with an already canceled token, to end the registration locally.
+    /// </param>
     /// <param name="completion">
     /// Externally owned completion signal, or <see langword="null"/> to have the handle own one.
     /// </param>
@@ -285,13 +307,14 @@ public sealed class SubscriptionBackpressureException : FitzException
 }
 
 /// <summary>
-/// Faults a subscription's <see cref="SubscriptionHandle.Completion"/> when the shared
-/// callback delivery queue overflows, and terminates the local registration.
+/// Ends a delivery that runs on the callback queue, such as a stream read that follows new
+/// records, when that queue overflows.
 /// </summary>
 /// <remarks>
 /// Distinct from <see cref="SubscriptionBackpressureException"/>, which is per-handle.
-/// This one indicates the client-wide callback queue, sized by
-/// <c>AsyncHandlerOptions.QueueCapacity</c>, could not absorb delivery.
+/// This one indicates the domain's callback queue, sized by
+/// <c>AsyncHandlerOptions.QueueCapacity</c>, could not absorb delivery. A subscription handle
+/// has its own buffer and does not use that queue.
 /// </remarks>
 public sealed class AsyncHandlerOverflowException : FitzException
 {

@@ -1,23 +1,29 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Sockets;
+using Cntryl.Fitz.Connection;
 
 namespace Cntryl.Fitz;
 
 /// <summary>
 /// Connects to a Fitz broker over raw TCP, with socket keepalive when configured.
 /// </summary>
-public sealed class TcpTransport : ITransport
+public sealed class TcpTransport : ITransport, ITrackedTransport
 {
+    // Linux socket option numbers; SocketOptionName has no member for the user timeout.
+    const int IpProtocolTcp = 6;
+    const int TcpUserTimeout = 18;
+
     readonly Uri _uri;
     readonly TimeSpan _timeout;
     readonly int _maxFrameSize;
     readonly HeartbeatOptions _heartbeat;
     readonly TimeProvider _time;
     readonly byte[] _receiveHeaderBuffer = new byte[4];
-    readonly SemaphoreSlim _sendLock = new(1, 1);
+    readonly TransportSendLock _sendLock = new();
     TcpClient? _client;
     NetworkStream? _stream;
+    bool _disposed;
 
     /// <summary>Creates a TCP transport.</summary>
     /// <param name="url">Broker endpoint.</param>
@@ -87,7 +93,7 @@ public sealed class TcpTransport : ITransport
         {
             pending = new TcpClient { NoDelay = true };
             await pending.ConnectAsync(_uri.Host, _uri.Port, deadline.Token).ConfigureAwait(false);
-            ConfigureKeepAlive(pending.Client);
+            ConfigureKeepAlive(pending.Client, _heartbeat);
 
             var stream = pending.GetStream();
             var previousClient = Interlocked.Exchange(ref _client, pending);
@@ -112,7 +118,25 @@ public sealed class TcpTransport : ITransport
     }
 
     /// <inheritdoc />
-    public async Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)
+    /// <remarks>
+    /// Cancellation before the frame starts to write leaves the connection open. Cancellation during
+    /// the write closes it, because a partial frame cannot be followed by another.
+    /// </remarks>
+    public Task SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default) => SendCoreAsync(data, null, ct, ct);
+
+    Task ITrackedTransport.SendAsync(
+        ReadOnlyMemory<byte> data,
+        IWriteObserver observer,
+        CancellationToken session,
+        CancellationToken admission
+    ) => SendCoreAsync(data, observer, session, admission);
+
+    async Task SendCoreAsync(
+        ReadOnlyMemory<byte> data,
+        IWriteObserver? observer,
+        CancellationToken session,
+        CancellationToken admission
+    )
     {
         var frameLength = data.Length;
 
@@ -122,26 +146,34 @@ public sealed class TcpTransport : ITransport
         }
 
 
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        await _sendLock.EnterAsync(session, admission).ConfigureAwait(false);
         byte[]? frame = null;
 
         try
         {
+            admission.ThrowIfCancellationRequested();
+            session.ThrowIfCancellationRequested();
             var stream = EnsureStream(beforeSend: true);
             frame = ArrayPool<byte>.Shared.Rent(checked(frameLength + 4));
             BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)frameLength);
             data.Span.CopyTo(frame.AsSpan(4, frameLength));
 
-            using var deadline = new TransportDeadline(_timeout, _time, ct);
+            using var deadline = new TransportDeadline(_timeout, _time, session);
+
+            // The sender may have given up since it was granted the lock. Nothing is written yet,
+            // so that must not cost the connection every other caller shares.
+            admission.ThrowIfCancellationRequested();
+            session.ThrowIfCancellationRequested();
+            observer?.WriteStarted();
 
             try
             {
                 await stream.WriteAsync(frame.AsMemory(0, frameLength + 4), deadline.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException exception) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException exception) when (session.IsCancellationRequested)
             {
                 AbortFrameWrite();
-                throw new TransportSendCanceledException(exception, ct);
+                throw new TransportSendCanceledException(exception, session);
             }
             catch (OperationCanceledException exception)
             {
@@ -156,7 +188,7 @@ public sealed class TcpTransport : ITransport
                 ReturnCleared(frame, frameLength + 4);
             }
 
-            _sendLock.Release();
+            _sendLock.Exit();
         }
     }
 
@@ -248,9 +280,21 @@ public sealed class TcpTransport : ITransport
     }
 
     /// <inheritdoc />
+    /// <remarks>Waits at most two seconds for a write in progress, then drops the connection.</remarks>
     public async Task CloseAsync(CancellationToken ct = default)
     {
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        using var deadline = new TransportDeadline(TransportDeadline.CloseTimeout, _time, ct);
+
+        try
+        {
+            await _sendLock.EnterForCloseAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // A stalled write still holds the lock. Closing its socket ends it.
+            AbortFrameWrite();
+            return;
+        }
 
         try
         {
@@ -266,16 +310,22 @@ public sealed class TcpTransport : ITransport
         }
         finally
         {
-            _sendLock.Release();
+            _sendLock.Exit();
         }
     }
 
-    /// <summary>Closes the connection and releases transport resources.</summary>
+    /// <summary>Fails queued sends, closes the connection and releases transport resources.</summary>
     /// <returns>A task that completes once cleanup finishes.</returns>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, true))
+        {
+            return;
+        }
+
+        await _sendLock.FailQueuedAsync().ConfigureAwait(false);
         await CloseAsync().ConfigureAwait(false);
-        _sendLock.Dispose();
+        await _sendLock.DisposeAsync().ConfigureAwait(false);
     }
 
     static async Task<int> ReadExactOrClosedAsync(NetworkStream stream, Memory<byte> buffer, CancellationToken ct)
@@ -319,25 +369,35 @@ public sealed class TcpTransport : ITransport
         return stream;
     }
 
-    void ConfigureKeepAlive(Socket socket)
+    internal static void ConfigureKeepAlive(Socket socket, HeartbeatOptions heartbeat)
     {
-        if (!_heartbeat.Enabled)
+        if (!heartbeat.Enabled)
         {
             return;
         }
 
         socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-        var interval = _heartbeat.Interval ?? TimeSpan.FromSeconds(10);
-        var timeout = _heartbeat.Timeout ?? TimeSpan.FromSeconds(30);
+        var keepAlive = TcpKeepAlive.From(heartbeat);
 
         try
         {
-            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime,
-                Math.Max(1, checked((int)Math.Ceiling(interval.TotalSeconds))));
-            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval,
-                Math.Max(1, checked((int)Math.Ceiling(interval.TotalSeconds))));
-            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount,
-                Math.Max(1, checked((int)Math.Ceiling(timeout.TotalSeconds / interval.TotalSeconds))));
+            if (keepAlive.IntervalSeconds is { } interval)
+            {
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, interval);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, interval);
+            }
+
+            if (keepAlive.RetryCount is { } retries)
+            {
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, retries);
+            }
+
+            if (keepAlive.UserTimeoutMilliseconds is { } userTimeout && OperatingSystem.IsLinux())
+            {
+                // Linux sends no keepalive probes while data is unacknowledged. Without this limit a
+                // vanished peer goes unnoticed until retransmission gives up, about 15 minutes.
+                socket.SetRawSocketOption(IpProtocolTcp, TcpUserTimeout, BitConverter.GetBytes(userTimeout));
+            }
         }
         catch (PlatformNotSupportedException)
         {

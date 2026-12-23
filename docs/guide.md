@@ -59,6 +59,10 @@ exception — check `InnerException` before assuming the broker was merely slow.
 `ClientConfig` is validated eagerly, so a bad configuration throws at construction rather than
 on first use. `ClientTransport.Auto` (the default) picks WebSocket or TCP from the URL scheme.
 
+A frame can be at most 1 MiB, or less if `MaxFrameSize` or the broker sets a lower limit. The
+client connects to a broker configured to allow larger messages, but a broker response over the
+client's limit is refused and ends the connection.
+
 To control client deadlines, retries, and built-in transport timeouts, pass a `TimeProvider` to
 `new FitzClient(config, timeProvider)` or register it as a `TimeProvider` service for DI.
 The default is `TimeProvider.System`. Native socket keepalive and WebSocket heartbeats run
@@ -160,6 +164,9 @@ pre-send failure, including a connection that closed before transmission or a di
 A false result leaves the transmission outcome open. After a write begins, losing the
 connection or timing out can leave the application outcome unknown.
 
+`ClientConfig.Timeout` covers a request from its wait for an in-flight slot until its response.
+A request still waiting for a slot or for its turn to send when the time is up is never sent.
+
 ## Subscriptions
 
 Every `SubscribeAsync` returns a handle that is both an async sequence and a lifetime:
@@ -173,11 +180,13 @@ await foreach (var message in subscription.WithCancellation(ct))
 }
 ```
 
-Delivery is bounded. Callbacks run on a dedicated pump rather than on the transport receive
-loop, so a slow consumer cannot stall the connection — but it can overflow its own buffer,
-which surfaces as `SubscriptionBackpressureException` or `AsyncHandlerOverflowException` and
-terminates that subscription rather than silently dropping records. Size the buffer and
-concurrency with `AsyncHandlerOptions`.
+Delivery is bounded. Each handle has its own buffer, so a slow consumer cannot stall the
+connection or other handles — but it can overflow its own buffer, which surfaces as
+`SubscriptionBackpressureException` and terminates that subscription rather than silently
+dropping records. Size the buffer with `AsyncHandlerOptions.SubscriptionBufferCapacity`.
+
+A stream read in `Follow` mode is notified on the callback queue that `MaxConcurrency` and
+`QueueCapacity` size. If that queue is full, the read ends with `AsyncHandlerOverflowException`.
 
 Notifications received while a subscription is being activated are buffered up to
 `SubscriptionBufferCapacity`; overflow faults that handle with
@@ -194,6 +203,17 @@ registrations or revise your subscription strategy before retrying. See the
 
 `subscription.Completion` completes when the subscription ends, and faults with the reason if
 it ended abnormally. Await it if you need to observe that.
+
+Disposing a handle always ends it: a reconnect never restores it, even if it was disposed while
+the client was offline. Disposal waits at most five seconds for the broker. If the broker does
+not end the subscription, the SDK resets the connection so that nothing is left behind. If the
+connection is too busy to send the request, or is still being restored, the SDK keeps trying in the
+background instead, and subscribing to the same pattern again waits for it, for at most `Timeout`. An
+explicit `UnsubscribeAsync` that fails leaves the handle subscribed, so you can retry it.
+
+If `Notice.UnsubscribeAllAsync` is canceled or times out after its request was sent, the broker
+may already have dropped every notice subscription. The SDK then resets the connection, and the
+handles that are still open are restored on the new session.
 
 ## Reconnect
 
@@ -213,11 +233,30 @@ client.IsConnected  // true only in Authenticated
 Fitz has no application-level heartbeat frame. Silent transport loss is detected by TCP
 keepalive and WebSocket PING/PONG, configured through `HeartbeatOptions`.
 
-Canceling an attempted TCP frame write closes that transport: a partial frame cannot be
-followed safely by another frame. Cancellation while waiting to send does not close it.
+Canceling a request does not close the connection. A frame that has started to write still goes
+out, so the broker may act on it. A write that does not finish within `ClientConfig.Timeout`
+closes the connection: a partial frame cannot be followed safely by another frame.
 Canceled and timed-out correlated requests retain only bounded late-response identifiers.
 If 1,024 unanswered cancellations accumulate, the connection resets rather than forgetting
 identifiers that a late broker response may still use.
+
+Canceling or timing out `BeginAsync` ends only your wait. If the broker still opens the KV
+transaction or Stream session, the client rolls it back on that session as soon as the reply
+arrives. A begin that was canceled before it was sent is never sent.
+
+A request holds an in-flight slot for as long as the broker counts it. An RPC call holds one
+until its final response or its cancellation result. A request canceled or timed out after it
+was sent holds one until its late response. All slots are free again when the session ends.
+If the broker leaves abandoned requests unanswered and no similar request gets a slot for a
+whole `ClientConfig.Timeout`, the client resets the connection to get those slots back.
+
+Keep `MaxInFlightRequests` above 2 for a client that makes RPC calls or waits for leases or queue
+messages. At 2 or less, one of those holds the only slot that is not kept for lease renewals, so
+every other request on the client waits until it ends.
+
+Some brokers do not free the slot of a running RPC call that is canceled
+([cntryl/fitz#607](https://github.com/cntryl/fitz/issues/607)). A client that cancels many calls on
+one connection then reaches the broker's limit, and reconnects.
 
 Overlapping RPC worker patterns use available matching handler capacity. When broker and
 local capacity become available in different orders, admitted calls wait locally within a
@@ -266,6 +305,12 @@ var page = await service.ListAsync(/* ... */);
 Assert.Contains(kv.Operations, operation => operation.Operation == KvTestOperation.Scan);
 ```
 
+Failures match the real client's: the same codes, error class and effect, so `Retryability.IsRetryable`
+gives the production answer, and they arrive on the returned task. `ExpireOpenTransactions` simulates
+the broker dropping idle transactions. `DisconnectOpenTransactions` simulates a lost connection, which
+also closes the handles your code holds. A `GetBatchAsync` call is recorded as one
+`KvTestOperation.GetBatch`, with its lookups in `BatchRequests`.
+
 Production and test transactions can use `ScanAllAsync` to own continuation safely in
 either direction. It rejects an empty page whose `HasMore` flag is set. Use `Cntryl.LexKey` to construct typed keys and range bounds, then pass
 `LexKey.AsMemory()` directly to Fitz without copying.
@@ -300,17 +345,29 @@ var primaryPage = await teams.QueryPrimaryAsync(transaction, limit: 50, cursor: 
 ```
 
 Record operations and queries accept a caller-owned `IKvTransaction`. The `(client, route)`
-read forms open a short read-only transaction. Cursors are bound to the route
-the query ran on, taken from `IKvTransaction.Route`, so a cursor from one route is rejected on
-another.
+query forms open a short read-only transaction. `GetAsync(client, route, id)` sends one batch
+read, or opens a short transaction if the broker does not support batch reads. Cursors are bound
+to the route the query ran on, taken from `IKvTransaction.Route`, so a cursor from one route is
+rejected on another.
+
+`WithPrefix` restricts a query to the rows whose index key begins with the given parts. Parts match
+as a whole: `byTenant.Query().WithPrefix(["acme"])` returns the rows of `acme` and not those of
+`acme2`. A string or byte-array part that contains a zero byte cannot be told apart from several
+parts, because a zero byte separates the parts of a stored key.
 
 Primary-key pages are ascending and bounded, and use their own route-bound opaque cursors.
 They read the primary rows already maintained by the directory, including historical rows, so
 they require no secondary index, backfill, migration marker, or request-path write.
 
+A cursor carries the last key of its page, so every primary key and index key must fit one. With the
+default `KvDirectoryOptions.MaximumCursorBytes` of 2,048, a key can be 2,027 bytes long. A write with a
+longer key fails before it sends anything; raise the option if your keys are longer.
+
 `UpsertAsync` reads the previous primary record so it can remove old index rows. Hot paths that
-already know the previous value use `ReplaceAsync(previous, current)` instead. To add an index
-generation, deploy a schema containing both generations (ordinary writes then dual-write), backfill
+already know the previous value use `ReplaceAsync(previous, current)` instead. Both write every
+current row and delete only the index rows whose key is gone.
+
+To add an index generation, deploy a schema containing both generations (ordinary writes then dual-write), backfill
 the new generation in bounded batches, switch application reads, deploy a schema that no longer
 writes the old generation, and finally delete the old range.
 
@@ -331,6 +388,12 @@ foreach (var item in items)
 
 A reserved item not completed within its lease returns to the queue. Call `ExtendAsync` if
 processing legitimately runs long.
+
+Canceling a waiting `ReserveAsync` ends only your wait. The broker still holds that request until
+it has a message or the wait runs out, and it counts against `MaxInFlightRequests` until then.
+The client returns any message that arrives afterwards with NACK, so another consumer can reserve
+it at once. It has still used one delivery attempt. If the broker did not negotiate NACK, the
+message stays hidden until its lease expires.
 
 The queue wire carries no delivery-attempt count, so the client does not expose one. Do not
 build redelivery logic that depends on counting attempts.
@@ -365,6 +428,10 @@ timeout, ct)` adds an end-to-end budget, capped at one day. Worker
 `RpcRequest.RemainingTime` accounts for time since transport receipt, including
 time waiting in the local dispatcher. The handler token is cancelled by broker
 cancellation, local budget expiry, or connection loss.
+
+When the budget runs out, whoever notices first ends the call. The caller gets an
+`OperationCanceledException` from its own clock, or an `RpcException` with
+`FitzErrorCodes.RpcTimeout` from the worker or the broker. Handle both as a timeout.
 
 For an A → B → C chain, B passes both the remaining budget and its handler token:
 
@@ -432,7 +499,21 @@ await using var worker = await client.Rpc.RegisterWorkerAsync(
 ```
 
 A response is a stream: send as many frames as you like, and mark the last with `isEnd: true`.
-Worker registrations are restored across reconnects.
+The caller buffers `AsyncHandlerOptions.SubscriptionBufferCapacity` frames per call, 256 by
+default. If it falls further behind, the call fails with `SubscriptionBackpressureException`.
+If the handler finishes without marking one, the SDK ends the call with an error: `RpcTimeout`
+(6007) when the call's budget or `AsyncHandlerOptions.Timeout` ran out, `RpcBackendError` (6006)
+otherwise. A handler that throws is reported the same way, and also as `RpcTimeout` when it throws
+the `RpcTimeout` of a call it made. A call the broker cancelled needs no final frame.
+
+A worker handles one call at a time unless `RpcWorkerOptions.MaxConcurrency` allows more. That is
+the only limit by default, whatever the processor count, so a handler may call another worker on
+the same client. A configured `AsyncHandlerOptions.MaxConcurrency` also applies, across all RPC
+workers on the client. Leave room in it for nested calls.
+
+Worker registrations are restored across reconnects until they are unregistered or disposed.
+Disposal always ends the registration, even while the broker cannot be reached. A failed
+`UnregisterAsync` leaves the worker registered and can be repeated.
 
 ### Lease — distributed mutual exclusion
 
@@ -455,14 +536,35 @@ The callback token is cancelled the moment the client observes a disconnect or a
 of lease ownership — honour it promptly. `authority.FencingToken` is the monotonic token from
 the successful acquire; pass it to any downstream system that needs to reject a stale holder.
 
-Lease acquire, renew, and release take priority over other operations waiting on the same
-connection. The SDK reserves one active slot and one waiting slot when the respective limit
-is greater than one. A single-slot configuration can prioritize queued lease operations when
-space is available, and an active write runs to completion. WebSocket heartbeats and TCP
+If the process was suspended for a whole TTL, the callback is cancelled as soon as it resumes,
+without asking the broker. Cancelling your own token cancels the callback at once, then releases
+the lease. If a renewal is in flight, `WithLeaseAsync` first waits for its answer, for at most five
+seconds, because only a lease that is known to be held is released.
+
+Canceling a waiting acquire ends only your wait. If the broker grants the lease anyway, the client
+releases it as soon as the grant arrives.
+
+Each acquisition is its own owner. Two callers that share one client therefore exclude each
+other just as two processes do: the second fails with `FitzErrorCodes.LeaseHeld`, or takes its
+own place in the broker's queue if it waits. The cost is that a client cannot take back a lease
+it failed to release. After a failed release, or an `ILease` that was dropped without one, the
+same client waits for the old lease to expire, like any other client. The owner values that
+`QueryAsync` and `ListAsync` report name one acquisition, not a client or a process.
+
+Lease renew and release take priority over other operations waiting on the same connection.
+The SDK reserves one active slot and one waiting slot for them when the respective limit is
+greater than one. Acquire does not use them, so waiting acquires cannot block a renewal. A
+single-slot configuration can prioritize queued renewals when space is available, and an
+active write runs to completion. WebSocket heartbeats and TCP
 keepalive use the transport directly. A local queue rejection does not invalidate a lease
 handle. Managed leases retry a local queue rejection when enough time remains for another
 full attempt. If the acquired grant is already due for renewal, the callback waits for
 successful confirmation.
+
+Requests that the broker may hold, such as a queue reserve, a lease acquire, or an RPC call,
+leave one more slot free for short requests when the limit is greater than two. Queue complete, nack, and
+extend also go ahead of other waiting requests. RPC worker replies and notices published
+without an acknowledgement need no slot, because the broker does not count them.
 
 Implementing `ILeaseClient` yourself (a test double, say) means writing the two
 authority-aware `WithLeaseAsync` overloads; the cancellation-only pair is supplied by the
@@ -509,6 +611,14 @@ code, never on the message.
 `Replay` yields the first caught-up batch and completes. `Follow` subscribes before reading
 and resumes at the last yielded `NextOffset` after commits and successful reconnections.
 Use `StreamReadOptions` to set `BatchSize` (default 100), `Filter`, and `MaxBytes`.
+
+One `Replay` reads one snapshot of the stream. If the client reconnects between two batches, the
+replay continues at the last yielded `NextOffset` with a newer snapshot. Nothing is skipped or
+repeated, but events committed after the replay started can be included.
+
+Both modes read one batch ahead while you process the current one, so a reader can hold two
+batches. An error on the batch read ahead is raised when you ask for that batch. Leaving the loop
+early cancels the pending read.
 
 Each batch includes its requested `FromOffset` and its `NextOffset` on the selector’s axis.
 Process empty and filtered-only batches too. `Items` contains the delivered events and
@@ -568,6 +678,7 @@ connection state. The client also emits standard `System.Diagnostics` activities
 | `fitz.request_gate.in_flight` and `fitz.request_gate.queued` | Active and queued request counts sampled at admission and completion. |
 | `fitz.request_gate.waiting_for_connection` | Waiters held before the connection is ready. |
 | `fitz.request_gate.full` | Requests shed by either connection admission queue. |
+| `fitz.async_handlers.active` and `fitz.async_handlers.queued` | Running and queued handlers of one domain, with a `domain` attribute. |
 | `fitz.subscription.notification.received` | Subscription notification frames received from the broker. |
 | `fitz.subscription.notification.dropped` | Frames discarded during dispatch or activation, and failed local deliveries. One frame can fan out to several handles. |
 
@@ -594,6 +705,7 @@ using var meterProvider = Sdk.CreateMeterProviderBuilder()
 ```
 
 Every operation produces one span and one duration measurement, whether it succeeds or fails.
+Duration instruments record seconds and advise buckets from 1 ms to 60 s, so no view is needed.
 Span names are `{operation} {destination}`.
 
 | Domain | Operations | Duration instrument |

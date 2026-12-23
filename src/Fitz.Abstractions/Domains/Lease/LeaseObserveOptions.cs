@@ -20,7 +20,8 @@ public sealed record LeaseObserveOptions
     /// missed or dropped LEASE_NOTIFY. Defaults to 60 seconds. For a known workload, use
     /// <c>clamp(shortest expected lease TTL / 2, 5 seconds, 60 seconds)</c>; this targets two
     /// backstop passes during the shortest lease lifetime without polling faster than
-    /// one bounded full LIST every five seconds per observer.
+    /// one bounded full LIST every five seconds per observer. An interval longer than about
+    /// 49 days, such as <see cref="TimeSpan.MaxValue"/>, is shortened to that.
     /// </summary>
     public TimeSpan ReconciliationInterval { get; init; } = DefaultReconciliationInterval;
 

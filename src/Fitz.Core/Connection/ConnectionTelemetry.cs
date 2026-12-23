@@ -122,10 +122,15 @@ sealed class ConnectionTelemetry
         });
     }
 
-    internal void HandlerMetricsChanged(int activeCount, int queuedCount)
+    // Each domain has its own dispatcher, so its gauges need their own series.
+    internal Action<int, int> HandlerMetricsChanged(string domain)
     {
-        Gauge("fitz.async_handlers.active", activeCount);
-        Gauge("fitz.async_handlers.queued", queuedCount);
+        var attributes = new Dictionary<string, object?> { ["domain"] = domain };
+        return (activeCount, queuedCount) =>
+        {
+            Gauge("fitz.async_handlers.active", activeCount, attributes);
+            Gauge("fitz.async_handlers.queued", queuedCount, attributes);
+        };
     }
 
     internal void HandlerSaturated(int activeCount, int queuedCount)
@@ -150,13 +155,23 @@ sealed class ConnectionTelemetry
         FitzDiagnostics.RequestQueueFull.Add(1);
     }
 
-    internal void RequestTimedOut(ushort messageType, TimeSpan timeout)
+    internal void RequestTimedOut(ushort messageType, TimeSpan timeout) => TimedOut(new Dictionary<string, object?>
     {
-        Log(FitzLogLevel.Warn, "fitz.request.timeout", new Dictionary<string, object?>
-        {
-            ["messageType"] = messageType,
-            ["timeoutMs"] = timeout.TotalMilliseconds,
-        });
+        ["messageType"] = messageType,
+        ["timeoutMs"] = timeout.TotalMilliseconds,
+    });
+
+    // For an operation whose deadline ended while none of its requests was running.
+    internal void OperationTimedOut(RetryOperation operation, TimeSpan timeout) => TimedOut(new Dictionary<string, object?>
+    {
+        ["domain"] = operation.Domain,
+        ["operation"] = operation.Operation,
+        ["timeoutMs"] = timeout.TotalMilliseconds,
+    });
+
+    void TimedOut(Dictionary<string, object?> fields)
+    {
+        Log(FitzLogLevel.Warn, "fitz.request.timeout", fields);
         Counter("fitz.request.timeout");
         FitzDiagnostics.RequestTimeouts.Add(1);
     }
@@ -194,9 +209,9 @@ sealed class ConnectionTelemetry
             ObservabilityHook.Invoke((meter, name), static s => s.meter.Counter(s.name, 1));
     }
 
-    void Gauge(string name, double value)
+    void Gauge(string name, double value, Dictionary<string, object?> attributes)
     {
         if (_config.Observability?.Meter is { } meter)
-            ObservabilityHook.Invoke((meter, name, value), static s => s.meter.Gauge(s.name, s.value));
+            ObservabilityHook.Invoke((meter, name, value, attributes), static s => s.meter.Gauge(s.name, s.value, s.attributes));
     }
 }

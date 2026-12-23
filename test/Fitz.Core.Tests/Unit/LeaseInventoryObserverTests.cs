@@ -290,7 +290,7 @@ public sealed class LeaseInventoryObserverTests
         var listCallsBeforeReconnect = broker.Calls.Count(call => call == "LIST");
 
         await leaseClient.SimulateReconnectAsync();
-        await WaitUntilAsync(() => observer.View.ContainsKey("lease://acme/renderers/c"));
+        await WaitUntilAsync(() => observer.IsReady && observer.View.ContainsKey("lease://acme/renderers/c"));
 
         // Assert: RestoreSubscriptionsAsync already re-subscribes the wire-level route, so the
         // observer's own bootstrap must not tear down and re-establish it a second time - exactly
@@ -362,9 +362,9 @@ public sealed class LeaseInventoryObserverTests
         var secondReconnect = leaseClient.SimulateReconnectAsync().AsTask();
         listGate.SetResult();
         await Task.WhenAll(firstReconnect, secondReconnect);
+        await WaitUntilAsync(() => observer.IsReady);
 
         // Assert
-        Assert.True(observer.IsReady);
         Assert.True(observer.View.ContainsKey("lease://acme/renderers/recovered"));
         Assert.False(observer.View.ContainsKey("lease://acme/renderers/stale"));
     }
@@ -392,23 +392,32 @@ public sealed class LeaseInventoryObserverTests
     }
 
     [Fact]
-    public async Task ShouldRecoverInventoryGivenDispatchOverflowWhenResubscribeInitiallyFails()
+    public async Task ShouldRecoverInventoryGivenBufferOverflowWhenResubscribeInitiallyFails()
     {
         // Arrange
         var broker = new FakeLeaseBroker();
         broker.QueueListPage(new[] { MakeItem("lease://acme/renderers/a") });
-        var rejectNextDispatch = 1;
         await using var leaseClient = new LeaseClient(
             async (messageType, payload, ct) => new ReadOnlyMemory<byte>(
                 await broker.RequestAsync(messageType, payload.ToArray(), ct)),
             (messageType, handler) => broker.RegisterNotificationHandler(
                 messageType,
                 payload => handler(payload)),
-            dispatchAsyncHandler: (_, _) => Interlocked.Exchange(ref rejectNextDispatch, 0) == 0);
+            subscriptionBufferCapacity: 1);
 
         await using var observer = await leaseClient.ObserveAsync("lease://acme/renderers/*");
         var readyBeforeOverflow = observer.IsReady;
         broker.QueueSubscribeFailure(new InvalidOperationException("transient subscribe failure"));
+
+        // Hold a LIST open so the overflow arrives while a refresh is running. Its result is discarded.
+        var listStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        broker.QueueListPage(new[] { MakeItem("lease://acme/renderers/a") }, before: () =>
+        {
+            listStarted.SetResult();
+            return releaseList.Task;
+        });
+
         // Hold the recovery response until the test can observe readiness.
         var recoveryListStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseRecoveryList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -423,13 +432,26 @@ public sealed class LeaseInventoryObserverTests
 
         try
         {
-            broker.PushNotification(broker.LastSubscriptionId, "lease://acme/renderers/a");
+            var subscriptionId = broker.LastSubscriptionId;
+            broker.PushNotification(subscriptionId, "lease://acme/renderers/a");
+            await listStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var overflowDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+            // The observer keeps emptying its buffer, so push until one notification finds it full.
+            while (observer.IsReady)
+            {
+                overflowDeadline.Token.ThrowIfCancellationRequested();
+                broker.PushNotification(subscriptionId, "lease://acme/renderers/a");
+            }
+
+            releaseList.SetResult();
             await recoveryListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             readyDuringRecovery = observer.IsReady;
         }
         finally
         {
-            releaseRecoveryList.SetResult();
+            releaseList.TrySetResult();
+            releaseRecoveryList.TrySetResult();
         }
 
 

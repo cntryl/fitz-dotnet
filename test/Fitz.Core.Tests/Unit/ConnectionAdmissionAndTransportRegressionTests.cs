@@ -31,6 +31,29 @@ public sealed class ConnectionAdmissionAndTransportRegressionTests
     }
 
     [Fact]
+    public async Task ShouldNotReportBlockedLaneGivenWaiterGaveUpWhenSlotIsFreeAgain()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var gate = new RequestGate(maxConcurrency: 1, maxQueueSize: 2, time: time);
+        var active = await gate.AcquireAsync(RequestLane.Ordinary, CancellationToken.None);
+        using var cancellation = new CancellationTokenSource();
+        var waiting = gate.AcquireAsync(RequestLane.Ordinary, cancellation.Token).AsTask();
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        time.Advance(TimeSpan.FromMinutes(1));
+        var whileFull = gate.BlockedFor(RequestLane.Ordinary);
+
+        // Act
+        active.Dispose();
+        time.Advance(TimeSpan.FromHours(1));
+
+        // Assert
+        Assert.Equal(TimeSpan.FromMinutes(1), whileFull);
+        Assert.Equal(TimeSpan.Zero, gate.BlockedFor(RequestLane.Ordinary));
+    }
+
+    [Fact]
     public async Task ShouldGrantPriorityFirstGivenOneSlotWhenBothLanesHaveWaiters()
     {
         // Arrange

@@ -134,7 +134,7 @@ public sealed class FitzClient : IFitzClient
                     throw new TimeoutException(TimedOut, cancellation);
                 }
 
-                backoff = Min(TimeSpan.FromMilliseconds(backoff.TotalMilliseconds * 2), maxBackoff);
+                backoff = CapBackoff(TimeSpan.FromMilliseconds(backoff.TotalMilliseconds * 2), maxBackoff);
             }
         }
 
@@ -149,7 +149,10 @@ public sealed class FitzClient : IFitzClient
         lock (_lifecycleGate)
         {
             if (_shutdown is { } existing)
+            {
+                _connection.ReleaseCloseFromAttempt();
                 return existing.WaitAsync(ct);
+            }
 
             start = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
             shutdown = start.Task.Unwrap();
@@ -234,9 +237,11 @@ public sealed class FitzClient : IFitzClient
     static bool IsStartupReadinessFailure(ConnectionState state) => state is not ConnectionState.Closed;
 
     static bool IsTransientStartupFailure(Exception exception) => exception is
-        ConnectionException or TimeoutException or IOException or SocketException or WebSocketException;
+        ConnectionException or RequestTimeoutException or TimeoutException or IOException or SocketException or WebSocketException;
 
-    static TimeSpan Min(TimeSpan left, TimeSpan right) => left <= right ? left : right;
+    // An infinite cap means no cap, as it does for retry and reconnect.
+    static TimeSpan CapBackoff(TimeSpan backoff, TimeSpan maximum) =>
+        maximum == System.Threading.Timeout.InfiniteTimeSpan || backoff <= maximum ? backoff : maximum;
 
     static TimeSpan ResolveDelay(TimeSpan? value, TimeSpan fallback, bool allowZero = false)
     {
