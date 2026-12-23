@@ -25,7 +25,10 @@ public abstract class SubscriptionHandle : IAsyncDisposable
     /// Initializes the handle.
     /// </summary>
     /// <param name="pattern">Route or pattern this subscription was registered with.</param>
-    /// <param name="unsubscribe">Callback that withdraws the registration from the broker.</param>
+    /// <param name="unsubscribe">
+    /// Callback that withdraws the registration from the broker. If it fails during disposal it
+    /// is called once more with an already canceled token, to end the registration locally.
+    /// </param>
     /// <param name="completion">
     /// Externally owned completion signal, or <see langword="null"/> to have the handle own one.
     /// </param>
@@ -95,7 +98,8 @@ public abstract class SubscriptionHandle : IAsyncDisposable
     /// <returns>A task that completes once cleanup finishes.</returns>
     /// <remarks>
     /// Waits for an in-progress <see cref="UnsubscribeAsync"/> to finish first. Calls that are
-    /// still queued, or that start afterwards, return without contacting the broker.
+    /// still queued, or that start afterwards, return without contacting the broker. The
+    /// registration always ends locally, so a reconnect never restores a disposed handle.
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
@@ -115,7 +119,22 @@ public abstract class SubscriptionHandle : IAsyncDisposable
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
             // Best-effort cleanup must not replace an exception leaving an await-using scope.
+            await AbandonAsync().ConfigureAwait(false);
         }
+    }
+
+    // Nobody can retry after disposal, so the owner must end the registration without the broker.
+    async ValueTask AbandonAsync()
+    {
+        try
+        {
+            await _unsubscribe(new CancellationToken(canceled: true)).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+
+        _ownedCompletion?.TrySetResult();
     }
 
     // Callers hold the gate, or have drained it during disposal.
@@ -149,7 +168,10 @@ public abstract class SubscriptionHandle<T> : SubscriptionHandle, IAsyncEnumerab
     /// </summary>
     /// <param name="pattern">Route or pattern this subscription was registered with.</param>
     /// <param name="notifications">Bounded source of notifications for this subscription.</param>
-    /// <param name="unsubscribe">Callback that withdraws the registration from the broker.</param>
+    /// <param name="unsubscribe">
+    /// Callback that withdraws the registration from the broker. If it fails during disposal it
+    /// is called once more with an already canceled token, to end the registration locally.
+    /// </param>
     /// <param name="completion">
     /// Externally owned completion signal, or <see langword="null"/> to have the handle own one.
     /// </param>

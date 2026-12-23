@@ -195,6 +195,11 @@ registrations or revise your subscription strategy before retrying. See the
 `subscription.Completion` completes when the subscription ends, and faults with the reason if
 it ended abnormally. Await it if you need to observe that.
 
+Disposing a handle always ends it: a reconnect never restores it, even if it was disposed while
+the client was offline. Disposal waits at most five seconds for the broker. If the broker does
+not end the subscription, the SDK resets the connection so that nothing is left behind. An
+explicit `UnsubscribeAsync` that fails leaves the handle subscribed, so you can retry it.
+
 ## Reconnect
 
 Reconnection is automatic and configured with `ReconnectOptions`. Active subscriptions and RPC
