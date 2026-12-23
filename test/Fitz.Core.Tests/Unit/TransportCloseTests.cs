@@ -82,14 +82,13 @@ public sealed class TransportCloseTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var time = new ManualTimeProvider();
 
-        // The peer never reads, and no socket buffers this much, so the write cannot finish.
-        var frame = new byte[64 * 1024 * 1024];
-        var transport = new TcpTransport(
+        var frame = new byte[StalledWrite.FrameSize];
+        await using var transport = new TcpTransport(
             new Uri($"tcp://127.0.0.1:{port}"), Timeout.InfiniteTimeSpan, frame.Length, null, time);
         var accepted = listener.AcceptTcpClientAsync();
         await transport.ConnectAsync();
         using var server = await accepted;
-        var stalled = transport.SendAsync(frame);
+        var stalled = await StalledWrite.StartAsync(() => transport.SendAsync(frame));
         var queued = transport.SendAsync("queued"u8.ToArray());
         var last = transport.SendAsync("last"u8.ToArray());
 

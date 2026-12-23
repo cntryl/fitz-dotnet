@@ -68,15 +68,18 @@ public sealed class TrackedTransportTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
 
-        // The peer never reads, and no socket buffers this much, so the write cannot finish.
-        var frame = new byte[64 * 1024 * 1024];
+        var frame = new byte[StalledWrite.FrameSize];
         await using var transport = new TcpTransport(ListenerUrl(listener), Timeout.InfiniteTimeSpan, frame.Length);
         var accepted = listener.AcceptTcpClientAsync();
         await transport.ConnectAsync();
         using var server = await accepted;
         using var session = new CancellationTokenSource();
         var observer = new RecordingWriteObserver();
-        var partial = ((ITrackedTransport)transport).SendAsync(frame, observer, session.Token, CancellationToken.None);
+        var partial = await StalledWrite.StartAsync(() =>
+        {
+            observer = new RecordingWriteObserver();
+            return ((ITrackedTransport)transport).SendAsync(frame, observer, session.Token, CancellationToken.None);
+        });
 
         // Act
         await session.CancelAsync();
