@@ -97,7 +97,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
                 _started = true;
                 StartRefreshLoop();
             }
-            _reconciliationLoopTask = Task.Run(() => ReconciliationLoopAsync(_lifetime), CancellationToken.None);
+            _reconciliationLoopTask = BackgroundLoop.Run(() => ReconciliationLoopAsync(_lifetime));
         }
         catch
         {
@@ -129,22 +129,13 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         }
     }
 
-    // Callers hold _gate. A running loop picks up new work itself.
+    // Callers hold _gate. A running loop picks up new work itself. A reconnect listener runs in a
+    // context that lets its requests bypass the wait for a committed session, which the loop must
+    // not inherit.
     void StartRefreshLoop()
     {
         if (_started && _refreshTask is null && HasWork)
-            _refreshTask = RunDetached(RefreshLoopAsync);
-    }
-
-    // A reconnect listener runs in a context that lets its requests bypass the wait for a committed
-    // session. Work that outlives the listener must not inherit that.
-    static Task RunDetached(Func<Task> work)
-    {
-        if (ExecutionContext.IsFlowSuppressed())
-            return Task.Run(work, CancellationToken.None);
-
-        using var flow = ExecutionContext.SuppressFlow();
-        return Task.Run(work, CancellationToken.None);
+            _refreshTask = BackgroundLoop.Run(RefreshLoopAsync);
     }
 
     // Refreshes until no work is left. Pausing after a failure, or after changes outpaced a whole
@@ -247,7 +238,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
         var consumerLoopCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime);
         _consumerLoopCts = consumerLoopCts;
-        _consumerLoopTask = Task.Run(() => ConsumeNotificationsAsync(subscription, consumerLoopCts.Token), CancellationToken.None);
+        _consumerLoopTask = BackgroundLoop.Run(() => ConsumeNotificationsAsync(subscription, consumerLoopCts.Token));
     }
 
     // Callers hold _refreshGate. A notification that crosses a pass is not covered by its result, so

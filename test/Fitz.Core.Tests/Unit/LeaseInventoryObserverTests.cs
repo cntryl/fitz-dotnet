@@ -409,16 +409,14 @@ public sealed class LeaseInventoryObserverTests
         var readyBeforeOverflow = observer.IsReady;
         broker.QueueSubscribeFailure(new InvalidOperationException("transient subscribe failure"));
 
-        // Hold the observer's reader in one LIST while its buffer fills and overflows. It repeats
-        // the LIST once, because more changes arrived meanwhile.
-        var readerBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseReader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Hold a LIST open so the overflow arrives while a refresh is running. Its result is discarded.
+        var listStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         broker.QueueListPage(new[] { MakeItem("lease://acme/renderers/a") }, before: () =>
         {
-            readerBusy.SetResult();
-            return releaseReader.Task;
+            listStarted.SetResult();
+            return releaseList.Task;
         });
-        broker.QueueListPage(new[] { MakeItem("lease://acme/renderers/a") });
 
         // Hold the recovery response until the test can observe readiness.
         var recoveryListStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -436,17 +434,24 @@ public sealed class LeaseInventoryObserverTests
         {
             var subscriptionId = broker.LastSubscriptionId;
             broker.PushNotification(subscriptionId, "lease://acme/renderers/a");
-            await readerBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            broker.PushNotification(subscriptionId, "lease://acme/renderers/a");
-            broker.PushNotification(subscriptionId, "lease://acme/renderers/a");
-            releaseReader.SetResult();
+            await listStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var overflowDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+            // The observer keeps emptying its buffer, so push until one notification finds it full.
+            while (observer.IsReady)
+            {
+                overflowDeadline.Token.ThrowIfCancellationRequested();
+                broker.PushNotification(subscriptionId, "lease://acme/renderers/a");
+            }
+
+            releaseList.SetResult();
             await recoveryListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             readyDuringRecovery = observer.IsReady;
         }
         finally
         {
-            releaseReader.TrySetResult();
-            releaseRecoveryList.SetResult();
+            releaseList.TrySetResult();
+            releaseRecoveryList.TrySetResult();
         }
 
 
