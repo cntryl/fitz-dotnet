@@ -96,11 +96,13 @@ sealed class RpcWorkerHost : IDisposable
         var worker = new LocalWorker(handler, maxConcurrency);
         await AddAsync(pattern, worker, ct).ConfigureAwait(false);
         SubscriptionSession? session = null;
+        var sent = false;
 
         try
         {
             session = await ReadySessionAsync(ct).ConfigureAwait(false);
-            await SubscribeWireAsync(pattern, maxConcurrency, session.Value, ct).ConfigureAwait(false);
+            sent = session.Value.Connection is null;
+            await SubscribeWireAsync(pattern, maxConcurrency, session.Value with { OnSending = () => sent = true }, ct).ConfigureAwait(false);
             lock (_sync)
             {
                 ObjectDisposedException.ThrowIf(_disposed, _owner);
@@ -118,7 +120,7 @@ sealed class RpcWorkerHost : IDisposable
             {
                 RemoveLocked(pattern);
 
-                if (session is { } used && MayBeRegistered(error))
+                if (session is { } used && sent && MayBeRegistered(error))
                     StartWithdrawalLocked(pattern, used);
             }
             throw;
@@ -175,16 +177,10 @@ sealed class RpcWorkerHost : IDisposable
     // confirm, so calls cannot keep arriving for a worker that is gone.
     async Task WithdrawAsync(string pattern, SubscriptionSession session)
     {
-        using var budget = new CancellationTokenSource(WithdrawalBudget, _time);
-
         try
         {
-            if (session.IsCurrent)
-                await UnsubscribeWireAsync(pattern, session, budget.Token).ConfigureAwait(false);
-        }
-        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-        {
-            session.Connection?.InvalidateSubscriptionSession(error, session.Closed);
+            await session.WithdrawAsync(
+                (current, ct) => UnsubscribeWireAsync(pattern, current, ct), WithdrawalBudget, _time, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {

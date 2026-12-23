@@ -26,6 +26,8 @@ delegate Task UnsubscribeWire(string pattern, ulong subscriptionId, Subscription
 /// <param name="OnSending">Runs just before a request is written to <paramref name="Connection"/>.</param>
 readonly record struct SubscriptionSession(FitzConnection? Connection, CancellationToken Closed, Action? OnSending = null)
 {
+    static readonly TimeSpan WithdrawalRetryDelay = TimeSpan.FromMilliseconds(250);
+
     internal bool IsCurrent => Connection?.IsRequestSessionCurrent(Closed) ?? true;
 
     internal ValueTask<ReadOnlyMemory<byte>> RequestAsync(
@@ -37,6 +39,46 @@ readonly record struct SubscriptionSession(FitzConnection? Connection, Cancellat
         Connection is { } connection
             ? connection.RequestOnSessionAsync(messageType, payload, Closed, ct, OnSending)
             : request(messageType, payload, ct);
+
+    /// <summary>
+    /// Withdraws something the broker still holds and nobody uses any more. Ends the session if the
+    /// broker does not confirm. A request that could not even be sent is tried again instead: the
+    /// connection is only busy, and everyone else who shares it still needs it.
+    /// </summary>
+    /// <param name="request">Sends the withdrawal on the session it receives.</param>
+    /// <param name="budget">How long one attempt may take.</param>
+    /// <param name="time">Clock for the budget and the time between attempts.</param>
+    /// <param name="closing">Ends the attempts when the client closes.</param>
+    /// <returns>A task that completes once nothing is left to withdraw.</returns>
+    internal async Task WithdrawAsync(
+        Func<SubscriptionSession, CancellationToken, Task> request,
+        TimeSpan budget,
+        TimeProvider time,
+        CancellationToken closing
+    )
+    {
+        while (IsCurrent && !closing.IsCancellationRequested)
+        {
+            var sent = Connection is null;
+
+            try
+            {
+                using var attempt = new CancellationTokenSource(budget, time);
+                await request(this with { OnSending = () => sent = true }, attempt.Token).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+            {
+                if (sent)
+                {
+                    Connection?.InvalidateSubscriptionSession(error, Closed);
+                    return;
+                }
+            }
+
+            await Task.Delay(WithdrawalRetryDelay, time, closing).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
 }
 
 /// <summary>Decodes one NOTIFY frame for a domain.</summary>
@@ -87,6 +129,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
     // The token SubscriptionHandle passes when it was disposed but could not unsubscribe.
     static readonly CancellationToken Abandoned = new(canceled: true);
+
+    static readonly TimeSpan WithdrawalBudget = TimeSpan.FromSeconds(5);
 
     readonly object _owner;
     readonly string _domain;
@@ -512,22 +556,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             throw new ConnectionException("The subscription response belongs to an ended session.");
     }
 
-    async Task WithdrawAbandonedAsync(string pattern, ulong id, SubscriptionSession session)
-    {
-        if (!session.IsCurrent)
-            return;
-
-        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5), _time);
-
-        try
-        {
-            await _unsubscribe(pattern, id, session, cleanup.Token).ConfigureAwait(false);
-        }
-        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-        {
-            session.Connection?.InvalidateSubscriptionSession(error, session.Closed);
-        }
-    }
+    Task WithdrawAbandonedAsync(string pattern, ulong id, SubscriptionSession session) =>
+        session.WithdrawAsync((current, ct) => _unsubscribe(pattern, id, current, ct), WithdrawalBudget, _time, _closingToken);
 
     /// <summary>
     /// Runs a broker request that drops every subscription at once, then ends every local handle.
