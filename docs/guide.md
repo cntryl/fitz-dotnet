@@ -435,7 +435,9 @@ A response is a stream: send as many frames as you like, and mark the last with 
 If the handler finishes without marking one, the SDK ends the call with an error: `RpcTimeout`
 (6007) when the call's budget or `AsyncHandlerOptions.Timeout` ran out, `RpcBackendError` (6006)
 otherwise. A call the broker cancelled needs no final frame.
-Worker registrations are restored across reconnects.
+Worker registrations are restored across reconnects until they are unregistered or disposed.
+Disposal always ends the registration, even while the broker cannot be reached. A failed
+`UnregisterAsync` leaves the worker registered and can be repeated.
 
 ### Lease — distributed mutual exclusion
 

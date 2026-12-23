@@ -87,7 +87,8 @@ sealed class RpcWorkerHost : IDisposable
     )
     {
         ct.ThrowIfCancellationRequested();
-        await AddAsync(pattern, new LocalWorker(handler, maxConcurrency), ct).ConfigureAwait(false);
+        var worker = new LocalWorker(handler, maxConcurrency);
+        await AddAsync(pattern, worker, ct).ConfigureAwait(false);
         SubscriptionSession? session = null;
 
         try
@@ -101,6 +102,8 @@ sealed class RpcWorkerHost : IDisposable
 
                 if (!session.Value.IsCurrent)
                     throw new ConnectionException("The worker registration belongs to an ended session.");
+
+                worker.Session = session;
             }
         }
         catch (Exception error)
@@ -115,7 +118,11 @@ sealed class RpcWorkerHost : IDisposable
             throw;
         }
 
-        return new RpcWorkerRegistration(pattern, token => new ValueTask(UnregisterAsync(pattern, token)), _time);
+        return new RpcWorkerRegistration(
+            pattern,
+            token => UnregisterAsync(pattern, token),
+            token => ReleaseAsync(pattern, worker, token),
+            _time);
     }
 
     // Claims the pattern. An earlier registration still being withdrawn goes first, because its
@@ -619,38 +626,59 @@ sealed class RpcWorkerHost : IDisposable
     {
         _workers.Remove(pattern);
         NotifyAvailabilityLocked();
+
+        if (_workers.Count == 0)
+        {
+            _reconnectRegistration?.Dispose();
+            _reconnectRegistration = null;
+        }
     }
 
-    async Task UnregisterAsync(string pattern, CancellationToken ct)
+    // Keeps the worker until the broker confirms, so a failed attempt can be repeated.
+    async ValueTask UnregisterAsync(string pattern, CancellationToken ct)
     {
         var session = await ReadySessionAsync(ct).ConfigureAwait(false);
         await UnsubscribeWireAsync(pattern, session, ct).ConfigureAwait(false);
         lock (_sync)
-        {
             RemoveLocked(pattern);
+    }
 
-            if (_workers.Count == 0)
+    // Always drops the worker, so a reconnect cannot bring it back. If the broker did not confirm,
+    // the registration is withdrawn in the background.
+    async ValueTask ReleaseAsync(string pattern, LocalWorker worker, CancellationToken ct)
+    {
+        try
+        {
+            await UnregisterAsync(pattern, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            lock (_sync)
             {
-                _reconnectRegistration?.Dispose();
-                _reconnectRegistration = null;
+                RemoveLocked(pattern);
+
+                if (worker.Session is { } session)
+                    StartWithdrawalLocked(pattern, session);
             }
         }
     }
 
+    // Registers every confirmed worker on the new session. A registration still in progress is not
+    // restored: it waits for the new session or fails.
     async ValueTask ResubscribeAsync(CancellationToken ct)
     {
-        (string Pattern, uint MaxConcurrency)[] snapshot;
+        (string Pattern, LocalWorker Worker)[] snapshot;
         lock (_sync)
-            snapshot = [.. _workers.Select(static entry => (entry.Key, entry.Value.MaxConcurrency))];
+            snapshot = [.. _workers.Where(static entry => entry.Value.Session is not null).Select(static entry => (entry.Key, entry.Value))];
 
         var session = CurrentSession();
         var restored = new List<string>(snapshot.Length);
 
         try
         {
-            foreach (var (pattern, maxConcurrency) in snapshot)
+            foreach (var (pattern, worker) in snapshot)
             {
-                await SubscribeWireAsync(pattern, maxConcurrency, session, ct).ConfigureAwait(false);
+                await SubscribeWireAsync(pattern, worker.MaxConcurrency, session, ct).ConfigureAwait(false);
                 restored.Add(pattern);
             }
         }
@@ -670,6 +698,22 @@ sealed class RpcWorkerHost : IDisposable
 
             throw;
         }
+
+        List<string> left = [];
+        lock (_sync)
+        {
+            foreach (var (pattern, worker) in snapshot)
+            {
+                if (_workers.TryGetValue(pattern, out var current) && ReferenceEquals(current, worker))
+                    worker.Session = session;
+                else
+                    left.Add(pattern);
+            }
+        }
+
+        // These workers were dropped while REGISTER was in flight.
+        foreach (var pattern in left)
+            await UnsubscribeWireAsync(pattern, session, ct).ConfigureAwait(false);
     }
 
     Task SubscribeWireAsync(string pattern, uint maxConcurrency, SubscriptionSession session, CancellationToken ct) =>
@@ -783,6 +827,9 @@ sealed class RpcWorkerHost : IDisposable
         internal uint MaxConcurrency { get; } = maxConcurrency;
 
         internal SemaphoreSlim Gate { get; } = new(checked((int)maxConcurrency), checked((int)maxConcurrency));
+
+        /// <summary>The session that holds the broker's registration, once the broker confirmed it.</summary>
+        internal SubscriptionSession? Session { get; set; }
     }
 
     /// <summary>A received request waiting for the dispatcher; <see cref="Request"/> is cleared once claimed or discarded.</summary>
