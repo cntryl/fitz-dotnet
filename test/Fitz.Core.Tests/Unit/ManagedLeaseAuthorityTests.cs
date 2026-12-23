@@ -14,12 +14,12 @@ public sealed class ManagedLeaseAuthorityTests
         LeaseAuthority? observed = null;
 
         // Act
-        await using var leaseClient = new LeaseClient((messageType, _, _) =>
+        await using var leaseClient = new LeaseClient((messageType, _, _) => Task.FromResult(messageType switch
         {
-            return Task.FromResult(messageType == MessageTypes.LeaseAcquire
-                ? AcquireResponse(responseType, 77)
-                : SuccessResponse());
-        });
+            MessageTypes.LeaseAcquire => AcquireResponse(responseType, 77),
+            MessageTypes.LeaseRenew => RenewResponse(77),
+            _ => SuccessResponse(),
+        }));
 
 
         // Assert
@@ -240,6 +240,14 @@ public sealed class ManagedLeaseAuthorityTests
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(0);
         writer.WriteU8(responseType);
+        writer.WriteU64(token);
+        return writer.Build();
+    }
+
+    static byte[] RenewResponse(ulong token)
+    {
+        using var writer = new BinaryBufferWriter();
+        writer.WriteU8(0);
         writer.WriteU64(token);
         return writer.Build();
     }

@@ -153,6 +153,8 @@ public sealed class LeaseAcquisitionOwnershipTests
     /// </summary>
     sealed class OwnerScopedBroker(TimeProvider time)
     {
+        const uint NotHeld = 5054;
+
         readonly Lock _gate = new();
         readonly Dictionary<string, Holder> _holders = [with(StringComparer.Ordinal)];
         readonly Queue<Waiter> _waiters = new();
@@ -249,8 +251,6 @@ public sealed class LeaseAcquisitionOwnershipTests
             _holders[route] = new Holder(owner, ++_lastToken, time.GetUtcNow() + ttl);
             return _lastToken;
         }
-
-        const uint NotHeld = 5054;
 
         static byte[] Granted(byte responseType, ulong token) => ScriptedBroker.Bytes(writer =>
         {
