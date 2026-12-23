@@ -218,7 +218,8 @@ public sealed class LeaseInventoryObserverConvergenceTests
                     }));
                 case MessageTypes.LeaseList:
                     var answer = Inventory(Held);
-                    AfterSnapshot?.Invoke(Interlocked.Increment(ref _lists));
+                    var list = Interlocked.Increment(ref _lists);
+                    AfterSnapshot?.Invoke(list);
                     return ValueTask.FromResult<ReadOnlyMemory<byte>>(answer);
                 default:
                     return ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 0 });
