@@ -88,7 +88,7 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
         {
             pending = new TcpClient { NoDelay = true };
             await pending.ConnectAsync(_uri.Host, _uri.Port, deadline.Token).ConfigureAwait(false);
-            ConfigureKeepAlive(pending.Client);
+            ConfigureKeepAlive(pending.Client, _heartbeat);
 
             var stream = pending.GetStream();
             var previousClient = Interlocked.Exchange(ref _client, pending);
@@ -346,25 +346,28 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
         return stream;
     }
 
-    void ConfigureKeepAlive(Socket socket)
+    internal static void ConfigureKeepAlive(Socket socket, HeartbeatOptions heartbeat)
     {
-        if (!_heartbeat.Enabled)
+        if (!heartbeat.Enabled)
         {
             return;
         }
 
         socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-        var interval = _heartbeat.Interval ?? TimeSpan.FromSeconds(10);
-        var timeout = _heartbeat.Timeout ?? TimeSpan.FromSeconds(30);
+        var keepAlive = TcpKeepAlive.From(heartbeat);
 
         try
         {
-            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime,
-                Math.Max(1, checked((int)Math.Ceiling(interval.TotalSeconds))));
-            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval,
-                Math.Max(1, checked((int)Math.Ceiling(interval.TotalSeconds))));
-            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount,
-                Math.Max(1, checked((int)Math.Ceiling(timeout.TotalSeconds / interval.TotalSeconds))));
+            if (keepAlive.IntervalSeconds is { } interval)
+            {
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, interval);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, interval);
+            }
+
+            if (keepAlive.RetryCount is { } retries)
+            {
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, retries);
+            }
         }
         catch (PlatformNotSupportedException)
         {
