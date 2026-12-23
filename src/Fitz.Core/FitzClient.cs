@@ -149,7 +149,10 @@ public sealed class FitzClient : IFitzClient
         lock (_lifecycleGate)
         {
             if (_shutdown is { } existing)
+            {
+                _connection.ReleaseCloseFromAttempt();
                 return existing.WaitAsync(ct);
+            }
 
             start = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
             shutdown = start.Task.Unwrap();

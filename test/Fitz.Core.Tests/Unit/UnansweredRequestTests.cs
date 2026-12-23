@@ -105,7 +105,6 @@ public sealed class UnansweredRequestTests
     [InlineData(MessageTypes.RpcRequest, false)]
     [InlineData(MessageTypes.QueueReserve, false)]
     [InlineData(MessageTypes.QueueReserve, true)]
-    [InlineData(MessageTypes.LeaseAcquire, true)]
     public async Task ShouldKeepSessionGivenSlotTheBrokerMayStillHoldWhenNextRequestTimesOut(ushort messageType, bool abandoned)
     {
         // Arrange

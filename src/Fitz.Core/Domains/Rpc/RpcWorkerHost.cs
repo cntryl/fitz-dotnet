@@ -100,12 +100,25 @@ sealed class RpcWorkerHost : IDisposable
         await AddAsync(pattern, worker, ct).ConfigureAwait(false);
         SubscriptionSession? session = null;
         var sent = false;
+        var abandoned = false;
+
+        // A caller that gives up does not wait for the send, so the write can still start afterwards.
+        void OnSending()
+        {
+            lock (_sync)
+            {
+                sent = true;
+
+                if (abandoned && session is { } used && !_workers.ContainsKey(pattern))
+                    StartWithdrawalLocked(pattern, used);
+            }
+        }
 
         try
         {
             session = await ReadySessionAsync(ct).ConfigureAwait(false);
             sent = session.Value.Connection is null;
-            await SubscribeWireAsync(pattern, maxConcurrency, session.Value with { OnSending = () => sent = true }, ct).ConfigureAwait(false);
+            await SubscribeWireAsync(pattern, maxConcurrency, session.Value with { OnSending = OnSending }, ct).ConfigureAwait(false);
             lock (_sync)
             {
                 ObjectDisposedException.ThrowIf(_disposed, _owner);
@@ -122,6 +135,7 @@ sealed class RpcWorkerHost : IDisposable
             lock (_sync)
             {
                 RemoveLocked(pattern);
+                abandoned = true;
 
                 if (session is { } used && sent && MayBeRegistered(error))
                     StartWithdrawalLocked(pattern, used);
@@ -159,7 +173,7 @@ sealed class RpcWorkerHost : IDisposable
                 }
             }
 
-            await withdrawal.WaitAsync(ct).ConfigureAwait(false);
+            await (_connection?.WaitForWithdrawalAsync(withdrawal, ct) ?? withdrawal.WaitAsync(ct)).ConfigureAwait(false);
         }
     }
 

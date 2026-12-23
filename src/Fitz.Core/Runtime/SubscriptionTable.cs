@@ -346,6 +346,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             PatternSubscription? group = null;
             TaskCompletionSource<Exception?>? activation = null;
             Task? wait = null;
+            Task? withdrawal = null;
             var start = false;
 
             lock (_gate)
@@ -373,7 +374,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
                     if (group.SubscriptionId.HasValue && group.Change is { } removing)
                     {
-                        wait = removing.Task;
+                        withdrawal = removing.Task;
                     }
                     else
                     {
@@ -388,8 +389,10 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
             if (activation is null)
             {
-                if (wait is not null)
-                    await wait.WaitAsync(ct).ConfigureAwait(false);
+                if (withdrawal is not null && _connection is not null)
+                    await _connection.WaitForWithdrawalAsync(withdrawal, ct).ConfigureAwait(false);
+                else if ((wait ?? withdrawal) is { } pending)
+                    await pending.WaitAsync(ct).ConfigureAwait(false);
 
                 continue;
             }

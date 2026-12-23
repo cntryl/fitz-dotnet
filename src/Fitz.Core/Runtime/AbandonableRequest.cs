@@ -30,7 +30,6 @@ sealed class AbandonableRequest
     readonly TaskCompletionSource<SessionResponse> _reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
     CancellationTokenSource? _lifetime;
     ITimer? _deadline;
-    bool _deadlineStarted;
     bool _sent;
     bool _settled;
     bool _abandoned;
@@ -77,13 +76,13 @@ sealed class AbandonableRequest
         _lifetime = lifetime;
         _deadline = deadline;
 
-        // On a ready session the deadline also covers the wait for a request slot. Otherwise the
-        // connection bounds the wait for a session, and the deadline starts once that is over.
-        if (_connection.State == ConnectionState.Authenticated)
-            StartDeadline();
-
         try
         {
+            // The connection limits the wait for a session. The deadline starts once that is over, so it
+            // also covers the wait for a request slot.
+            await _connection.WaitForRequestReadyAsync(priority: false, lifetime.Token).ConfigureAwait(false);
+            StartDeadline();
+
             // This object keeps both limits, so the connection must not end the request itself.
             var response = await _connection.RequestInSessionAsync(
                 _messageType, payload.Request, TimeSpan.MaxValue, lifetime.Token).ConfigureAwait(false);
@@ -114,17 +113,13 @@ sealed class AbandonableRequest
                 throw new OperationCanceledException("The request was abandoned before it was sent.");
 
             _sent = true;
-            StartDeadline();
         }
     }
 
     void StartDeadline()
     {
-        if (_deadlineStarted || _connection.Timeout == Timeout.InfiniteTimeSpan)
-            return;
-
-        _deadlineStarted = true;
-        _deadline?.Change(ResponseTime(), Timeout.InfiniteTimeSpan);
+        if (_connection.Timeout != Timeout.InfiniteTimeSpan)
+            _deadline?.Change(ResponseTime(), Timeout.InfiniteTimeSpan);
     }
 
     void Cancel(CancellationToken ct)

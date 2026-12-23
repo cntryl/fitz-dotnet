@@ -206,7 +206,9 @@ it ended abnormally. Await it if you need to observe that.
 
 Disposing a handle always ends it: a reconnect never restores it, even if it was disposed while
 the client was offline. Disposal waits at most five seconds for the broker. If the broker does
-not end the subscription, the SDK resets the connection so that nothing is left behind. An
+not end the subscription, the SDK resets the connection so that nothing is left behind. If the
+connection is too busy to send the request, or is still being restored, the SDK keeps trying in the
+background instead, and subscribing to the same pattern again waits until it has succeeded. An
 explicit `UnsubscribeAsync` that fails leaves the handle subscribed, so you can retry it.
 
 If `Notice.UnsubscribeAllAsync` is canceled or times out after its request was sent, the broker

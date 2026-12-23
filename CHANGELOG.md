@@ -16,9 +16,9 @@
 - A connection that closes before HELLO fails with `ConnectionException` instead of
   `AuthenticationException`, and the client can connect again. `TokenProvider` is called before the
   transport opens. (#124)
-- RPC calls and one-way sends report a socket that breaks during the send as `ConnectionException`,
-  as requests already did. They used to throw the socket's own `IOException`, `SocketException` or
-  `WebSocketException`, which is now the inner exception. (#140)
+- RPC calls and one-way sends report a transport that fails during the send as `ConnectionException`,
+  as requests already did. They used to throw the transport's own exception, such as `IOException`,
+  `SocketException` or `WebSocketException`, which is now the inner exception. (#140)
 - `KvDirectoryQuery.WithPrefix` matches whole key parts: a prefix of `acme` no longer returns rows of
   `acme2`. A cursor from an earlier version that stopped on such a row is rejected as
   `InvalidCursor`. (#127)
@@ -80,7 +80,8 @@ RPC
 
 - A worker handler that runs out of time, or returns without a final frame, fails the call with
   `RpcTimeout` or `RpcBackendError` instead of leaving the caller waiting. A handler that fails
-  because a call it made timed out reports `RpcTimeout` too. When a call's own `timeout` ends, the
+  because a call it made ended with `RpcTimeout`, or after its own call ran out of time, reports
+  `RpcTimeout` too. When a call's own `timeout` ends, the
   caller can now get that `RpcException` instead of an `OperationCanceledException`. (#122)
 - RPC handlers are limited by each worker's `MaxConcurrency` by default, not by the processor count.
   Set `AsyncHandlerOptions.MaxConcurrency` to keep a limit per client. (#144)
@@ -92,7 +93,10 @@ Subscriptions and workers
 - Disposing a subscription or an RPC worker registration, or a delivery failure on a subscription,
   always ends it. A reconnect no longer restores it, and a worker's pattern can be registered again.
   If the broker refuses an unsubscribe or does not confirm that a worker is gone, the client resets
-  the connection, which also ends its leases and open transactions. (#141)
+  the connection, which also ends its leases and open transactions. If the connection is too busy to
+  send the request, or is still being restored, the client keeps trying in the background instead.
+  Until then the broker keeps the subscription, and using the same pattern again waits for it, for at
+  most `Timeout`. (#141, #169)
 - `INoticeClient.UnsubscribeAllAsync` resets the connection when it is canceled or times out after
   its request was sent, so that open handles are restored instead of going silent. (#143)
 - Each subscription handle holds exactly `SubscriptionBufferCapacity` notifications; a burst could
@@ -137,11 +141,13 @@ KV, Stream and Queue
   matches no local worker gets `RpcRouteNotRegistered` instead of no reply. (#123)
 - An RPC call whose final frame arrived before the connection closed completes normally instead of
   throwing `ConnectionException`. (#142, #167)
-- A `TokenProvider` that throws `AuthenticationException` fails only that connection attempt. It used
-  to close the client for good, as if the broker had rejected the token. (#168)
-- `CloseAsync` waits, for up to `Timeout`, for a `ConnectAsync` attempt that is still running, and
-  `TokenProvider` is not called once the client is closing. A connection callback that closes the
-  client during a reconnect no longer waits for itself. (#170)
+- A `TokenProvider` that throws `AuthenticationException`, or a `ProtocolException` with a rejection
+  code, fails only that connection attempt. It used to close the client for good or end reconnection,
+  as if the broker had refused the connection. (#168)
+- `CloseAsync` waits, for up to `Timeout` (30 seconds if that is infinite), for a `ConnectAsync`
+  attempt that is still running. Once the client is closing, `TokenProvider` is not called and no
+  transport is opened. A connection callback that closes the client during a reconnect no longer
+  waits for itself. (#170)
 - Closing the client no longer faults a subscription with `AsyncHandlerOverflowException`, and
   `Completion` always completes when a subscription ends. (#146)
 - Stream gap reports are no longer lost when a restarted broker reuses subscription ids. (#154)

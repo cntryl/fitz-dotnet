@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.Net.Sockets;
-using System.Net.WebSockets;
 using System.Security.Cryptography;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
@@ -32,9 +30,10 @@ sealed class FitzConnection : IAsyncDisposable
     readonly ListenerRegistry<Action> _disconnectListeners = new();
     readonly Dictionary<string, AsyncHandlerDispatcher> _asyncHandlerDispatchers = [with(StringComparer.Ordinal)];
     readonly AsyncLocal<int> _restoreRequestDepth = new();
-    // The connect attempt or reconnect loop this code runs inside, so a callback that closes the client
-    // does not wait for itself.
+    // The connect attempt or reconnect loop this code runs inside.
     readonly AsyncLocal<CancellationTokenSource?> _insideAttempt = new();
+    // Set once a callback of the running attempt waits for the client to close.
+    readonly TaskCompletionSource _attemptWaitsForClose = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal event Action<Exception, CancellationToken>? NotificationDeliveryFailed;
     CancellationTokenSource _connectionClosedCts;
     CancellationToken _connectionClosedToken;
@@ -55,6 +54,8 @@ sealed class FitzConnection : IAsyncDisposable
     CancellationTokenSource? _reconnectCts;
     volatile bool _closeRequested;
     volatile bool _authRejected;
+    // Whether the broker answered the latest connect attempt with a refusal, so repeating it is pointless.
+    volatile bool _brokerRefusedAttempt;
     volatile bool _hasEstablishedSession;
     // Set when automatic reconnect gives up, until a session is established again. A manual attempt
     // leaves it set, because nothing retries that attempt.
@@ -184,8 +185,6 @@ sealed class FitzConnection : IAsyncDisposable
     static readonly TimeSpan DefaultReconnectMaxBackoff = TimeSpan.FromSeconds(5);
     static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
-    // The longest wait the broker accepts for a contended lease.
-    static readonly TimeSpan MaxLeaseAcquireWait = TimeSpan.FromSeconds(30);
     static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
 
     const string SessionLostWhileEstablishing = "Connection closed while establishing the session.";
@@ -204,6 +203,27 @@ sealed class FitzConnection : IAsyncDisposable
     {
         var requestLimit = (int)Math.Min(Capabilities.MaxInFlightRequests, (uint)_config.MaxInFlightRequests);
         return Math.Min(maximum, Math.Max(1, requestLimit / 4));
+    }
+
+    /// <summary>
+    /// Waits until an earlier registration of the same pattern is withdrawn, for at most
+    /// <see cref="Timeout"/>. On a busy connection the withdrawal itself has no limit.
+    /// </summary>
+    /// <param name="withdrawal">Completes once the pattern is free.</param>
+    /// <param name="ct">Ends the wait.</param>
+    /// <returns>A task that completes once the pattern is free.</returns>
+    /// <exception cref="RequestTimeoutException">The pattern was not free in time; nothing was sent.</exception>
+    internal async Task WaitForWithdrawalAsync(Task withdrawal, CancellationToken ct)
+    {
+        try
+        {
+            await withdrawal.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!withdrawal.IsCompleted)
+        {
+            throw RequestTimeoutException.BeforeSend(
+                $"The previous registration of this pattern was not withdrawn within {Timeout.TotalMilliseconds}ms");
+        }
     }
 
     internal void InvalidateSubscriptionSession(Exception cause, CancellationToken session) =>
@@ -649,7 +669,7 @@ sealed class FitzConnection : IAsyncDisposable
                 frame,
                 requestTransport,
                 admission.Slot,
-                new RequestDeadline(ResponseTimeout(extraResponseTime), admission.Waited, BrokerHold(messageType, extraResponseTime), caller),
+                new RequestDeadline(ResponseTimeout(extraResponseTime), admission.Waited, BrokerHold(extraResponseTime), caller),
                 correlationId,
                 onWriteAttempt,
                 session,
@@ -777,7 +797,8 @@ sealed class FitzConnection : IAsyncDisposable
         {
             throw new ConnectionException("The owning connection session has ended.", error);
         }
-        catch (Exception error) when (error is IOException or SocketException or WebSocketException)
+        catch (Exception error) when (error is not FitzException and not OperationCanceledException &&
+            !FitzRequestOutcome.WasNotSent(error) && ExceptionPolicy.IsRecoverable(error))
         {
             // Reported like a failed request. Part of the frame may have gone out.
             throw new ConnectionException($"Sending message type {messageType} failed: {error.Message}", error);
@@ -919,6 +940,7 @@ sealed class FitzConnection : IAsyncDisposable
     public async Task CloseAsync(CancellationToken ct = default)
     {
         _closeRequested = true;
+        ReleaseCloseFromAttempt();
         Task? connectTask;
         Task? reconnectTask;
         Task? connectionLossTask;
@@ -981,27 +1003,8 @@ sealed class FitzConnection : IAsyncDisposable
             _receiveLoop = null;
         }
 
-        if (connectTask is not null && _insideAttempt.Value != connectCts)
-        {
-            try
-            {
-                await connectTask.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
-            }
-            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-            {
-            }
-        }
-
-        if (reconnectTask is not null && _insideAttempt.Value != reconnectCts)
-        {
-            try
-            {
-                await reconnectTask.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
-            }
-            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-            {
-            }
-        }
+        await WaitForAttemptAsync(connectTask, ct).ConfigureAwait(false);
+        await WaitForAttemptAsync(reconnectTask, ct).ConfigureAwait(false);
 
         if (connectionLossTask is not null && connectionLossTask.Id != Task.CurrentId)
         {
@@ -1064,6 +1067,41 @@ sealed class FitzConnection : IAsyncDisposable
         _telemetry.LifecycleEvent("closed");
     }
 
+    /// <summary>
+    /// Lets closing go on without waiting for the running connect attempt if this is called from inside
+    /// that attempt. Its callback is about to wait for the close, so neither would end.
+    /// </summary>
+    internal void ReleaseCloseFromAttempt()
+    {
+        if (_insideAttempt.Value is not { } inside)
+            return;
+
+        lock (_gate)
+        {
+            if (inside != _connectCts && inside != _reconnectCts)
+                return;
+        }
+
+        _attemptWaitsForClose.TrySetResult();
+    }
+
+    // An attempt runs caller callbacks, which may ignore their token. Closing must end even without a
+    // request timeout.
+    async Task WaitForAttemptAsync(Task? attempt, CancellationToken ct)
+    {
+        if (attempt is null)
+            return;
+
+        try
+        {
+            var limit = Timeout == System.Threading.Timeout.InfiniteTimeSpan ? DefaultTimeout : Timeout;
+            await Task.WhenAny(attempt, _attemptWaitsForClose.Task).WaitAsync(limit, Time, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+    }
+
     /// <summary>Closes the connection and releases transport resources.</summary>
     /// <returns>A task that completes once cleanup finishes.</returns>
     public async ValueTask DisposeAsync()
@@ -1116,7 +1154,11 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    async Task WaitForRequestReadyAsync(bool priority, CancellationToken ct)
+    /// <summary>Waits until a request can be sent, for at most <see cref="Timeout"/>.</summary>
+    /// <param name="priority">Whether the request may use a wait slot kept for lease renewals.</param>
+    /// <param name="ct">Ends the wait.</param>
+    /// <returns>A task that completes once the session is ready.</returns>
+    internal async Task WaitForRequestReadyAsync(bool priority, CancellationToken ct)
     {
         if (State == ConnectionState.Authenticated ||
             (_restoreRequestDepth.Value > 0 && State == ConnectionState.Reconnecting))
@@ -1130,6 +1172,7 @@ sealed class FitzConnection : IAsyncDisposable
 
     async Task OpenAndAuthenticateAsync(bool isReconnect, CancellationToken ct)
     {
+        _brokerRefusedAttempt = false;
         ct.ThrowIfCancellationRequested();
 
         // A lost session is torn down outside the connection lock, because teardown runs caller
@@ -1148,6 +1191,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         var authentication = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         ITransport? transport = null;
+        var sessionOpened = false;
         IFitzSpan? customSpan = null;
         using var activity = FitzDiagnostics.ActivitySource.StartActivity(
             isReconnect ? "fitz.reconnect" : "fitz.connect",
@@ -1183,6 +1227,8 @@ sealed class FitzConnection : IAsyncDisposable
                 ? string.Empty
                 : await tokenProvider(ct).ConfigureAwait(false);
 
+            // Closing has already disposed the transport, and a custom one might still open.
+            ct.ThrowIfCancellationRequested();
             await transport.ConnectAsync(ct).ConfigureAwait(false);
             SetState(ConnectionState.Connected);
             Interlocked.Exchange(ref _nextCorrelationId, 0);
@@ -1222,6 +1268,7 @@ sealed class FitzConnection : IAsyncDisposable
             }
 
             RenewConnectionClosedToken();
+            sessionOpened = true;
 
             if (isReconnect)
             {
@@ -1254,9 +1301,15 @@ sealed class FitzConnection : IAsyncDisposable
             _requestGate.Close();
             _multiplexer.SetDisconnected();
 
-            // Only the broker's answer is final. A TokenProvider can fail with the same type, and may
+            // Whatever was restored on this session is gone, so nobody may keep waiting to use or clean it up.
+            if (sessionOpened)
+                SignalConnectionClosed();
+
+            // Only the broker's answer is final. A TokenProvider can fail with the same types, and may
             // well succeed on the next attempt.
-            var rejected = authentication.Task.Exception?.InnerException is AuthenticationException;
+            var answer = authentication.Task.Exception?.InnerException;
+            var rejected = answer is AuthenticationException;
+            _brokerRefusedAttempt = answer is AuthenticationException or ProtocolException { RejectionCode: not null };
 
             if (rejected)
             {
@@ -1647,7 +1700,7 @@ sealed class FitzConnection : IAsyncDisposable
                 {
                     break;
                 }
-                catch (ProtocolException error) when (error.RejectionCode is not null)
+                catch (Exception error) when (_brokerRefusedAttempt && ExceptionPolicy.IsRecoverable(error))
                 {
                     break;
                 }
@@ -1930,14 +1983,9 @@ sealed class FitzConnection : IAsyncDisposable
         extra == TimeSpan.MaxValue ? System.Threading.Timeout.InfiniteTimeSpan : ResponseTimeout(TimeSpan.Zero);
 
     // How long the broker may hold a request on purpose before it answers. A caller that asks for
-    // unlimited response time gives up only once that time has passed.
-    static TimeSpan BrokerHold(ushort messageType, TimeSpan extra)
-    {
-        if (messageType == MessageTypes.LeaseAcquire)
-            return MaxLeaseAcquireWait;
-
-        return extra == TimeSpan.MaxValue ? TimeSpan.Zero : extra;
-    }
+    // unlimited response time gives up only once that time and a whole timeout have passed, so the
+    // answer is overdue right away.
+    TimeSpan BrokerHold(TimeSpan extra) => extra == TimeSpan.MaxValue ? -ResponseTimeout(TimeSpan.Zero) : extra;
 
     RequestTimeoutException TimedOutBeforeSend(ushort messageType)
     {
