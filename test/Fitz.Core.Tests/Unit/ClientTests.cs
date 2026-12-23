@@ -310,7 +310,7 @@ public sealed class ClientTests
     }
 
     [Fact]
-    public async Task ShouldThrowAuthenticationExceptionGivenTransportCloseDuringAuthenticationWhenConnectionOperationRuns()
+    public async Task ShouldThrowConnectionExceptionGivenTransportCloseDuringAuthenticationWhenConnectionOperationRuns()
     {
         // Arrange
         await using var transport = new FakeTransport(receive: _ => new ValueTask<PooledFrame>(PooledFrame.Closed));
@@ -325,7 +325,7 @@ public sealed class ClientTests
         var act = () => client.ConnectAsync();
 
         // Assert
-        await Assert.ThrowsAsync<AuthenticationException>(act);
+        await Assert.ThrowsAsync<ConnectionException>(act);
     }
 
     [Fact]
@@ -471,7 +471,9 @@ public sealed class ClientTests
                 TransportFactory = _ =>
                 {
                     attempts++;
-                    return new FakeTransport(_ => new ValueTask<PooledFrame>(PooledFrame.Closed));
+                    var rejecting = new QueuedTransport { AutoHello = false };
+                    rejecting.QueueIncomingFrame(HandshakeFrames.Rejected(1, "token expired"));
+                    return rejecting;
                 },
             });
 
