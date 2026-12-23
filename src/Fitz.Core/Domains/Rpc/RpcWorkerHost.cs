@@ -109,7 +109,14 @@ sealed class RpcWorkerHost : IDisposable
             {
                 sent = true;
 
-                if (abandoned && session is { } used && !_workers.ContainsKey(pattern))
+                if (!abandoned || session is not { } used)
+                    return;
+
+                // The next caller may have claimed the pattern already. It then has to withdraw this
+                // registration too if it gives up.
+                if (_workers.TryGetValue(pattern, out var next))
+                    next.Inherited = used;
+                else
                     StartWithdrawalLocked(pattern, used);
             }
         }
@@ -137,8 +144,10 @@ sealed class RpcWorkerHost : IDisposable
                 RemoveLocked(pattern);
                 abandoned = true;
 
-                if (session is { } used && sent && MayBeRegistered(error))
-                    StartWithdrawalLocked(pattern, used);
+                var held = session is { } used && sent && MayBeRegistered(error) ? used : worker.Inherited;
+
+                if (held is { } registered)
+                    StartWithdrawalLocked(pattern, registered);
             }
             throw;
         }
@@ -904,6 +913,9 @@ sealed class RpcWorkerHost : IDisposable
 
         /// <summary>The session that holds the broker's registration, once the broker confirmed it.</summary>
         internal SubscriptionSession? Session { get; set; }
+
+        /// <summary>The session that may hold a registration of an earlier caller, which gave up.</summary>
+        internal SubscriptionSession? Inherited { get; set; }
     }
 
     /// <summary>A received request waiting for the dispatcher; <see cref="Request"/> is cleared once claimed or discarded.</summary>

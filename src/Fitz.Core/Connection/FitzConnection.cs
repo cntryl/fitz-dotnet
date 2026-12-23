@@ -206,13 +206,13 @@ sealed class FitzConnection : IAsyncDisposable
     }
 
     /// <summary>
-    /// Waits until an earlier registration of the same pattern is withdrawn, for at most
+    /// Waits until earlier subscriptions or registrations are withdrawn, for at most
     /// <see cref="Timeout"/>. On a busy connection the withdrawal itself has no limit.
     /// </summary>
-    /// <param name="withdrawal">Completes once the pattern is free.</param>
+    /// <param name="withdrawal">Completes once they are withdrawn.</param>
     /// <param name="ct">Ends the wait.</param>
-    /// <returns>A task that completes once the pattern is free.</returns>
-    /// <exception cref="RequestTimeoutException">The pattern was not free in time; nothing was sent.</exception>
+    /// <returns>A task that completes once they are withdrawn.</returns>
+    /// <exception cref="RequestTimeoutException">They were not withdrawn in time; nothing was sent.</exception>
     internal async Task WaitForWithdrawalAsync(Task withdrawal, CancellationToken ct)
     {
         try
@@ -222,7 +222,7 @@ sealed class FitzConnection : IAsyncDisposable
         catch (TimeoutException) when (!withdrawal.IsCompleted)
         {
             throw RequestTimeoutException.BeforeSend(
-                $"The previous registration of this pattern was not withdrawn within {Timeout.TotalMilliseconds}ms");
+                $"An earlier subscription or registration was not withdrawn within {Timeout.TotalMilliseconds}ms");
         }
     }
 
@@ -551,7 +551,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken ct = default
     ) =>
-        (await RequestInSessionCoreAsync(messageType, payload, flags, expectedSession: null, TimeSpan.Zero, onWriteAttempt: null, ct).ConfigureAwait(false)).Payload;
+        (await RequestInSessionCoreAsync(messageType, payload, flags, expectedSession: null, TimeSpan.Zero, onReady: null, onWriteAttempt: null, ct).ConfigureAwait(false)).Payload;
 
     internal ValueTask<SessionResponse> RequestInSessionAsync(
         ushort messageType,
@@ -559,7 +559,16 @@ sealed class FitzConnection : IAsyncDisposable
         TimeSpan extraResponseTime = default,
         CancellationToken ct = default
     ) =>
-        RequestInSessionCoreAsync(messageType, payload, 0, expectedSession: null, extraResponseTime, onWriteAttempt: null, ct);
+        RequestInSessionAsync(messageType, payload, extraResponseTime, onReady: null, ct);
+
+    internal ValueTask<SessionResponse> RequestInSessionAsync(
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        TimeSpan extraResponseTime,
+        Action? onReady,
+        CancellationToken ct
+    ) =>
+        RequestInSessionCoreAsync(messageType, payload, 0, expectedSession: null, extraResponseTime, onReady, onWriteAttempt: null, ct);
 
     internal async ValueTask<ReadOnlyMemory<byte>> RequestOnSessionAsync(
         ushort messageType,
@@ -568,7 +577,7 @@ sealed class FitzConnection : IAsyncDisposable
         CancellationToken ct,
         Action? onWriteAttempt = null
     ) =>
-        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, onWriteAttempt, ct).ConfigureAwait(false)).Payload;
+        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, onReady: null, onWriteAttempt, ct).ConfigureAwait(false)).Payload;
 
     ValueTask<SessionResponse> RequestInSessionCoreAsync(
         ushort messageType,
@@ -576,14 +585,15 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onReady,
         Action? onWriteAttempt,
         CancellationToken ct
     )
     {
         var caller = CurrentAttempt.Token == ct ? CurrentAttempt.Caller : ct;
         return _requestMetrics is { } metrics
-            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, caller, ct)
-            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, caller, ct);
+            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, caller, ct)
+            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, caller, ct);
     }
 
     async ValueTask<SessionResponse> MeasureRequestAsync(
@@ -593,6 +603,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onReady,
         Action? onWriteAttempt,
         CancellationToken caller,
         CancellationToken ct
@@ -602,7 +613,8 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
-            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, caller, ct).ConfigureAwait(false);
+            var response = await ExecuteRequestAsync(
+                messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, caller, ct).ConfigureAwait(false);
             metrics.CompleteResponse(messageType, started, response.Payload);
             return response;
         }
@@ -623,6 +635,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onReady,
         Action? onWriteAttempt,
         CancellationToken caller,
         CancellationToken ct
@@ -637,6 +650,7 @@ sealed class FitzConnection : IAsyncDisposable
             else
                 await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
+            onReady?.Invoke();
             admission = await AcquireRequestSlotAsync(
                 messageType, caller == ct ? SlotTimeout(extraResponseTime) : System.Threading.Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
         }
@@ -1158,7 +1172,7 @@ sealed class FitzConnection : IAsyncDisposable
     /// <param name="priority">Whether the request may use a wait slot kept for lease renewals.</param>
     /// <param name="ct">Ends the wait.</param>
     /// <returns>A task that completes once the session is ready.</returns>
-    internal async Task WaitForRequestReadyAsync(bool priority, CancellationToken ct)
+    async Task WaitForRequestReadyAsync(bool priority, CancellationToken ct)
     {
         if (State == ConnectionState.Authenticated ||
             (_restoreRequestDepth.Value > 0 && State == ConnectionState.Reconnecting))

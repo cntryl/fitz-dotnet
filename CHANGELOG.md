@@ -98,7 +98,8 @@ Subscriptions and workers
   Until then the broker keeps the subscription, and using the same pattern again waits for it, for at
   most `Timeout`. (#141, #169)
 - `INoticeClient.UnsubscribeAllAsync` resets the connection when it is canceled or times out after
-  its request was sent, so that open handles are restored instead of going silent. (#143)
+  its request was sent, so that open handles are restored instead of going silent. It waits at most
+  `Timeout` for earlier subscription changes to finish. (#143)
 - Each subscription handle holds exactly `SubscriptionBufferCapacity` notifications; a burst could
   briefly hold about twice that. A slow callback or a small `QueueCapacity` no longer faults
   subscription handles. (#147)

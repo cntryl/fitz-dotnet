@@ -389,10 +389,10 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
             if (activation is null)
             {
-                if (withdrawal is not null && _connection is not null)
-                    await _connection.WaitForWithdrawalAsync(withdrawal, ct).ConfigureAwait(false);
-                else if ((wait ?? withdrawal) is { } pending)
-                    await pending.WaitAsync(ct).ConfigureAwait(false);
+                if (withdrawal is not null)
+                    await WaitForWithdrawalAsync(withdrawal, ct).ConfigureAwait(false);
+                else if (wait is not null)
+                    await wait.WaitAsync(ct).ConfigureAwait(false);
 
                 continue;
             }
@@ -468,60 +468,66 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 group.Admission = admission;
             }
 
-            using var slot = await _wireGate.AcquireAsync(admission.Token).ConfigureAwait(false);
-            lock (_gate)
+            ulong id;
+
+            using (await _wireGate.AcquireAsync(admission.Token).ConfigureAwait(false))
             {
-                group.Admission = null;
-                EnsureActivationCurrent(group, session);
-
-                if (group.Count == 0)
+                lock (_gate)
                 {
-                    RemoveGroup(pattern, group);
-                    return;
-                }
+                    group.Admission = null;
+                    EnsureActivationCurrent(group, session);
 
-
-                _activationBuffer.Begin(pattern);
-                started = true;
-            }
-
-            var id = await _subscribe(pattern, session, _closingToken).ConfigureAwait(false);
-
-            lock (_gate)
-            {
-                EnsureActivationCurrent(group, session);
-                group.Publish(id, session.Closed);
-                var error = _activationBuffer.Take(id, out var frames);
-
-                if (group.Count > 0)
-                {
-                    _byId.Add(id, group);
-                    var handles = group.Snapshot;
-
-                    if (error is not null)
+                    if (group.Count == 0)
                     {
-                        activationDrops += frames?.Count ?? 0;
-
-                        foreach (var handle in handles)
-                            _ = handle.FailAsync(error);
-                    }
-                    else if (frames is not null)
-                    {
-                        foreach (var frame in frames)
-                            deliveryDrops += Deliver(handles, frame);
+                        RemoveGroup(pattern, group);
+                        return;
                     }
 
-
-                    activationDrops += _activationBuffer.End(pattern);
-                    FinishChange(group, change, error: null);
-                    return;
+                    _activationBuffer.Begin(pattern);
+                    started = true;
                 }
 
-                activationDrops += frames?.Count ?? 0;
-                // A reply can arrive after all callers canceled. Keep the removal in this
-                // selector's change so a new caller cannot acquire the ID being withdrawn.
+                id = await _subscribe(pattern, session, _closingToken).ConfigureAwait(false);
+
+                lock (_gate)
+                {
+                    EnsureActivationCurrent(group, session);
+                    group.Publish(id, session.Closed);
+                    var error = _activationBuffer.Take(id, out var frames);
+
+                    if (group.Count > 0)
+                    {
+                        _byId.Add(id, group);
+                        var handles = group.Snapshot;
+
+                        if (error is not null)
+                        {
+                            activationDrops += frames?.Count ?? 0;
+
+                            foreach (var handle in handles)
+                                _ = handle.FailAsync(error);
+                        }
+                        else if (frames is not null)
+                        {
+                            foreach (var frame in frames)
+                                deliveryDrops += Deliver(handles, frame);
+                        }
+
+                        activationDrops += _activationBuffer.End(pattern);
+                        FinishChange(group, change, error: null);
+                        return;
+                    }
+
+                    // Nobody wants these frames, so they must not take buffer space from other patterns.
+                    activationDrops += (frames?.Count ?? 0) + _activationBuffer.End(pattern);
+                    started = false;
+                }
             }
 
+            // A reply can arrive after all callers canceled. Keep the removal in this selector's change
+            // so a new caller cannot acquire the ID being withdrawn. It has no limit on a busy
+            // connection, so it must not hold the slot that other patterns need.
+            using var withdrawal = await _withdrawGate.AcquireAsync(_closingToken).ConfigureAwait(false);
             await WithdrawAbandonedAsync(pattern, id, session).ConfigureAwait(false);
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
@@ -579,7 +585,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
         try
         {
-            await DrainChangesAsync(ct).ConfigureAwait(false);
+            // Everyone who subscribes waits for this, so a withdrawal must not hold it up without a limit.
+            await WaitForWithdrawalAsync(PauseChanges(), ct).ConfigureAwait(false);
             await request(acquired with { OnSending = () => sent = true }, ct).ConfigureAwait(false);
 
             foreach (var registration in DetachAll())
@@ -611,7 +618,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
         try
         {
-            await DrainChangesAsync(ct).ConfigureAwait(false);
+            await PauseChanges().WaitAsync(ct).ConfigureAwait(false);
             var session = CurrentSession();
             KeyValuePair<string, PatternSubscription>[] snapshot;
             lock (_gate)
@@ -732,7 +739,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         await _closing.CancelAsync().ConfigureAwait(false);
         _notificationRegistration?.Dispose();
         await _exclusiveGate.DrainAndDisposeAsync().ConfigureAwait(false);
-        await DrainChangesAsync(CancellationToken.None).ConfigureAwait(false);
+        await PauseChanges().ConfigureAwait(false);
 
         foreach (var registration in DetachAll())
             registration.Dispose();
@@ -966,16 +973,18 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         }
     }
 
-    async Task DrainChangesAsync(CancellationToken ct)
+    // Holds back new changes until EndExclusive. The task completes once the running ones have ended.
+    Task<Exception?[]> PauseChanges()
     {
-        Task[] changes;
         lock (_gate)
         {
             _paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            changes = [.. _changes];
+            return Task.WhenAll(_changes);
         }
-        await Task.WhenAll(changes).WaitAsync(ct).ConfigureAwait(false);
     }
+
+    Task WaitForWithdrawalAsync(Task withdrawal, CancellationToken ct) =>
+        _connection?.WaitForWithdrawalAsync(withdrawal, ct) ?? withdrawal.WaitAsync(ct);
 
     void EndExclusive()
     {

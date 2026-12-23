@@ -78,14 +78,10 @@ sealed class AbandonableRequest
 
         try
         {
-            // The connection limits the wait for a session. The deadline starts once that is over, so it
-            // also covers the wait for a request slot.
-            await _connection.WaitForRequestReadyAsync(priority: false, lifetime.Token).ConfigureAwait(false);
-            StartDeadline();
-
-            // This object keeps both limits, so the connection must not end the request itself.
+            // This object limits the wait for a slot and for the reply, so the connection must not. The
+            // connection does limit the wait for a session, so the deadline starts once that is over.
             var response = await _connection.RequestInSessionAsync(
-                _messageType, payload.Request, TimeSpan.MaxValue, lifetime.Token).ConfigureAwait(false);
+                _messageType, payload.Request, TimeSpan.MaxValue, StartDeadline, lifetime.Token).ConfigureAwait(false);
 
             if (TrySettle())
                 _reply.SetResult(response);
