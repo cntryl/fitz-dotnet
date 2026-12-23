@@ -55,6 +55,50 @@ public sealed class SubscriptionDisposalTests
     }
 
     [Fact]
+    public async Task ShouldWithdrawAfterRestoreGivenOtherDomainStillRestoringWhenHandleIsDisposed()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var lifecycle = new LifecycleProbe();
+        await using var original = new TestQueuedTransport();
+        await using var replacement = new TestQueuedTransport();
+        var sent = new SentFrameReader(replacement);
+        var connects = 0;
+        await using var client = new FitzClient(new ClientConfig(original.Url)
+        {
+            TransportFactory = _ => Interlocked.Increment(ref connects) == 1 ? original : replacement,
+            Reconnect = new ReconnectOptions(Backoff: TimeSpan.Zero, MaxBackoff: TimeSpan.Zero),
+            Observability = lifecycle.Observability,
+        }, time);
+        await client.ConnectAsync();
+        original.QueueResponse(MessageTypes.NoticeSubscribe, SubscribeReply(55));
+        original.QueueResponse(MessageTypes.KvSubscribe, KvSubscribeReply(56));
+        var disposed = await client.Notice.SubscribeAsync(First);
+        _ = await client.Kv.SubscribeAsync("kv://prod/app/rows");
+        var restored = lifecycle.WaitForAsync("reconnect_succeeded");
+        replacement.QueueResponse(MessageTypes.NoticeSubscribe, SubscribeReply(57));
+        original.QueueClosed();
+        await sent.NextAsync(MessageTypes.KvSubscribe);
+
+        // Act
+        var disposing = disposed.DisposeAsync().AsTask();
+        await time.WaitForTimerAsync(CleanupBudget);
+        time.Advance(CleanupBudget);
+        await disposing.WaitAsync(Deadline);
+        await time.WaitForTimerAsync(TimeSpan.FromMilliseconds(250)).WaitAsync(Deadline);
+        replacement.QueueResponse(MessageTypes.KvSubscribe, KvSubscribeReply(58));
+        await restored;
+        replacement.QueueResponse(MessageTypes.NoticeUnsubscribe, [0]);
+        time.Advance(TimeSpan.FromMilliseconds(250));
+        await sent.NextAsync(MessageTypes.NoticeUnsubscribe);
+
+        // Assert
+        Assert.Equal(2, connects);
+        Assert.True(client.IsConnected);
+        Assert.True(disposed.Completion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
     public async Task ShouldWithdrawInBackgroundGivenBudgetExpiredBeforeSendingWhenHandleIsDisposed()
     {
         // Arrange
@@ -221,6 +265,14 @@ public sealed class SubscriptionDisposalTests
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(0);
         writer.WriteU8(1);
+        writer.WriteU64(id);
+        return writer.Build();
+    }
+
+    static byte[] KvSubscribeReply(ulong id)
+    {
+        using var writer = new BinaryBufferWriter();
+        writer.WriteU8(0);
         writer.WriteU64(id);
         return writer.Build();
     }
