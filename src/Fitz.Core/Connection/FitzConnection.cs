@@ -542,9 +542,9 @@ sealed class FitzConnection : IAsyncDisposable
         if (expectedSession.HasValue)
             _ = CaptureTransportSession(expectedSession);
         else
-            await WaitForRequestReadyAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
+            await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
-        using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
+        using var slot = await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false);
         var (requestTransport, session) = CaptureTransportSession(expectedSession);
         var correlationId = NextCorrelationId();
         var frame = EncodeRequestFrame(messageType, payload.Span, flags, correlationId);
@@ -653,9 +653,10 @@ sealed class FitzConnection : IAsyncDisposable
         if (expectedSession.HasValue)
             _ = CaptureTransportSession(expectedSession);
         else
-            await WaitForRequestReadyAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
+            await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
-        using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
+        // The broker counts only requests it answers, so a one-way frame never waits for one of them.
+        using var slot = correlate ? await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false) : default;
         var (sendTransport, session) = CaptureTransportSession(expectedSession);
         var correlationId = correlate ? NextCorrelationId() : 0UL;
         var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlationId);
@@ -1708,19 +1709,24 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    static bool IsPriorityRequest(ushort type) =>
-        type is MessageTypes.LeaseAcquire or MessageTypes.LeaseRenew or MessageTypes.LeaseRelease;
+    static RequestLane LaneOf(ushort type) => type switch
+    {
+        MessageTypes.LeaseRenew or MessageTypes.LeaseRelease => RequestLane.Renewal,
+        MessageTypes.QueueComplete or MessageTypes.QueueNack or MessageTypes.QueueExtend => RequestLane.Settlement,
+        MessageTypes.QueueReserve or MessageTypes.LeaseAcquire => RequestLane.LongWait,
+        _ => RequestLane.Ordinary,
+    };
 
     RequestGate CreateRequestGate() =>
         new(Math.Max(1, _config.MaxInFlightRequests), _config.ResolvedMaxRequestQueueSize, reservePriority: true);
 
-    async ValueTask<RequestGate.Releaser> AcquireRequestSlotAsync(bool priority, CancellationToken ct)
+    async ValueTask<RequestGate.Releaser> AcquireRequestSlotAsync(RequestLane lane, CancellationToken ct)
     {
         ValueTask<RequestGate.Releaser> pending;
 
         try
         {
-            pending = _requestGate.AcquireAsync(ct, priority);
+            pending = _requestGate.AcquireAsync(lane, ct);
         }
         catch (RequestQueueFullException)
         {
