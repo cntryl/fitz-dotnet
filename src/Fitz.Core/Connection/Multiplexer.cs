@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Threading.Channels;
 using Cntryl.Fitz.Observability;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Connection;
 
@@ -81,7 +82,7 @@ sealed class Multiplexer : IDisposable
             SingleReader = false,
             SingleWriter = false,
         });
-        _notificationPump = Task.Run(PumpNotificationsAsync);
+        _notificationPump = BackgroundLoop.Run(PumpNotificationsAsync);
     }
 
     /// <summary>Marks the session authenticated, so requests and frames are accepted.</summary>

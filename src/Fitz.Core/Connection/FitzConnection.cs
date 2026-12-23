@@ -1193,7 +1193,7 @@ sealed class FitzConnection : IAsyncDisposable
         _receiveLoopCts = new CancellationTokenSource();
         var token = _receiveLoopCts.Token;
 
-        _receiveLoop = Task.Run(async () =>
+        _receiveLoop = BackgroundLoop.Run(async () =>
         {
             while (!token.IsCancellationRequested && !_closeRequested)
             {
@@ -1233,7 +1233,7 @@ sealed class FitzConnection : IAsyncDisposable
                     return;
                 }
             }
-        }, token);
+        });
         return token;
     }
 
@@ -1539,7 +1539,7 @@ sealed class FitzConnection : IAsyncDisposable
             _reconnectCts = new CancellationTokenSource();
             var ct = _reconnectCts.Token;
             // Queued, not started here: the loop runs caller callbacks, which must not run under _gate.
-            _reconnectTask = Task.Run(() => ReconnectLoopAsync(ct));
+            _reconnectTask = BackgroundLoop.Run(() => ReconnectLoopAsync(ct));
         }
     }
 
