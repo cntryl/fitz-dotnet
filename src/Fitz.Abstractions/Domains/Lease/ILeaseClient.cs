@@ -7,6 +7,11 @@ namespace Cntryl.Fitz;
 /// Prefer the <c>WithLeaseAsync</c> overloads: they own acquisition, renewal, callback
 /// cancellation, and release, and they cancel the callback token the moment ownership is
 /// lost. <see cref="AcquireAsync"/> returns a low-level handle whose lifecycle you manage.
+/// <para>
+/// Every acquisition is its own owner, so callers sharing one client exclude each other exactly as
+/// separate clients do. It also means a client cannot take back a lease it failed to release, or
+/// one whose handle it dropped: that lease stays held until its TTL expires.
+/// </para>
 /// </remarks>
 public interface ILeaseClient
 {

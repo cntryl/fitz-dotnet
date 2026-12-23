@@ -26,6 +26,8 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     // Slack past wait_seconds before a queued acquisition with no final frame is abandoned.
     static readonly TimeSpan DeferredGrantGrace = TimeSpan.FromSeconds(5);
 
+    static long LastOwnerSequence;
+
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
@@ -146,9 +148,10 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
             throw new ArgumentException($"route '{route}' must be lease://{{realm}}/{{area}}/{{resource}}", nameof(route));
         }
 
+        var ownerId = NextOwnerId();
         using var writer = new BinaryBufferWriter();
         writer.WriteString(route);
-        writer.WriteString(string.Empty);
+        writer.WriteString(ownerId);
         writer.WriteU64(ttlSecs);
         writer.WriteU32(waitSeconds);
 
@@ -201,8 +204,13 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
 
         session.EnsureValid();
-        return new LeaseHandle(session.BoundRequest, route, fencedToken, session.RegisterOnDisconnect, _handleContext);
+        return new LeaseHandle(session.BoundRequest, route, fencedToken, session.RegisterOnDisconnect, _handleContext, ownerId);
     }
+
+    // The broker tells the owners in one session apart only by this id. Without one of its own, an
+    // acquisition would be answered as already held whenever another caller of this client holds the
+    // lease. The broker scopes the id to the session, so a process-wide sequence is unique enough.
+    static string NextOwnerId() => $"acq-{Interlocked.Increment(ref LastOwnerSequence)}";
 
     /// <inheritdoc />
     public async Task<T> WithLeaseAsync<T>(
