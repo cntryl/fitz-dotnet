@@ -170,10 +170,12 @@ public sealed class WithdrawalLimitTests
         return writer.Build();
     }
 
-    // Like the real transports, it checks whether a frame is still wanted and then reports the write.
-    // The caller can give up between the two.
+    // Like the real transports, it writes one frame at a time, and checks whether a frame is still
+    // wanted before it reports the write. The caller can give up between the two.
     sealed class LateWriteTransport(ushort heldType) : ITrackedTransport
     {
+        readonly SemaphoreSlim _writing = new(1, 1);
+
         internal TestQueuedTransport Inner { get; } = new();
 
         internal TaskCompletionSource Admitted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -193,22 +195,33 @@ public sealed class WithdrawalLimitTests
             CancellationToken admission
         )
         {
-            admission.ThrowIfCancellationRequested();
+            await _writing.WaitAsync(admission);
 
-            if (FrameCodec.DecodeStrict(data.ToArray()).MessageType == heldType)
+            try
             {
-                Admitted.TrySetResult();
-                await Resume.Task;
-            }
+                if (FrameCodec.DecodeStrict(data.ToArray()).MessageType == heldType)
+                {
+                    Admitted.TrySetResult();
+                    await Resume.Task;
+                }
 
-            observer.WriteStarted();
-            await Inner.SendAsync(data, CancellationToken.None);
+                observer.WriteStarted();
+                await Inner.SendAsync(data, CancellationToken.None);
+            }
+            finally
+            {
+                _writing.Release();
+            }
         }
 
         public ValueTask<PooledFrame> ReceiveAsync(CancellationToken ct = default) => Inner.ReceiveAsync(ct);
 
         public Task CloseAsync(CancellationToken ct = default) => Inner.CloseAsync(ct);
 
-        public ValueTask DisposeAsync() => Inner.DisposeAsync();
+        public ValueTask DisposeAsync()
+        {
+            _writing.Dispose();
+            return Inner.DisposeAsync();
+        }
     }
 }

@@ -59,8 +59,11 @@ public sealed class LateLeaseGrantTests
         Assert.True(FitzRequestOutcome.WasNotSent(error));
     }
 
-    [Fact]
-    public async Task ShouldReconnectGivenSilentBrokerWhenLateGrantsAreOverdue()
+    [Theory]
+    // The broker may hold a request for its 30-second wait, then has the timeout to answer: 60 in all.
+    [InlineData(0, false)]
+    [InlineData(40, true)]
+    public async Task ShouldReconnectOnlyOnceOverdueGivenSilentBrokerWhenNextAcquireTimesOut(int startSeconds, bool reconnects)
     {
         // Arrange
         var time = new ManualTimeProvider();
@@ -86,24 +89,19 @@ public sealed class LateLeaseGrantTests
         }
 
         await caller.CancelAsync();
+        time.Advance(TimeSpan.FromSeconds(startSeconds));
 
         // Act
-        // The broker may hold both requests for 30 seconds, then has the timeout to answer: 60 in all.
-        var early = client.Lease.AcquireAsync(Route, Ttl);
-        time.Advance(TimeSpan.FromSeconds(40));
-        var earlyError = await Record.ExceptionAsync(() => early.WaitAsync(Deadline));
-        var late = client.Lease.AcquireAsync(Route, Ttl);
-        time.Advance(TimeSpan.FromSeconds(20));
-        var lostEarly = await Record.ExceptionAsync(() => lost.WaitAsync(TimeSpan.FromMilliseconds(100))) is null;
+        var next = client.Lease.AcquireAsync(Route, Ttl);
+        time.Advance(RequestTimeout - TimeSpan.FromSeconds(10));
         time.Advance(TimeSpan.FromSeconds(10));
-        var lateError = await Record.ExceptionAsync(() => late.WaitAsync(Deadline));
-        var reset = await Record.ExceptionAsync(() => lost.WaitAsync(Deadline));
+        var error = await Record.ExceptionAsync(() => next.WaitAsync(Deadline));
+        var limit = reconnects ? Deadline : TimeSpan.FromMilliseconds(200);
+        var kept = await Record.ExceptionAsync(() => lost.WaitAsync(limit));
 
         // Assert
-        Assert.IsType<RequestTimeoutException>(earlyError);
-        Assert.False(lostEarly);
-        Assert.IsType<RequestTimeoutException>(lateError);
-        Assert.Null(reset);
+        Assert.IsType<RequestTimeoutException>(error);
+        Assert.Equal(reconnects, kept is null);
     }
 
     [Fact]
