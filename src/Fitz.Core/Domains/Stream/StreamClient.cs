@@ -592,12 +592,22 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     {
         lock (_sequenceGate)
         {
-            if (_sequenceByPattern.TryGetValue(pattern, out var state) && state.SubscriptionId is { } previousId)
+            if (_sequenceByPattern.TryGetValue(pattern, out var state))
             {
-                _sequenceById.Remove(previousId);
+                RemoveSequenceIdUnsafe(state);
             }
 
             _registeringPatterns.Add(pattern);
+        }
+    }
+
+    // A restarted broker numbers subscriptions from the beginning, so a pattern restored earlier
+    // can already own the id this one had on the previous session.
+    void RemoveSequenceIdUnsafe(StreamNotificationSequenceState state)
+    {
+        if (state.SubscriptionId is { } id && _sequenceById.TryGetValue(id, out var owner) && ReferenceEquals(owner, state))
+        {
+            _sequenceById.Remove(id);
         }
     }
 
@@ -658,7 +668,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             if (_sequenceByPattern.TryGetValue(pattern, out var state) && state.SubscriptionId == subscriptionId)
             {
                 _sequenceByPattern.Remove(pattern);
-                _sequenceById.Remove(subscriptionId);
+                RemoveSequenceIdUnsafe(state);
             }
         }
     }
