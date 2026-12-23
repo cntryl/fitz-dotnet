@@ -98,6 +98,8 @@ sealed class RequestGate
             {
                 granted.Add(waiter);
             }
+
+            ClearLanesWithRoom();
         }
 
         foreach (var waiter in granted)
@@ -143,7 +145,7 @@ sealed class RequestGate
     /// request that waited has given up.
     /// </summary>
     /// <param name="lane">The kind of request to ask about.</param>
-    /// <returns>The time, or zero if the lane admitted its latest requests.</returns>
+    /// <returns>The time, or zero if the lane admitted its latest requests or has room again.</returns>
     internal TimeSpan BlockedFor(RequestLane lane)
     {
         lock (_gate)
@@ -211,6 +213,16 @@ sealed class RequestGate
     RequestWaiter? FirstAdmissible(RequestLane lane) =>
         _waiters[(int)lane].First is { } first && HasCapacity(lane) ? first.Value : null;
 
+    // A lane with room is no longer blocked, even if every request that waited has given up.
+    void ClearLanesWithRoom()
+    {
+        for (var lane = 0; lane < _blockedSince.Length; lane++)
+        {
+            if (_blockedSince[lane] is not null && HasCapacity((RequestLane)lane))
+                _blockedSince[lane] = null;
+        }
+    }
+
     void Release(RequestLane lane)
     {
         RequestWaiter? granted;
@@ -219,6 +231,7 @@ sealed class RequestGate
             _activeCount--;
             _active[(int)lane]--;
             granted = TakeNextWaiter();
+            ClearLanesWithRoom();
         }
 
         granted?.Grant();
