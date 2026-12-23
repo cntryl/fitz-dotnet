@@ -235,7 +235,8 @@ sealed class FitzConnection : IAsyncDisposable
     internal bool TryDispatchAsyncHandler(
         string domain,
         Func<CancellationToken, ValueTask> handler,
-        Action<Exception>? onRejected = null
+        Action<Exception>? onRejected = null,
+        int? defaultMaxConcurrency = null
     )
     {
         AsyncHandlerDispatcher dispatcher;
@@ -249,7 +250,7 @@ sealed class FitzConnection : IAsyncDisposable
             if (!_asyncHandlerDispatchers.TryGetValue(domain, out dispatcher!))
             {
                 dispatcher = new AsyncHandlerDispatcher(
-                    _config.ResolvedAsyncHandlers.MaxConcurrency,
+                    _config.ResolvedAsyncHandlers.MaxConcurrency ?? defaultMaxConcurrency,
                     _config.ResolvedAsyncHandlers.Timeout ?? System.Threading.Timeout.InfiniteTimeSpan,
                     Math.Max(_config.ResolvedAsyncHandlers.QueueCapacity, 0),
                     _telemetry.HandlerFailed,
@@ -264,6 +265,8 @@ sealed class FitzConnection : IAsyncDisposable
     }
 
     internal void ReportAsyncHandlerError(Exception exception) => _telemetry.HandlerFailed(exception);
+
+    internal void ReportAsyncHandlerSaturated(int activeCount, int queuedCount) => _telemetry.HandlerSaturated(activeCount, queuedCount);
 
     /// <summary>Sends a request, retrying it under <paramref name="operation"/>'s retry policy.</summary>
     internal ValueTask<ReadOnlyMemory<byte>> RequestWithRetryAsync(

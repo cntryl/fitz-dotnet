@@ -47,9 +47,12 @@ sealed class RpcClient : IRpcClient, IDisposable
             connection.RegisterNotificationHandler,
             connection.OnReconnect,
             () => connection.ConnectionClosedToken,
-            (handler, rejected) => connection.TryDispatchAsyncHandler("rpc", handler, rejected),
+            // Each worker's own limit bounds its handlers, so the shared dispatcher adds none by default.
+            // A handler waiting for a call to another worker here must not block that worker.
+            (handler, rejected) => connection.TryDispatchAsyncHandler("rpc", handler, rejected, defaultMaxConcurrency: int.MaxValue),
             connectionTimeout: connection.Timeout,
             onWorkerError: connection.ReportAsyncHandlerError,
+            onWorkerSaturated: connection.ReportAsyncHandlerSaturated,
             sendInSession: (type, payload, onWrite, ct) => connection.SendInSessionAsync(type, payload, correlate: true, ct, onWriteAttempt: onWrite),
             timeProvider: connection.Time,
             observability: connection.Observability,
@@ -116,7 +119,8 @@ sealed class RpcClient : IRpcClient, IDisposable
         RpcSessionSend? sendOnSession = null,
         FitzObservabilityOptions? observability = null,
         FitzConnection? connection = null,
-        int responseBufferCapacity = SubscriptionRegistration<RpcResponseFrame>.DefaultCapacity
+        int responseBufferCapacity = SubscriptionRegistration<RpcResponseFrame>.DefaultCapacity,
+        Action<int, int>? onWorkerSaturated = null
     )
     {
         _observability = observability;
@@ -140,6 +144,7 @@ sealed class RpcClient : IRpcClient, IDisposable
                 getConnectionClosedToken,
                 dispatchAsyncHandler,
                 onWorkerError,
+                onWorkerSaturated,
                 _time,
                 observability,
                 connection);

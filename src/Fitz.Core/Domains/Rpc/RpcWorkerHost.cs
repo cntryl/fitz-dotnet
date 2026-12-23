@@ -33,6 +33,7 @@ sealed class RpcWorkerHost : IDisposable
     readonly Func<CancellationToken>? _getConnectionClosedToken;
     readonly AsyncHandlerDispatch? _dispatchAsyncHandler;
     readonly Action<Exception>? _onWorkerError;
+    readonly Action<int, int>? _onWorkerSaturated;
     readonly TimeProvider _time;
     readonly FitzObservabilityOptions? _observability;
 
@@ -59,6 +60,7 @@ sealed class RpcWorkerHost : IDisposable
         Func<CancellationToken>? getConnectionClosedToken,
         AsyncHandlerDispatch? dispatchAsyncHandler,
         Action<Exception>? onWorkerError,
+        Action<int, int>? onWorkerSaturated,
         TimeProvider time,
         FitzObservabilityOptions? observability,
         FitzConnection? connection
@@ -76,6 +78,7 @@ sealed class RpcWorkerHost : IDisposable
         _getConnectionClosedToken = getConnectionClosedToken;
         _dispatchAsyncHandler = dispatchAsyncHandler;
         _onWorkerError = onWorkerError;
+        _onWorkerSaturated = onWorkerSaturated;
     }
 
     /// <summary>Registers a worker for a validated pattern.</summary>
@@ -412,6 +415,7 @@ sealed class RpcWorkerHost : IDisposable
                     if (reserved is null)
                     {
                         FitzOperation.Performing(Operations.RpcProcess)?.Fail(FitzErrorCodes.RpcBackpressure);
+                        ReportSaturated();
                         await RejectAsync(request, Busy(), connectionClosed).ConfigureAwait(false);
                         return;
                     }
@@ -813,6 +817,27 @@ sealed class RpcWorkerHost : IDisposable
         try
         {
             _onWorkerError?.Invoke(exception);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+    }
+
+    // Reports a request refused because every matching worker and the wait queue were full.
+    void ReportSaturated()
+    {
+        int waiting;
+        int running;
+        lock (_sync)
+        {
+            waiting = _waitingCount;
+            // The refused request is still tracked, but it is neither running nor waiting.
+            running = Math.Max(0, _active.Count - waiting - 1);
+        }
+
+        try
+        {
+            _onWorkerSaturated?.Invoke(running, waiting);
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
