@@ -155,6 +155,7 @@ public sealed class RpcClientTests
         ushort seenMessageType = 0;
         byte[]? seenPayload = null;
         Action<byte[]>? responseHandler = null;
+        var requestSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         using var rpc = new RpcClient(
             (messageType, payload, _) =>
@@ -163,6 +164,7 @@ public sealed class RpcClientTests
                 {
                     seenMessageType = messageType;
                     seenPayload = payload;
+                    requestSent.TrySetResult();
                 }
 
                 return Task.FromResult(Array.Empty<byte>());
@@ -177,7 +179,7 @@ public sealed class RpcClientTests
 
         // Act
         var frames = new List<RpcResponseFrame>();
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var task = Task.Run(async () =>
         {
             await foreach (var _ in rpc.CallStreamingAsync("rpc://prod/app/echo", new ReadOnlyMemory<byte>("ping"u8.ToArray()), cts.Token))
@@ -186,7 +188,7 @@ public sealed class RpcClientTests
             }
         });
 
-        await Task.Delay(25);
+        await requestSent.Task.WaitAsync(cts.Token);
         Assert.NotNull(responseHandler);
         using var notification = new BinaryBufferWriter();
         var requestReader = new BinaryBufferReader(seenPayload!);

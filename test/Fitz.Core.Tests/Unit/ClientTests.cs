@@ -645,7 +645,7 @@ public sealed class ClientTests
         });
         await client.ConnectAsync();
         firstTransport.QueueClosed();
-        await WaitForConditionAsync(() => factoryCalls == 2, TimeSpan.FromSeconds(1));
+        await reconnectTransport.Connecting.WaitAsync(TimeSpan.FromSeconds(5));
 
 
         // Act
@@ -1346,6 +1346,7 @@ public sealed class ClientTests
     sealed class BlockingConnectTransport : TestQueuedTransport
     {
         readonly Task _connectSignal;
+        readonly TaskCompletionSource _connecting = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public BlockingConnectTransport(Task connectSignal)
         {
@@ -1356,9 +1357,12 @@ public sealed class ClientTests
 
         public bool CancellationObserved { get; private set; }
 
+        public Task Connecting => _connecting.Task;
+
         public override async Task ConnectAsync(CancellationToken ct = default)
         {
             ct.ThrowIfCancellationRequested();
+            _connecting.TrySetResult();
 
             try
             {

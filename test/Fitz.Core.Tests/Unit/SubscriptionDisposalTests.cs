@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
@@ -76,6 +77,7 @@ public sealed class SubscriptionDisposalTests
         firstReply.SetResult();
         await removing.WaitAsync(Deadline);
         await table.RestoreAsync(CancellationToken.None);
+        await wire.WaitForUnsubscribesAsync(2).WaitAsync(Deadline);
 
         // Assert
         Assert.Equal([First, Second], wire.Subscribed);
@@ -250,9 +252,10 @@ public sealed class SubscriptionDisposalTests
     {
         Action<ReadOnlyMemory<byte>>? _notify;
 
-        internal List<string> Subscribed { get; } = [];
+        // The table also sends from background work, so tests must be able to read these meanwhile.
+        internal ConcurrentQueue<string> Subscribed { get; } = [];
 
-        internal List<string> Unsubscribed { get; } = [];
+        internal ConcurrentQueue<string> Unsubscribed { get; } = [];
 
         internal Func<string, Task> Unsubscribe { get; init; } = static _ => Task.CompletedTask;
 
@@ -269,17 +272,23 @@ public sealed class SubscriptionDisposalTests
             bufferCapacity,
             (pattern, _, _) =>
             {
-                Subscribed.Add(pattern);
+                Subscribed.Enqueue(pattern);
                 return Task.FromResult((ulong)Subscribed.Count);
             },
             (pattern, _, _, _) =>
             {
-                Unsubscribed.Add(pattern);
+                Unsubscribed.Enqueue(pattern);
                 return Unsubscribe(pattern);
             },
             static payload => new DecodedNotification<NoticeMessage>(1, First, new NoticeMessage(First, payload)),
             time);
 
         internal void Notify() => _notify!(ReadOnlyMemory<byte>.Empty);
+
+        internal async Task WaitForUnsubscribesAsync(int count)
+        {
+            while (Unsubscribed.Count < count)
+                await Task.Delay(TimeSpan.FromMilliseconds(1));
+        }
     }
 }
