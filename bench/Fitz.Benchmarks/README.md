@@ -38,6 +38,16 @@ multiplexer, send, receive loop, frame decode, correlated dispatch, completion.
 Compare `ConcurrentRequests` with `SequentialRequests`: every Wire 3 request carries its own
 correlation identifier, so N concurrent requests complete in about one round trip rather than N.
 
+### TcpTransportBenchmarks
+
+`TcpTransport` over a real loopback socket, against an in-process server that reads and writes in
+bulk. The other benchmarks use `LoopbackTransport`, which has no send queue, copy or system call,
+so they cannot show what writing and reading one frame at a time costs.
+
+`EchoFrames` drives the transport alone; `Requests` goes through `FitzConnection`. Both report time
+per frame, so `Concurrency = 1` is the latency of one round trip and must not get worse when the
+transport is tuned for the higher levels.
+
 ### HotPathComponentBenchmarks
 
 Per-component costs used to attribute the end-to-end totals: request encode, single-frame
