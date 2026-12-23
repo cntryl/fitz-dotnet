@@ -301,8 +301,10 @@ sealed class RpcClient : IRpcClient, IDisposable
             call.MarkSent();
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
+            // The first completion wins: a call that already received its final frame stays complete.
             using var connectionClosedRegistration = connectionClosedToken.CanBeCanceled
-                ? connectionClosedToken.Register(static state => ((SubscriptionChannel<RpcResponseFrame>)state!).Dispose(), channel)
+                ? connectionClosedToken.Register(static state => ((SubscriptionChannel<RpcResponseFrame>)state!).Complete(
+                    new ConnectionException("Connection closed or reset")), channel)
                 : default;
 
             while (true)
@@ -322,12 +324,6 @@ sealed class RpcClient : IRpcClient, IDisposable
                 {
                     cancellationReason = 2;
                     throw new RequestTimeoutException($"RPC stream timed out after {frameTimeout.TotalMilliseconds}ms without a response frame");
-                }
-
-
-                if (connectionClosedToken.IsCancellationRequested)
-                {
-                    throw new ConnectionException("Connection closed or reset");
                 }
 
                 if (!result.HasItem)
