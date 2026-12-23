@@ -275,7 +275,8 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     }
 
     // Reads one snapshot on one session: the given one, or the one that answers the first page. If that
-    // session ends, so does the enumeration, without a caught-up batch.
+    // session ends, so does the enumeration, without a caught-up batch. While the consumer holds a
+    // batch, the next page is already on its way; its failure waits until the consumer gets there.
     async IAsyncEnumerable<StreamReadBatch> ReadSnapshotAsync(
         string route,
         StreamSelectorScope scope,
@@ -285,35 +286,44 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         [EnumeratorCancellation] CancellationToken ct
     )
     {
-        ulong? fingerprint = null;
-        ulong? watermark = null;
         ulong? previousNext = null;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<(StreamReadPage Page, CancellationToken Session)>? readAhead = null;
 
-        while (session is not { IsCancellationRequested: true })
+        try
         {
-            StreamReadPage page;
-
-            try
+            while (true)
             {
-                ct.ThrowIfCancellationRequested();
-                (page, var answeredOn) = await ReadPageAsync(route, fromOffset, options, fingerprint, watermark, session, ct).ConfigureAwait(false);
+                StreamReadPage page;
+                CancellationToken answeredOn;
+
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    readAhead ??= ReadPageAsync(route, fromOffset, options, cursorFingerprint: null, capturedWatermark: null, session, lifetime.Token);
+                    (page, answeredOn) = await readAhead.ConfigureAwait(false);
+                }
+                catch (Exception error) when (session is { IsCancellationRequested: true } &&
+                    error is OperationCanceledException or ConnectionException or IOException)
+                {
+                    yield break;
+                }
+
                 session = answeredOn;
-            }
-            catch (Exception error) when (session is { IsCancellationRequested: true } &&
-                error is OperationCanceledException or ConnectionException or IOException)
-            {
-                yield break;
-            }
+                var next = page.NextOffset(scope, fromOffset);
 
+                if (!page.Cursor.HasMore)
+                {
+                    yield return new StreamReadBatch(page.Items, fromOffset, next, caughtUp: true);
+                    yield break;
+                }
 
-            var next = page.NextOffset(scope, fromOffset);
-
-            if (page.Cursor.HasMore)
-            {
                 if (next == previousNext)
                     throw new StreamException("Two consecutive READ pages have a stalled cursor.", "READ_STALLED");
 
                 previousNext = next;
+                ulong? fingerprint = null;
+                ulong? watermark = null;
 
                 if (scope == StreamSelectorScope.Global)
                 {
@@ -322,14 +332,37 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
                     watermark = page.Cursor.CapturedWatermark
                         ?? throw new StreamException("READ response is missing the captured watermark", "READ_INVALID_RESPONSE");
                 }
+
+                readAhead = ReadPageAsync(route, next, options, fingerprint, watermark, session, lifetime.Token);
+                yield return new StreamReadBatch(page.Items, fromOffset, next, caughtUp: false);
+
+                // A page read ahead on a lost session belongs to a snapshot that cannot go on.
+                if (answeredOn.IsCancellationRequested)
+                    yield break;
+
+                fromOffset = next;
             }
+        }
+        finally
+        {
+            // The consumer may have stopped, or the session ended, before it needed the page read ahead.
+            await lifetime.CancelAsync().ConfigureAwait(false);
 
-            yield return new StreamReadBatch(page.Items, fromOffset, next, !page.Cursor.HasMore);
+            if (readAhead is not null)
+                _ = DiscardAsync(readAhead);
+        }
+    }
 
-            if (!page.Cursor.HasMore)
-                yield break;
-
-            fromOffset = next;
+    // Not awaited by the reader, so a transport that is slow to cancel cannot hold it up.
+    static async Task DiscardAsync(Task page)
+    {
+        try
+        {
+            await page.ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            // Nobody will use this page, so its cancellation or failure does not matter either.
         }
     }
 
@@ -410,9 +443,16 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
         return await connection.ExecuteWithRetryAsync<SessionResponse>(
             RetryOperations.StreamRead,
-            async token => session is { } bound
-                ? new SessionResponse(await connection.RequestOnSessionAsync(MessageTypes.StreamRead, payload, bound, token).ConfigureAwait(false), bound)
-                : await connection.RequestInSessionAsync(MessageTypes.StreamRead, payload, ct: token).ConfigureAwait(false),
+            async token =>
+            {
+                if (session is not { } bound)
+                    return await connection.RequestInSessionAsync(MessageTypes.StreamRead, payload, ct: token).ConfigureAwait(false);
+
+                // Retrying on a session that has ended can only fail again.
+                bound.ThrowIfCancellationRequested();
+                return new SessionResponse(
+                    await connection.RequestOnSessionAsync(MessageTypes.StreamRead, payload, bound, token).ConfigureAwait(false), bound);
+            },
             ct).ConfigureAwait(false);
     }
 

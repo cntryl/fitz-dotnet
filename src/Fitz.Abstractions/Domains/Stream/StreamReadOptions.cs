@@ -16,6 +16,11 @@ public enum StreamReadMode
 }
 
 /// <summary>Limits and filtering applied to each broker read.</summary>
+/// <remarks>
+/// While you process one batch, the client already reads the next one, so a reader can hold two
+/// batches of this size. An error on the next batch is raised when you ask for that batch.
+/// Stopping early cancels the pending read.
+/// </remarks>
 public sealed record StreamReadOptions
 {
     /// <summary>Maximum items requested per batch. Defaults to 100.</summary>

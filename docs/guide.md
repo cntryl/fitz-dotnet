@@ -524,6 +524,10 @@ One `Replay` reads one snapshot of the stream. If the client reconnects between 
 replay continues at the last yielded `NextOffset` with a newer snapshot. Nothing is skipped or
 repeated, but events committed after the replay started can be included.
 
+Both modes read one batch ahead while you process the current one, so a reader can hold two
+batches. An error on the batch read ahead is raised when you ask for that batch. Leaving the loop
+early cancels the pending read.
+
 Each batch includes its requested `FromOffset` and its `NextOffset` on the selector’s axis.
 Process empty and filtered-only batches too. `Items` contains the delivered events and
 filtered markers, including the broker’s reason when supplied. `Records` contains the
