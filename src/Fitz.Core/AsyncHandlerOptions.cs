@@ -4,8 +4,11 @@ namespace Cntryl.Fitz;
 /// Controls bounded asynchronous callback execution.
 /// </summary>
 /// <param name="MaxConcurrency">
-/// Maximum callbacks running at once per domain dispatcher, or <see langword="null"/> for
-/// the default. Must be positive when set.
+/// Maximum callbacks running at once per domain dispatcher. Must be positive when set.
+/// <see langword="null"/> means the processor count, except that RPC handlers are then limited
+/// only by each worker's own <c>RpcWorkerOptions.MaxConcurrency</c>. A value set here is shared by
+/// every RPC worker on the client, so a handler that calls another worker on the same client can
+/// wait for a slot it holds itself.
 /// </param>
 /// <param name="Timeout">
 /// Deadline for a single callback. <see langword="null"/> means callbacks have no deadline;
@@ -16,8 +19,9 @@ namespace Cntryl.Fitz;
 /// stream read that follows new records, with <c>AsyncHandlerOverflowException</c>.
 /// </param>
 /// <param name="SubscriptionBufferCapacity">
-/// Per-subscription notification buffer depth. Overflow terminates that handle with
-/// <c>SubscriptionBackpressureException</c> without affecting sibling handles.
+/// Notification buffer depth per subscription, and response frame buffer depth per RPC call.
+/// Overflow terminates that handle or call with <c>SubscriptionBackpressureException</c>
+/// without affecting others.
 /// </param>
 /// <remarks>
 /// Dispatch is bounded per domain rather than client-wide: each lazily created domain

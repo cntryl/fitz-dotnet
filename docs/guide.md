@@ -466,7 +466,20 @@ await using var worker = await client.Rpc.RegisterWorkerAsync(
 ```
 
 A response is a stream: send as many frames as you like, and mark the last with `isEnd: true`.
-Worker registrations are restored across reconnects.
+The caller buffers `AsyncHandlerOptions.SubscriptionBufferCapacity` frames per call, 256 by
+default. If it falls further behind, the call fails with `SubscriptionBackpressureException`.
+If the handler finishes without marking one, the SDK ends the call with an error: `RpcTimeout`
+(6007) when the call's budget or `AsyncHandlerOptions.Timeout` ran out, `RpcBackendError` (6006)
+otherwise. A call the broker cancelled needs no final frame.
+
+A worker handles one call at a time unless `RpcWorkerOptions.MaxConcurrency` allows more. That is
+the only limit by default, whatever the processor count, so a handler may call another worker on
+the same client. A configured `AsyncHandlerOptions.MaxConcurrency` also applies, across all RPC
+workers on the client. Leave room in it for nested calls.
+
+Worker registrations are restored across reconnects until they are unregistered or disposed.
+Disposal always ends the registration, even while the broker cannot be reached. A failed
+`UnregisterAsync` leaves the worker registered and can be repeated.
 
 ### Lease — distributed mutual exclusion
 

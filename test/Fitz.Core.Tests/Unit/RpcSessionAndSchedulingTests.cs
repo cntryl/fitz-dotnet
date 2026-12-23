@@ -367,6 +367,7 @@ public sealed class RpcSessionAndSchedulingTests
 
     sealed class WorkerHarness
     {
+        const int ResponseBodyOffset = 29;
         Action<byte[]>? _request;
         Action<byte[]>? _lifecycle;
         int _rejections;
@@ -380,8 +381,11 @@ public sealed class RpcSessionAndSchedulingTests
                 (_, _, _) => Task.FromResult(new byte[] { 0, 0, 0, 0, 0 }),
                 send: (kind, payload, _) =>
                 {
-                    if (kind == MessageTypes.RpcResponse)
+                    if (kind == MessageTypes.RpcResponse &&
+                        RpcWire.TryDecodeTerminalError(payload[ResponseBodyOffset..])?.DomainCode == FitzErrorCodes.RpcBackpressure)
+                    {
                         Interlocked.Increment(ref _rejections);
+                    }
 
 
                     if (kind == MessageTypes.RpcCancel && payload[0] == 3 && payload[1] == 2)

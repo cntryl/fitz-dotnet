@@ -15,6 +15,11 @@ public interface IRpcClient
     /// A single-use sequence and its cancellation outcome. The first MoveNextAsync sends the request.
     /// A unary call yields one frame.
     /// </returns>
+    /// <remarks>
+    /// Frames that arrive before they are read are buffered, 256 per call by default. A call whose
+    /// reader falls further behind fails with <see cref="SubscriptionBackpressureException"/>. Set
+    /// <c>AsyncHandlerOptions.SubscriptionBufferCapacity</c> to buffer more.
+    /// </remarks>
     RpcCall CallStreamingAsync(string route, ReadOnlyMemory<byte> body, CancellationToken ct = default);
 
     /// <summary>Invokes a route with an explicit end-to-end budget.</summary>
@@ -23,6 +28,7 @@ public interface IRpcClient
     /// <param name="timeout">End-to-end budget propagated to supporting workers.</param>
     /// <param name="ct">Cancellation token for the call.</param>
     /// <returns>A single-use response sequence and its cancellation outcome. The first MoveNextAsync sends the request.</returns>
+    /// <remarks>Buffers response frames like the overload without a budget.</remarks>
     RpcCall CallStreamingAsync(string route, ReadOnlyMemory<byte> body, TimeSpan? timeout, CancellationToken ct = default);
 
     /// <summary>
@@ -39,7 +45,10 @@ public interface IRpcClient
     /// the remaining budget to a downstream RPC call.
     /// </param>
     /// <param name="options">Worker options, including concurrency. Defaults to one at a time.</param>
-    /// <param name="ct">Cancellation token for the registration request.</param>
+    /// <param name="ct">
+    /// Cancellation token for the registration request. If the broker may already hold the
+    /// registration, the SDK withdraws it in the background.
+    /// </param>
     /// <returns>A registration that withdraws the worker when disposed.</returns>
     Task<RpcWorkerRegistration> RegisterWorkerAsync(string pattern, Func<RpcRequest, IRpcResponseWriter, CancellationToken, ValueTask> handler, RpcWorkerOptions? options = null, CancellationToken ct = default);
 }
