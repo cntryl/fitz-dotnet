@@ -17,6 +17,11 @@ public sealed record ClientConfig(Uri Url)
     public ClientTransport Transport { get; init; } = ClientTransport.Auto;
 
     /// <summary>Per-request deadline. Defaults to 30 seconds.</summary>
+    /// <remarks>
+    /// The deadline starts when the request asks for an in-flight slot and also covers the wait to
+    /// send. A request that has not started to write by then is never sent, and its
+    /// <see cref="RequestTimeoutException"/> satisfies <see cref="FitzRequestOutcome.WasNotSent"/>.
+    /// </remarks>
     public TimeSpan? Timeout { get; init; }
 
     /// <summary>Supplies a bearer token per connection attempt. Invoked again on every reconnect, so it

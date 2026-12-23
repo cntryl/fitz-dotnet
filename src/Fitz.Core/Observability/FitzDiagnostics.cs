@@ -8,19 +8,27 @@ static class FitzDiagnostics
     internal const string InstrumentationName = "Cntryl.Fitz";
     internal static readonly ActivitySource ActivitySource = new(InstrumentationName, FitzBuild.Version);
     internal static readonly Meter Meter = new(InstrumentationName, FitzBuild.Version);
+
+    // Without advice, OpenTelemetry's buckets start at 0, 5 and 10 seconds. Static fields initialize
+    // in order, so this one precedes the histograms.
+    static readonly InstrumentAdvice<double> DurationAdvice = new()
+    {
+        HistogramBucketBoundaries = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+    };
+
     internal static readonly Counter<long> MessagingSent = Meter.CreateCounter<long>("messaging.client.sent.messages");
     internal static readonly Histogram<double> MessagingDuration =
-        Meter.CreateHistogram<double>("messaging.client.operation.duration", "s");
+        Meter.CreateHistogram("messaging.client.operation.duration", "s", advice: DurationAdvice);
     internal static readonly Histogram<double> KvDuration =
-        Meter.CreateHistogram<double>("fitz.kv.operation.duration", "s");
+        Meter.CreateHistogram("fitz.kv.operation.duration", "s", advice: DurationAdvice);
     internal static readonly Histogram<double> StreamDuration =
-        Meter.CreateHistogram<double>("fitz.stream.operation.duration", "s");
+        Meter.CreateHistogram("fitz.stream.operation.duration", "s", advice: DurationAdvice);
     internal static readonly Histogram<double> LeaseDuration =
-        Meter.CreateHistogram<double>("fitz.lease.operation.duration", "s");
+        Meter.CreateHistogram("fitz.lease.operation.duration", "s", advice: DurationAdvice);
     internal static readonly Histogram<double> RpcDuration =
-        Meter.CreateHistogram<double>("fitz.rpc.operation.duration", "s");
+        Meter.CreateHistogram("fitz.rpc.operation.duration", "s", advice: DurationAdvice);
     internal static readonly Histogram<double> ScheduleDuration =
-        Meter.CreateHistogram<double>("fitz.schedule.operation.duration", "s");
+        Meter.CreateHistogram("fitz.schedule.operation.duration", "s", advice: DurationAdvice);
     internal static readonly Counter<long> KvConflict =
         Meter.CreateCounter<long>("fitz.kv.conflict");
     internal static readonly Counter<long> RequestTimeouts = Meter.CreateCounter<long>("fitz.request.timeout");

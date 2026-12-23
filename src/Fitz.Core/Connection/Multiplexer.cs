@@ -35,8 +35,8 @@ sealed class Multiplexer : IDisposable
     // A canceled or timed-out request's identifier is remembered until its late response
     // arrives, so that response is recognised and dropped rather than treated as a protocol error.
     // It keeps its slot for as long, because the broker still counts the request.
-    readonly Dictionary<ulong, RequestGate.Releaser> _correlationTombstones = [];
-    readonly Dictionary<RpcSlot, RequestGate.Releaser> _rpcSlots = [];
+    readonly Dictionary<ulong, HeldSlot> _correlationTombstones = [];
+    readonly Dictionary<RpcSlot, HeldSlot> _rpcSlots = [];
     readonly int _maxCorrelationTombstones;
     readonly Dictionary<ushort, Dictionary<long, Action<ReadOnlyMemory<byte>, NotificationSession>>> _notificationHandlers = [];
     // Registration is rare and dispatch is per frame, so the fan-out array is rebuilt on
@@ -245,7 +245,7 @@ sealed class Multiplexer : IDisposable
 
             if (!_correlated.TryGetValue(correlationId, out pending))
             {
-                if (!_correlationTombstones.TryGetValue(correlationId, out slot))
+                if (!_correlationTombstones.TryGetValue(correlationId, out var held))
                 {
                     throw new ProtocolException($"Unexpected response correlation {correlationId}.");
                 }
@@ -256,6 +256,7 @@ sealed class Multiplexer : IDisposable
                 }
 
                 _correlationTombstones.Remove(correlationId);
+                slot = held.Slot;
             }
             else if (!responseFinal)
             {
@@ -288,9 +289,11 @@ sealed class Multiplexer : IDisposable
     /// <exception cref="ConnectionException">The session has ended; nothing was sent.</exception>
     internal void HoldRpcSlot(RpcSlot rpc, RequestGate.Releaser slot, CancellationToken session)
     {
+        // A call may run for as long as its caller lets it, but a cancellation is answered at once.
+        var held = new HeldSlot(slot, _time.GetTimestamp(), rpc.IsCancellation ? TimeSpan.Zero : TimeSpan.MaxValue);
         lock (_gate)
         {
-            if (_notificationSession is { IsCurrent: true } current && current.Closed == session && _rpcSlots.TryAdd(rpc, slot))
+            if (_notificationSession is { IsCurrent: true } current && current.Closed == session && _rpcSlots.TryAdd(rpc, held))
             {
                 return;
             }
@@ -304,15 +307,34 @@ sealed class Multiplexer : IDisposable
     /// <param name="rpc">What the slot was held for.</param>
     internal void ReleaseRpcSlot(RpcSlot rpc)
     {
-        RequestGate.Releaser slot;
+        HeldSlot held;
         lock (_gate)
         {
-            if (!_rpcSlots.Remove(rpc, out slot))
+            if (!_rpcSlots.Remove(rpc, out held))
                 return;
         }
 
-        slot.Dispose();
+        held.Slot.Dispose();
         _metrics?.AdmissionChanged();
+    }
+
+    /// <summary>
+    /// Finds the current session if the broker still owes it an answer to something its caller has
+    /// given up on, long after that answer was due.
+    /// </summary>
+    /// <param name="timeout">How long the broker may take, besides any time it holds the request on purpose.</param>
+    /// <returns>The token of that session, or <see langword="null"/>.</returns>
+    internal CancellationToken? FindOverdueSession(TimeSpan timeout)
+    {
+        lock (_gate)
+        {
+            return _notificationSession is { IsCurrent: true } session &&
+                (_correlationTombstones.Values.Any(IsOverdue) || _rpcSlots.Values.Any(IsOverdue))
+                ? session.Closed
+                : null;
+        }
+
+        bool IsOverdue(HeldSlot held) => _time.GetElapsedTime(held.Since) - held.BrokerHold >= timeout;
     }
 
     void ReleaseAnsweredRpcSlots(ushort messageType, ReadOnlySpan<byte> payload)
@@ -422,8 +444,9 @@ sealed class Multiplexer : IDisposable
     )
     {
         ArgumentNullException.ThrowIfNull(send);
+        var deadline = new RequestDeadline(timeout, TimeSpan.Zero, TimeSpan.Zero, ct);
         return RequestCoreAsync(
-            new PendingRequest(this, messageType, correlationId, timeout, null, default, null, ct), frameData, send, expectedSession, ct);
+            new PendingRequest(this, messageType, correlationId, deadline, null, default, null, ct), frameData, send, deadline, expectedSession, ct);
     }
 
     /// <summary>Sends a correlated request frame on a transport and awaits its response.</summary>
@@ -434,7 +457,10 @@ sealed class Multiplexer : IDisposable
     /// The request's in-flight slot, which this call takes over. It is given back once the broker
     /// has answered or cannot answer any more, which may be after the returned task has completed.
     /// </param>
-    /// <param name="timeout">Deadline for the first response frame, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <param name="deadline">
+    /// Limits the wait to send and the wait for the first response frame. It never stops a write
+    /// that has started.
+    /// </param>
     /// <param name="correlationId">Non-zero identifier the broker echoes on the response.</param>
     /// <param name="session">The session that owns <paramref name="transport"/>.</param>
     /// <param name="onWriteStarted">Runs when the frame starts to write, on any thread. Must not throw.</param>
@@ -445,19 +471,20 @@ sealed class Multiplexer : IDisposable
         byte[] frameData,
         ITransport transport,
         RequestGate.Releaser slot,
-        TimeSpan timeout,
+        RequestDeadline deadline,
         ulong correlationId,
         CancellationToken session,
         Action? onWriteStarted,
         CancellationToken ct
     ) =>
         RequestCoreAsync(
-            new PendingRequest(this, messageType, correlationId, timeout, transport, slot, onWriteStarted, ct), frameData, null, session, ct);
+            new PendingRequest(this, messageType, correlationId, deadline, transport, slot, onWriteStarted, ct), frameData, null, deadline, session, ct);
 
     async Task<byte[]> RequestCoreAsync(
         PendingRequest request,
         byte[] frameData,
         Func<ReadOnlyMemory<byte>, CancellationToken, Task>? send,
+        RequestDeadline deadline,
         CancellationToken? expectedSession,
         CancellationToken ct
     )
@@ -472,16 +499,26 @@ sealed class Multiplexer : IDisposable
             throw;
         }
 
-        using var timeoutCts = request.ResponseTimeout == Timeout.InfiniteTimeSpan ? null : new CancellationTokenSource(request.ResponseTimeout, _time);
+        using var timer = StartTimer(deadline, ct);
+        request.Timer = timer;
         using var cancellationRegistration = ct.CanBeCanceled
-            ? ct.Register(static state => ((PendingRequest)state!).Cancel(), request)
+            ? ct.Register(static state => ((PendingRequest)state!).End(), request)
             : default;
-        using var timeoutRegistration = timeoutCts?.Token.Register(static state => ((PendingRequest)state!).Timeout(), request) ?? default;
+        using var timeoutRegistration = timer?.Token.Register(static state => ((PendingRequest)state!).Expire(evenIfAcknowledged: false), request) ?? default;
 
         // The request ends without waiting for its send, because a caller that gives up must not
         // wait for a stalled write that others still need to finish.
-        _ = SendAsync(request, frameData, send, expectedSession.GetValueOrDefault(), ct);
+        _ = SendAsync(request, frameData, send, expectedSession.GetValueOrDefault(), timer?.Token ?? ct);
         return await request.Response.ConfigureAwait(false);
+    }
+
+    CancellationTokenSource? StartTimer(RequestDeadline deadline, CancellationToken ct)
+    {
+        if (deadline.Timeout == Timeout.InfiniteTimeSpan || deadline.Caller != ct)
+            return null;
+
+        var remaining = deadline.Timeout - deadline.Waited;
+        return new CancellationTokenSource(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, _time);
     }
 
     void Register(PendingRequest request, CancellationToken? expectedSession)
@@ -509,13 +546,13 @@ sealed class Multiplexer : IDisposable
         byte[] frameData,
         Func<ReadOnlyMemory<byte>, CancellationToken, Task>? send,
         CancellationToken session,
-        CancellationToken ct
+        CancellationToken admission
     )
     {
         try
         {
-            ct.ThrowIfCancellationRequested();
-            await (send is null ? request.WriteAsync(frameData, session, ct) : send(frameData, ct)).ConfigureAwait(false);
+            admission.ThrowIfCancellationRequested();
+            await request.WriteAsync(frameData, send, session, admission).ConfigureAwait(false);
             request.CompleteSend();
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
@@ -602,7 +639,8 @@ sealed class Multiplexer : IDisposable
             {
                 if (_correlationTombstones.Count < _maxCorrelationTombstones)
                 {
-                    _correlationTombstones.Add(request.CorrelationId, request.Slot);
+                    _correlationTombstones.Add(
+                        request.CorrelationId, new HeldSlot(request.Slot, _time.GetTimestamp(), request.BrokerHold));
                     return;
                 }
 
@@ -642,7 +680,11 @@ sealed class Multiplexer : IDisposable
 
         var ended = new EndedSession(
             [.. _correlated.Values],
-            [.. _correlated.Values.Select(static request => request.Slot), .. _correlationTombstones.Values, .. _rpcSlots.Values],
+            [
+                .. _correlated.Values.Select(static request => request.Slot),
+                .. _correlationTombstones.Values.Select(static held => held.Slot),
+                .. _rpcSlots.Values.Select(static held => held.Slot),
+            ],
             dropped);
         _correlated.Clear();
         _correlationTombstones.Clear();
@@ -726,6 +768,8 @@ sealed class Multiplexer : IDisposable
         readonly ITransport? _transport;
         readonly Action? _onWriteStarted;
         readonly CancellationToken _cancellationToken;
+        readonly CancellationToken _caller;
+        readonly TimeSpan _timeout;
         readonly TaskCompletionSource<byte[]> _promise = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CompletionKind _completionKind;
         SendPhase _sendPhase;
@@ -735,7 +779,7 @@ sealed class Multiplexer : IDisposable
             Multiplexer owner,
             ushort messageType,
             ulong correlationId,
-            TimeSpan timeout,
+            RequestDeadline deadline,
             ITransport? transport,
             RequestGate.Releaser slot,
             Action? onWriteStarted,
@@ -745,7 +789,9 @@ sealed class Multiplexer : IDisposable
             _owner = owner;
             _messageType = messageType;
             CorrelationId = correlationId;
-            ResponseTimeout = timeout;
+            _timeout = deadline.Timeout;
+            _caller = deadline.Caller;
+            BrokerHold = deadline.BrokerHold;
             _transport = transport;
             Slot = slot;
             _onWriteStarted = onWriteStarted;
@@ -754,7 +800,10 @@ sealed class Multiplexer : IDisposable
 
         internal ulong CorrelationId { get; }
 
-        internal TimeSpan ResponseTimeout { get; }
+        internal TimeSpan BrokerHold { get; }
+
+        /// <summary>Ends at the request's own deadline. It also ends the wait to send when the caller gives up.</summary>
+        internal CancellationTokenSource? Timer { get; set; }
 
         /// <summary>Given back by whoever removes the request, or its remembered identifier, from the session.</summary>
         internal RequestGate.Releaser Slot { get; }
@@ -773,6 +822,10 @@ sealed class Multiplexer : IDisposable
             }
         }
 
+        // Asks the tokens, because the callback that reports the deadline can run after the send it stops.
+        bool DeadlinePassed => !_caller.IsCancellationRequested &&
+            (_cancellationToken.IsCancellationRequested || Timer is { IsCancellationRequested: true });
+
         /// <summary>
         /// The broker may still answer a request abandoned after it was sent, so its identifier
         /// must be remembered.
@@ -788,20 +841,30 @@ sealed class Multiplexer : IDisposable
             }
         }
 
-        internal Task WriteAsync(byte[] frame, CancellationToken session, CancellationToken admission)
+        internal Task WriteAsync(
+            byte[] frame,
+            Func<ReadOnlyMemory<byte>, CancellationToken, Task>? send,
+            CancellationToken session,
+            CancellationToken admission
+        )
         {
             if (_transport is ITrackedTransport tracked)
                 return tracked.SendAsync(frame, this, session, admission);
 
-            // A custom transport cannot say when its write starts, so assume that it starts now.
-            _onWriteStarted?.Invoke();
-            return _transport!.SendAsync(frame, admission);
+            // Nothing else can say when its write starts, so assume that it starts now. The deadline
+            // must not stop a started write, so only the request's own token goes along.
+            ((IWriteObserver)this).WriteStarted();
+            return send is null ? _transport!.SendAsync(frame, _cancellationToken) : send(frame, _cancellationToken);
         }
 
         void IWriteObserver.WriteStarted()
         {
             SetSendPhase(SendPhase.Writing);
             _onWriteStarted?.Invoke();
+
+            // The write won a race with the deadline, which had left the request to the send.
+            if (DeadlinePassed)
+                TimeOut(sent: true);
         }
 
         internal void CompleteSend()
@@ -812,13 +875,24 @@ sealed class Multiplexer : IDisposable
                 _owner.ForgetRequest(this);
         }
 
-        internal void Cancel()
+        /// <summary>Ends the request because its token has ended.</summary>
+        internal void End()
+        {
+            if (_caller.IsCancellationRequested)
+                Cancel();
+            else
+                Expire(evenIfAcknowledged: true);
+        }
+
+        void Cancel()
         {
             if (TryComplete(CompletionKind.Canceled))
             {
                 _owner.ForgetRequest(this);
                 _promise.TrySetCanceled(_cancellationToken);
             }
+
+            Timer?.Cancel();
         }
 
         // A non-final frame arrived; the final one may legitimately take longer than the timeout.
@@ -830,20 +904,31 @@ sealed class Multiplexer : IDisposable
             }
         }
 
-        internal void Timeout()
+        /// <summary>Ends the request because a deadline has passed.</summary>
+        /// <param name="evenIfAcknowledged">Whether the deadline also covers a request the broker has acknowledged.</param>
+        internal void Expire(bool evenIfAcknowledged)
         {
             lock (_stateGate)
             {
-                if (_acknowledged)
+                if (_acknowledged && !evenIfAcknowledged)
+                    return;
+
+                // Only the send knows whether the frame can still be withdrawn, so it ends the request.
+                if (_sendPhase == SendPhase.Waiting)
                     return;
             }
 
-            if (TryComplete(CompletionKind.TimedOut))
-            {
-                _owner.ForgetRequest(this);
-                _promise.TrySetException(new RequestTimeoutException(
-                    $"Request timeout for message type {_messageType} after {ResponseTimeout.TotalMilliseconds}ms"));
-            }
+            TimeOut(sent: true);
+        }
+
+        void TimeOut(bool sent)
+        {
+            if (!TryComplete(CompletionKind.TimedOut))
+                return;
+
+            _owner.ForgetRequest(this);
+            var message = $"Request timeout for message type {_messageType} after {_timeout.TotalMilliseconds}ms";
+            _promise.TrySetException(sent ? new RequestTimeoutException(message) : RequestTimeoutException.BeforeSend(message));
         }
 
         internal void CompleteResponse(byte[] payload)
@@ -857,12 +942,17 @@ sealed class Multiplexer : IDisposable
         internal void FailSend(Exception error)
         {
             SetSendPhase(SendPhase.Failed);
+            var withdrawn = error is OperationCanceledException and not TransportSendCanceledException;
+
+            if (withdrawn && DeadlinePassed)
+                TimeOut(sent: false);
+
             var callerWaits = TryComplete(CompletionKind.SendFailed);
             _owner.ForgetRequest(this);
 
             if (callerWaits)
                 _promise.TrySetException(error);
-            else if (_transport is not null && error is TransportSendCanceledException or not OperationCanceledException)
+            else if (_transport is not null && !withdrawn)
                 _owner._onAbandonedSendFailed(error, _transport);
         }
 
@@ -904,6 +994,12 @@ sealed class Multiplexer : IDisposable
     /// </summary>
     readonly record struct NotificationDispatch(
         ushort MessageType, Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore, ActivityContext TraceContext);
+
+    /// <summary>A slot that only an answer from the broker, or the end of the session, gives back.</summary>
+    /// <param name="Slot">The slot.</param>
+    /// <param name="Since">When the wait for that answer began.</param>
+    /// <param name="BrokerHold">How long the broker may hold the request on purpose before it answers.</param>
+    readonly record struct HeldSlot(RequestGate.Releaser Slot, long Since, TimeSpan BrokerHold);
 
     /// <summary>What a session leaves behind, for release outside the lock.</summary>
     sealed record EndedSession(

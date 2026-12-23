@@ -164,6 +164,9 @@ pre-send failure, including a connection that closed before transmission or a di
 A false result leaves the transmission outcome open. After a write begins, losing the
 connection or timing out can leave the application outcome unknown.
 
+`ClientConfig.Timeout` covers a request from its wait for an in-flight slot until its response.
+A request still waiting for a slot or for its turn to send when the time is up is never sent.
+
 ## Subscriptions
 
 Every `SubscribeAsync` returns a handle that is both an async sequence and a lifetime:
@@ -242,6 +245,8 @@ arrives. A begin that was canceled before it was sent is never sent.
 A request holds an in-flight slot for as long as the broker counts it. An RPC call holds one
 until its final response or its cancellation result. A request canceled or timed out after it
 was sent holds one until its late response. All slots are free again when the session ends.
+If the broker leaves abandoned requests unanswered and no similar request gets a slot for a
+whole `ClientConfig.Timeout`, the client resets the connection to get those slots back.
 
 Overlapping RPC worker patterns use available matching handler capacity. When broker and
 local capacity become available in different orders, admitted calls wait locally within a
@@ -656,6 +661,7 @@ connection state. The client also emits standard `System.Diagnostics` activities
 | `fitz.request_gate.in_flight` and `fitz.request_gate.queued` | Active and queued request counts sampled at admission and completion. |
 | `fitz.request_gate.waiting_for_connection` | Waiters held before the connection is ready. |
 | `fitz.request_gate.full` | Requests shed by either connection admission queue. |
+| `fitz.async_handlers.active` and `fitz.async_handlers.queued` | Running and queued handlers of one domain, with a `domain` attribute. |
 | `fitz.subscription.notification.received` | Subscription notification frames received from the broker. |
 | `fitz.subscription.notification.dropped` | Frames discarded during dispatch or activation, and failed local deliveries. One frame can fan out to several handles. |
 
@@ -682,6 +688,7 @@ using var meterProvider = Sdk.CreateMeterProviderBuilder()
 ```
 
 Every operation produces one span and one duration measurement, whether it succeeds or fails.
+Duration instruments record seconds and advise buckets from 1 ms to 60 s, so no view is needed.
 Span names are `{operation} {destination}`.
 
 | Domain | Operations | Duration instrument |

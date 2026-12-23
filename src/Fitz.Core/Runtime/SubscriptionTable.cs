@@ -887,7 +887,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         }
     }
 
-    static bool IsUncertain(Exception error) => error is RequestTimeoutException or ProtocolException
+    static bool IsUncertain(Exception error) => !FitzRequestOutcome.WasNotSent(error) && error is RequestTimeoutException or ProtocolException
         or FitzException { ErrorEffect: 2 }
         or StreamException { Code: "MISSING_SUB_ID" or "SUBSCRIBE_INVALID_RESPONSE" or "UNSUBSCRIBE_INVALID_RESPONSE" }
         or NoticeException { Code: "UNSUBSCRIBE_ALL_INVALID_RESPONSE" };
