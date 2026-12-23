@@ -10,6 +10,13 @@ namespace Cntryl.Fitz.Domains.Lease;
 sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 {
     const int MaxImmediateConvergencePasses = 3;
+
+    // The most the broker returns per page. Its own default of 100 would cost more round trips.
+    const int ListPageSize = 500;
+
+    // The longest delay a timer accepts, about 49.7 days.
+    static readonly TimeSpan MaxReconciliationDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
     readonly LeaseClient _client;
     readonly string _pattern;
     readonly LeaseObserveOptions _options;
@@ -444,8 +451,11 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         }
     }
 
-    static TimeSpan NextReconciliationDelay(LeaseObserveOptions options) =>
-        Jitter.Apply(options.ReconciliationInterval, options.ReconciliationJitterRatio);
+    static TimeSpan NextReconciliationDelay(LeaseObserveOptions options)
+    {
+        var delay = Jitter.Apply(options.ReconciliationInterval, options.ReconciliationJitterRatio);
+        return delay < MaxReconciliationDelay ? delay : MaxReconciliationDelay;
+    }
 
     async Task<Dictionary<string, LeaseListItem>> ListAllAsync(CancellationToken ct, bool traced = true)
     {
@@ -471,11 +481,11 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
                 if (traced)
                 {
-                    page = await _client.ListAsync(_pattern, cursor, limit: null, listToken).ConfigureAwait(false);
+                    page = await _client.ListAsync(_pattern, cursor, ListPageSize, listToken).ConfigureAwait(false);
                 }
                 else
                 {
-                    page = await _client.ListCoreAsync(_pattern, cursor, limit: null, listToken).ConfigureAwait(false);
+                    page = await _client.ListCoreAsync(_pattern, cursor, ListPageSize, listToken).ConfigureAwait(false);
                 }
 
 

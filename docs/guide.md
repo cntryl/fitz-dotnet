@@ -455,6 +455,11 @@ The callback token is cancelled the moment the client observes a disconnect or a
 of lease ownership — honour it promptly. `authority.FencingToken` is the monotonic token from
 the successful acquire; pass it to any downstream system that needs to reject a stale holder.
 
+If the process was suspended for a whole TTL, the callback is cancelled as soon as it resumes,
+without asking the broker. Cancelling your own token cancels the callback at once, then releases
+the lease. If a renewal is in flight, `WithLeaseAsync` first waits for its answer, for at most five
+seconds, because only a lease that is known to be held is released.
+
 Each acquisition is its own owner. Two callers that share one client therefore exclude each other
 just as two processes do: the second fails with `FitzErrorCodes.LeaseHeld`, or takes its own place
 in the broker's queue if it waits. The cost is that a client cannot take back a lease it failed to
