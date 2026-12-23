@@ -8,6 +8,9 @@ sealed class RequestGate
     readonly Lock _gate = new();
     readonly LinkedList<RequestWaiter>[] _waiters = [new(), new(), new(), new(), new()];
     readonly int[] _active = new int[5];
+    // Since when a lane's requests have had to wait without one being admitted.
+    readonly long?[] _blockedSince = new long?[5];
+    readonly TimeProvider _time;
     int _maxConcurrency;
     int _brokerLimit;
     readonly int _maxQueueSize;
@@ -18,8 +21,9 @@ sealed class RequestGate
     long _arrivals;
     bool _closed;
 
-    internal RequestGate(int maxConcurrency, int maxQueueSize, bool reservePriority = false)
+    internal RequestGate(int maxConcurrency, int maxQueueSize, bool reservePriority = false, TimeProvider? time = null)
     {
+        _time = time ?? TimeProvider.System;
         _maxConcurrency = _brokerLimit = Math.Max(1, maxConcurrency);
         _maxQueueSize = Math.Max(0, maxQueueSize);
         _reservePriority = reservePriority;
@@ -27,6 +31,25 @@ sealed class RequestGate
 
     internal ValueTask<Releaser> AcquireAsync(CancellationToken ct, bool priority = false) =>
         AcquireAsync(priority ? RequestLane.Renewal : RequestLane.Ordinary, ct);
+
+    /// <summary>Takes a slot if one is free for the lane now.</summary>
+    /// <param name="lane">The kind of request that needs the slot.</param>
+    /// <param name="slot">The slot, when there is one.</param>
+    /// <returns>Whether a slot was taken.</returns>
+    internal bool TryAcquire(RequestLane lane, out Releaser slot)
+    {
+        lock (_gate)
+        {
+            if (_closed)
+            {
+                throw ConnectionException.BeforeSend("Connection closed");
+            }
+
+            var admitted = HasCapacity(lane);
+            slot = admitted ? TakeSlot(lane) : default;
+            return admitted;
+        }
+    }
 
     internal ValueTask<Releaser> AcquireAsync(RequestLane lane, CancellationToken ct)
     {
@@ -53,6 +76,7 @@ sealed class RequestGate
             var waiter = new RequestWaiter(this, lane, _arrivals++);
             _waiters[(int)lane].AddLast(waiter.Node);
             _queuedCount++;
+            _blockedSince[(int)lane] ??= _time.GetTimestamp();
             waiter.RegisterCancellation(ct);
             return new ValueTask<Releaser>(waiter.Task);
         }
@@ -114,6 +138,20 @@ sealed class RequestGate
         }
     }
 
+    /// <summary>
+    /// How long a lane has admitted nothing since one of its requests had to wait, even if every
+    /// request that waited has given up.
+    /// </summary>
+    /// <param name="lane">The kind of request to ask about.</param>
+    /// <returns>The time, or zero if the lane admitted its latest requests.</returns>
+    internal TimeSpan BlockedFor(RequestLane lane)
+    {
+        lock (_gate)
+        {
+            return _blockedSince[(int)lane] is { } since ? _time.GetElapsedTime(since) : TimeSpan.Zero;
+        }
+    }
+
     internal static int BulkCapacity(int total) => Math.Max(1, total - 1);
 
     bool HasCapacity(RequestLane lane)
@@ -135,6 +173,7 @@ sealed class RequestGate
     {
         _activeCount++;
         _active[(int)lane]++;
+        _blockedSince[(int)lane] = null;
         return new Releaser(this, lane);
     }
 

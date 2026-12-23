@@ -176,6 +176,10 @@ sealed class FitzConnection : IAsyncDisposable
     static readonly TimeSpan DefaultReconnectMaxBackoff = TimeSpan.FromSeconds(5);
     static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
+    // The longest wait the broker accepts for a contended lease.
+    static readonly TimeSpan MaxLeaseAcquireWait = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
     const string SessionLostWhileEstablishing = "Connection closed while establishing the session.";
 
     internal TimeSpan Timeout => _config.Timeout ?? DefaultTimeout;
@@ -211,21 +215,31 @@ sealed class FitzConnection : IAsyncDisposable
             ScheduleConnectionLoss(cause, transport);
     }
 
-    // The configured timeout plus time the broker is known to hold the request, saturating
-    // to infinite rather than overflowing.
+    // The configured timeout plus time the broker is known to hold the request. A longer time than
+    // a timer accepts counts as infinite.
     TimeSpan ResponseTimeout(TimeSpan extra)
     {
         var timeout = Timeout;
-
-        if (extra <= TimeSpan.Zero)
-            return timeout;
-
-
-        if (timeout == System.Threading.Timeout.InfiniteTimeSpan || extra >= TimeSpan.MaxValue - timeout)
-            return System.Threading.Timeout.InfiniteTimeSpan;
-
-        return timeout + extra;
+        return timeout == System.Threading.Timeout.InfiniteTimeSpan || extra > MaxTimerDelay - timeout
+            ? System.Threading.Timeout.InfiniteTimeSpan
+            : timeout + extra;
     }
+
+    // A long poll is not worth sending once a whole timeout has passed without a slot for it. A
+    // caller that asks for unlimited response time limits the wait for a slot itself.
+    TimeSpan SlotTimeout(TimeSpan extra) =>
+        extra == TimeSpan.MaxValue ? System.Threading.Timeout.InfiniteTimeSpan : ResponseTimeout(TimeSpan.Zero);
+
+    // How long the broker may hold a request on purpose before it answers. A caller that asks for
+    // unlimited response time gives up only once that time has passed.
+    static TimeSpan BrokerHold(ushort messageType, TimeSpan extra)
+    {
+        if (messageType == MessageTypes.LeaseAcquire)
+            return MaxLeaseAcquireWait;
+
+        return extra == TimeSpan.MaxValue ? TimeSpan.Zero : extra;
+    }
+
     internal int SubscriptionBufferCapacity => _config.ResolvedAsyncHandlers.SubscriptionBufferCapacity;
     // Read from a field rather than through the source: a retired source is disposed once
     // cancelled, and CancellationTokenSource.Token throws after disposal.
@@ -292,10 +306,9 @@ sealed class FitzConnection : IAsyncDisposable
         }
 
 
-        using var operationDeadline = new CancellationTokenSource(Timeout, Time);
-        using var operationScope = CancellationTokenSource.CreateLinkedTokenSource(ct, operationDeadline.Token);
-        var operationToken = operationScope.Token;
-
+        // Ends at the deadline or with the caller, whichever comes first.
+        using var deadline = new CancellationTokenSource(ResponseTimeout(TimeSpan.Zero), Time);
+        using var cancellation = ct.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
         var attempts = 0;
         var backoff = new ExponentialBackoff(retry.Backoff ?? DefaultRetryBackoff, retry.MaxBackoff ?? DefaultRetryMaxBackoff);
 
@@ -306,15 +319,20 @@ sealed class FitzConnection : IAsyncDisposable
 
             try
             {
-                return await task(operationToken).ConfigureAwait(false);
+                return await StartAttempt(task, deadline.Token, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
-            catch (OperationCanceledException) when (operationDeadline.IsCancellationRequested)
+            catch (RequestTimeoutException) when (deadline.IsCancellationRequested)
             {
-                throw new RequestTimeoutException($"{operation.Domain} {operation.Operation} exceeded the {Timeout} operation deadline");
+                // The request noticed the deadline first and has reported it.
+                throw;
+            }
+            catch (OperationCanceledException ex) when (deadline.IsCancellationRequested)
+            {
+                throw DeadlineExceeded(operation, ex);
             }
             catch (Exception ex) when (operation.ShouldRetry(ex) && attempts < retry.MaxAttempts)
             {
@@ -324,7 +342,7 @@ sealed class FitzConnection : IAsyncDisposable
 
                 try
                 {
-                    await Task.Delay(retryDelay, Time, operationToken).ConfigureAwait(false);
+                    await Task.Delay(retryDelay, Time, deadline.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -332,7 +350,7 @@ sealed class FitzConnection : IAsyncDisposable
                 }
                 catch (OperationCanceledException)
                 {
-                    throw new RequestTimeoutException($"{operation.Domain} {operation.Operation} exceeded the {Timeout} operation deadline");
+                    throw DeadlineExceeded(operation, ex);
                 }
             }
             catch (Exception ex) when (operation.ShouldRetry(ex))
@@ -341,6 +359,33 @@ sealed class FitzConnection : IAsyncDisposable
                 throw;
             }
         }
+    }
+
+    // Set while a retried attempt starts, so that its request can tell the operation's deadline from
+    // its caller. Both end the attempt's token.
+    [ThreadStatic]
+    static RetryAttempt CurrentAttempt;
+
+    readonly record struct RetryAttempt(CancellationToken Token, CancellationToken Caller);
+
+    static ValueTask<T> StartAttempt<T>(Func<CancellationToken, ValueTask<T>> task, CancellationToken attempt, CancellationToken caller)
+    {
+        CurrentAttempt = new RetryAttempt(attempt, caller);
+
+        try
+        {
+            return task(attempt);
+        }
+        finally
+        {
+            CurrentAttempt = default;
+        }
+    }
+
+    RequestTimeoutException DeadlineExceeded(RetryOperation operation, Exception cause)
+    {
+        _telemetry.OperationTimedOut(operation, Timeout);
+        return new RequestTimeoutException($"{operation.Domain} {operation.Operation} exceeded the {Timeout} operation deadline", cause);
     }
 
     /// <summary>Connects and authenticates, restoring registrations on a reconnect.</summary>
@@ -499,9 +544,12 @@ sealed class FitzConnection : IAsyncDisposable
         CancellationToken ct,
         Action? onWriteAttempt = null
     )
-        => _requestMetrics is { } metrics
-            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct)
-            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct);
+    {
+        var caller = CurrentAttempt.Token == ct ? CurrentAttempt.Caller : ct;
+        return _requestMetrics is { } metrics
+            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, caller, ct)
+            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, caller, ct);
+    }
 
     async ValueTask<SessionResponse> MeasureRequestAsync(
         RequestMetrics metrics,
@@ -511,6 +559,7 @@ sealed class FitzConnection : IAsyncDisposable
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
         Action? onWriteAttempt,
+        CancellationToken caller,
         CancellationToken ct
     )
     {
@@ -518,7 +567,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
-            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct).ConfigureAwait(false);
+            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, caller, ct).ConfigureAwait(false);
             metrics.CompleteResponse(messageType, started, response.Payload);
             return response;
         }
@@ -540,15 +589,27 @@ sealed class FitzConnection : IAsyncDisposable
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
         Action? onWriteAttempt,
+        CancellationToken caller,
         CancellationToken ct
     )
     {
-        if (expectedSession.HasValue)
-            _ = CaptureTransportSession(expectedSession);
-        else
-            await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
+        Admission admission;
 
-        var slot = await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false);
+        try
+        {
+            if (expectedSession.HasValue)
+                _ = CaptureTransportSession(expectedSession);
+            else
+                await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
+
+            admission = await AcquireRequestSlotAsync(
+                messageType, caller == ct ? SlotTimeout(extraResponseTime) : System.Threading.Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested && !caller.IsCancellationRequested)
+        {
+            throw TimedOutBeforeSend(messageType);
+        }
+
         ITransport requestTransport;
         CancellationToken session;
         ulong correlationId;
@@ -562,7 +623,7 @@ sealed class FitzConnection : IAsyncDisposable
         }
         catch
         {
-            slot.Dispose();
+            admission.Slot.Dispose();
             throw;
         }
 
@@ -572,8 +633,8 @@ sealed class FitzConnection : IAsyncDisposable
                 messageType,
                 frame,
                 requestTransport,
-                slot,
-                ResponseTimeout(extraResponseTime),
+                admission.Slot,
+                new RequestDeadline(ResponseTimeout(extraResponseTime), admission.Waited, BrokerHold(messageType, extraResponseTime), caller),
                 correlationId,
                 session,
                 onWriteAttempt,
@@ -675,7 +736,9 @@ sealed class FitzConnection : IAsyncDisposable
             await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
         // The broker counts only requests it answers, so a one-way frame never waits for one of them.
-        var slot = correlate ? await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false) : default;
+        var slot = correlate
+            ? (await AcquireRequestSlotAsync(messageType, SlotTimeout(TimeSpan.Zero), ct).ConfigureAwait(false)).Slot
+            : default;
         CancellationToken session;
         Task send;
 
@@ -1762,50 +1825,83 @@ sealed class FitzConnection : IAsyncDisposable
     };
 
     RequestGate CreateRequestGate() =>
-        new(Math.Max(1, _config.MaxInFlightRequests), _config.ResolvedMaxRequestQueueSize, reservePriority: true);
+        new(Math.Max(1, _config.MaxInFlightRequests), _config.ResolvedMaxRequestQueueSize, reservePriority: true, Time);
 
-    async ValueTask<RequestGate.Releaser> AcquireRequestSlotAsync(RequestLane lane, CancellationToken ct)
+    // A slot, and how long the request waited for it.
+    readonly record struct Admission(RequestGate.Releaser Slot, TimeSpan Waited);
+
+    ValueTask<Admission> AcquireRequestSlotAsync(ushort messageType, TimeSpan limit, CancellationToken ct)
     {
-        ValueTask<RequestGate.Releaser> pending;
+        ct.ThrowIfCancellationRequested();
+        var lane = LaneOf(messageType);
+        var gate = Volatile.Read(ref _requestGate);
+
+        if (!gate.TryAcquire(lane, out var slot))
+            return WaitForRequestSlotAsync(gate, lane, messageType, limit, ct);
+
+        _requestMetrics?.AdmissionChanged();
+        return new ValueTask<Admission>(new Admission(slot, TimeSpan.Zero));
+    }
+
+    // A separate method, so that only a request that has to wait pays for a deadline here.
+    async ValueTask<Admission> WaitForRequestSlotAsync(
+        RequestGate gate,
+        RequestLane lane,
+        ushort messageType,
+        TimeSpan limit,
+        CancellationToken ct
+    )
+    {
+        var started = Time.GetTimestamp();
+        var waiting = false;
+        using var deadline = new CancellationTokenSource(limit, Time);
+        using var cancellation = ct.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
 
         try
         {
-            pending = _requestGate.AcquireAsync(lane, ct);
+            var pending = gate.AcquireAsync(lane, deadline.Token);
+            waiting = true;
+            _requestMetrics?.AdmissionChanged();
+            var slot = await pending.ConfigureAwait(false);
+            _requestMetrics?.AdmissionChanged();
+            return new Admission(slot, Time.GetElapsedTime(started));
         }
         catch (RequestQueueFullException)
         {
             _telemetry.RequestQueueFull();
             throw;
         }
-
-        _requestMetrics?.AdmissionChanged();
-
-        if (pending.IsCompletedSuccessfully)
-            return pending.Result;
-
-        // A separate method, because locals here are carried through every request, even one that
-        // never waits.
-        if (FitzOperation.Current is { } operation)
-            return await MeasureGateWaitAsync(pending, operation).ConfigureAwait(false);
-
-        var slot = await pending.ConfigureAwait(false);
-        _requestMetrics?.AdmissionChanged();
-        return slot;
-    }
-
-    async ValueTask<RequestGate.Releaser> MeasureGateWaitAsync(ValueTask<RequestGate.Releaser> pending, FitzOperation operation)
-    {
-        var started = Time.GetTimestamp();
-
-        try
+        catch (OperationCanceledException)
         {
-            var slot = await pending.ConfigureAwait(false);
-            _requestMetrics?.AdmissionChanged();
-            return slot;
+            EndStalledSession(gate, lane);
+            ct.ThrowIfCancellationRequested();
+            throw TimedOutBeforeSend(messageType);
         }
         finally
         {
-            operation.AddGateWait(Time.GetElapsedTime(started));
+            if (waiting)
+                FitzOperation.Current?.AddGateWait(Time.GetElapsedTime(started));
+        }
+    }
+
+    RequestTimeoutException TimedOutBeforeSend(ushort messageType)
+    {
+        _telemetry.RequestTimedOut(messageType, Timeout);
+        return RequestTimeoutException.BeforeSend(
+            $"Request timeout for message type {messageType} after {Timeout.TotalMilliseconds}ms, before it was sent");
+    }
+
+    // An abandoned request keeps its slot until the broker answers it. If such answers are overdue
+    // and no request like this one got a slot for a whole timeout, only a new session frees them.
+    void EndStalledSession(RequestGate gate, RequestLane lane)
+    {
+        var timeout = ResponseTimeout(TimeSpan.Zero);
+
+        if (timeout != System.Threading.Timeout.InfiniteTimeSpan && gate.BlockedFor(lane) >= timeout &&
+            _multiplexer.FindOverdueSession(timeout) is { } session)
+        {
+            ScheduleConnectionLossForSession(
+                new ConnectionException("The broker did not answer abandoned requests, which still hold their slots."), session);
         }
     }
 

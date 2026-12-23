@@ -25,4 +25,7 @@ public sealed class RequestTimeoutException : FitzException
         : this("The Fitz request timed out.")
     {
     }
+
+    internal static RequestTimeoutException BeforeSend(string message) =>
+        new(message) { RequestWasNotSent = true };
 }

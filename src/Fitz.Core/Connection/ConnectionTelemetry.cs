@@ -150,13 +150,23 @@ sealed class ConnectionTelemetry
         FitzDiagnostics.RequestQueueFull.Add(1);
     }
 
-    internal void RequestTimedOut(ushort messageType, TimeSpan timeout)
+    internal void RequestTimedOut(ushort messageType, TimeSpan timeout) => TimedOut(new Dictionary<string, object?>
     {
-        Log(FitzLogLevel.Warn, "fitz.request.timeout", new Dictionary<string, object?>
-        {
-            ["messageType"] = messageType,
-            ["timeoutMs"] = timeout.TotalMilliseconds,
-        });
+        ["messageType"] = messageType,
+        ["timeoutMs"] = timeout.TotalMilliseconds,
+    });
+
+    // For an operation whose deadline ended while none of its requests was running.
+    internal void OperationTimedOut(RetryOperation operation, TimeSpan timeout) => TimedOut(new Dictionary<string, object?>
+    {
+        ["domain"] = operation.Domain,
+        ["operation"] = operation.Operation,
+        ["timeoutMs"] = timeout.TotalMilliseconds,
+    });
+
+    void TimedOut(Dictionary<string, object?> fields)
+    {
+        Log(FitzLogLevel.Warn, "fitz.request.timeout", fields);
         Counter("fitz.request.timeout");
         FitzDiagnostics.RequestTimeouts.Add(1);
     }
