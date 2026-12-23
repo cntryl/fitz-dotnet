@@ -1,3 +1,6 @@
+using System.Net.Sockets;
+using System.Net.WebSockets;
+
 namespace Cntryl.Fitz;
 
 /// <summary>
@@ -24,8 +27,8 @@ public static class Retryability
             TimeoutException => true,
             RequestTimeoutException => true,
             ConnectionException => true,
-            _ => error is IOException
-                || IsRetryableDomainError(error),
+            IOException or SocketException or WebSocketException => true,
+            _ => IsRetryableDomainError(error),
         };
     }
 

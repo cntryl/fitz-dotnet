@@ -19,7 +19,7 @@ static class FrameCodec
 
         if (encodedLength > MaxTransportFrameSize)
         {
-            throw new ProtocolException($"Encoded frame length {encodedLength} exceeds the 1 MiB Wire 3 limit.");
+            throw ProtocolException.BeforeSend($"Encoded frame length {encodedLength} exceeds the 1 MiB Wire 3 limit.");
         }
 
         return encodedLength;

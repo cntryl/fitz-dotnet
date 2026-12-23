@@ -30,7 +30,7 @@ static class WorkloadClient
             return 0;
         }
         catch (Exception error) when (error is FitzException or InvalidOperationException or WebSocketException or OperationCanceledException
-            or IOException or UnauthorizedAccessException or AuthenticationFailedException
+            or TimeoutException or IOException or UnauthorizedAccessException or AuthenticationFailedException
             or AwsServiceException or AwsClientException)
         {
             await Console.Error.WriteLineAsync("Fitz connection failed. Check the endpoint, identity configuration, and broker grant.")
