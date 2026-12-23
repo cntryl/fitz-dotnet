@@ -64,6 +64,7 @@ public sealed class KvDirectory<T, TKey>
 {
     const byte CursorVersion = 1;
     const int FingerprintLength = 16;
+    const int CursorHeaderLength = sizeof(byte) + FingerprintLength + sizeof(int);
     readonly string _name;
     readonly JsonTypeInfo<T> _valueTypeInfo;
     readonly Func<T, TKey> _identity;
@@ -101,7 +102,7 @@ public sealed class KvDirectory<T, TKey>
         if (_options.DefaultPageSize <= 0 || _options.DefaultPageSize > _options.MaximumPageSize)
             throw new ArgumentOutOfRangeException(nameof(options), "DefaultPageSize must be within MaximumPageSize.");
 
-        if (_options.MaximumCursorBytes < CursorVersion + FingerprintLength + sizeof(int))
+        if (_options.MaximumCursorBytes < CursorHeaderLength)
             throw new ArgumentOutOfRangeException(nameof(options), "MaximumCursorBytes is too small.");
 
         if (_options.MaximumSerializedValueBytes <= 0)
@@ -137,10 +138,13 @@ public sealed class KvDirectory<T, TKey>
     {
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(value);
-        var bytes = Serialize(value);
-        var indexes = IndexKeys(value);
-        await transaction.InsertAsync(PrimaryKey(_identity(value)), bytes, ct).ConfigureAwait(false);
-        await PutIndexesAsync(transaction, indexes, bytes, ct).ConfigureAwait(false);
+        await InsertEncodedAsync(transaction, Encode(value), ct).ConfigureAwait(false);
+    }
+
+    static async ValueTask InsertEncodedAsync(IKvTransaction transaction, EncodedEntity value, CancellationToken ct)
+    {
+        await transaction.InsertAsync(value.Key, value.Bytes, ct).ConfigureAwait(false);
+        await PutIndexesAsync(transaction, value.Indexes, value.Bytes, ct).ConfigureAwait(false);
     }
 
     /// <summary>Replaces a known previous value without reading, maintaining every configured index.</summary>
@@ -168,17 +172,23 @@ public sealed class KvDirectory<T, TKey>
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(current);
-        var previousIdentity = _identity(previous);
+        await ReplaceEncodedAsync(transaction, previous, Encode(current), ct).ConfigureAwait(false);
+    }
 
-        if (!EqualityComparer<TKey>.Default.Equals(previousIdentity, _identity(current)))
+    async ValueTask ReplaceEncodedAsync(
+        IKvTransaction transaction,
+        T previous,
+        EncodedEntity current,
+        CancellationToken ct
+    )
+    {
+        // Compare what is stored: an identity type such as byte[] has no value equality of its own.
+        if (!PrimaryKey(_identity(previous)).Span.SequenceEqual(current.Key.Span))
             throw new ArgumentException("A replacement cannot change the entity identity.", nameof(current));
 
-        var bytes = Serialize(current);
-        var previousIndexes = IndexKeys(previous);
-        var currentIndexes = IndexKeys(current);
-        await DeleteIndexesAsync(transaction, previousIndexes, ct).ConfigureAwait(false);
-        await transaction.PutAsync(PrimaryKey(previousIdentity), bytes, ct).ConfigureAwait(false);
-        await PutIndexesAsync(transaction, currentIndexes, bytes, ct).ConfigureAwait(false);
+        await DeleteIndexesAsync(transaction, IndexKeys(previous), ct).ConfigureAwait(false);
+        await transaction.PutAsync(current.Key, current.Bytes, ct).ConfigureAwait(false);
+        await PutIndexesAsync(transaction, current.Indexes, current.Bytes, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -223,13 +233,14 @@ public sealed class KvDirectory<T, TKey>
     {
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(value);
-        var key = PrimaryKey(_identity(value));
-        var existing = await transaction.GetAsync(key, ct).ConfigureAwait(false);
+        // Encoded before the read, so a value that cannot be written sends nothing.
+        var current = Encode(value);
+        var existing = await transaction.GetAsync(current.Key, ct).ConfigureAwait(false);
 
         if (existing is KvFound { Value: var stored })
-            await ReplaceAsync(transaction, ReadStored(stored, readStored), value, ct).ConfigureAwait(false);
+            await ReplaceEncodedAsync(transaction, ReadStored(stored, readStored), current, ct).ConfigureAwait(false);
         else
-            await InsertAsync(transaction, value, ct).ConfigureAwait(false);
+            await InsertEncodedAsync(transaction, current, ct).ConfigureAwait(false);
     }
 
     /// <summary>Deletes a known value and all its configured index rows without reading first.</summary>
@@ -463,17 +474,21 @@ public sealed class KvDirectory<T, TKey>
             }
 
             var processed = records.Take(limit).ToArray();
+            // Built before the commit: a caller without the cursor could not continue after this page.
+            var next = records.Count > limit ? EncodeCursor(fingerprint, processed[^1].Key) : null;
 
             foreach (var record in processed)
             {
                 var value = Deserialize(record.Value);
 
                 foreach (var key in IndexKeys(index, value))
+                {
+                    EnsureFitsCursor(key, index);
                     await transaction.PutAsync(key, record.Value, ct).ConfigureAwait(false);
+                }
             }
 
             await transaction.CommitAsync(durability, ct).ConfigureAwait(false);
-            var next = records.Count > limit ? EncodeCursor(fingerprint, processed[^1].Key) : null;
             return new KvDirectoryBackfillPage(processed.Length, next);
         }
     }
@@ -536,6 +551,40 @@ public sealed class KvDirectory<T, TKey>
             foreach (var key in index)
                 await transaction.DeleteAsync(key, ct).ConfigureAwait(false);
         }
+    }
+
+    // Everything a write stores for one entity, worked out and checked before anything is sent.
+    readonly record struct EncodedEntity(ReadOnlyMemory<byte> Key, byte[] Bytes, ReadOnlyMemory<byte>[][] Indexes);
+
+    EncodedEntity Encode(T value)
+    {
+        var bytes = Serialize(value);
+        var key = PrimaryKey(_identity(value));
+        var indexes = IndexKeys(value);
+        EnsureFitsCursor(key);
+
+        for (var position = 0; position < _indexes.Length; position++)
+        {
+            foreach (var indexKey in indexes[position])
+                EnsureFitsCursor(indexKey, _indexes[position]);
+        }
+
+        return new EncodedEntity(key, bytes, indexes);
+    }
+
+    // Any row can be the last one of a page, and its key then becomes the cursor. Only writes check this,
+    // so rows that are already stored with a longer key can still be read and deleted.
+    void EnsureFitsCursor(ReadOnlyMemory<byte> key, KvDirectoryIndex<T>? index = null)
+    {
+        var maximum = _options.MaximumCursorBytes - CursorHeaderLength;
+
+        if (key.Length <= maximum)
+            return;
+
+        var row = index is null ? "primary key" : $"key for index '{index.Name}'";
+        throw new InvalidOperationException(
+            $"The {row} is {key.Length} bytes long, but a page can only continue after a key of at most {maximum} " +
+            $"bytes. Shorten the key or raise {nameof(KvDirectoryOptions)}.{nameof(KvDirectoryOptions.MaximumCursorBytes)}.");
     }
 
     ReadOnlyMemory<byte> PrimaryKey(TKey identity) =>
@@ -738,11 +787,11 @@ public sealed class KvDirectory<T, TKey>
 
     string EncodeCursor(byte[] fingerprint, ReadOnlyMemory<byte> key)
     {
-        var payload = new byte[CursorVersion + FingerprintLength + sizeof(int) + key.Length];
+        var payload = new byte[CursorHeaderLength + key.Length];
         payload[0] = CursorVersion;
         fingerprint.CopyTo(payload, 1);
         BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(1 + FingerprintLength), key.Length);
-        key.Span.CopyTo(payload.AsSpan(1 + FingerprintLength + sizeof(int)));
+        key.Span.CopyTo(payload.AsSpan(CursorHeaderLength));
 
         if (payload.Length > _options.MaximumCursorBytes)
             throw new InvalidOperationException("The generated cursor exceeds MaximumCursorBytes.");
@@ -763,7 +812,7 @@ public sealed class KvDirectory<T, TKey>
             var payload = Convert.FromBase64String(cursor);
 
             if (payload.Length > _options.MaximumCursorBytes ||
-                payload.Length < CursorVersion + FingerprintLength + sizeof(int) ||
+                payload.Length < CursorHeaderLength ||
                 payload[0] != CursorVersion)
             {
                 throw InvalidCursor("The cursor has an invalid format or version.", paramName);
@@ -781,12 +830,11 @@ public sealed class KvDirectory<T, TKey>
             }
 
             var keyLength = BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(1 + FingerprintLength));
-            var keyOffset = 1 + FingerprintLength + sizeof(int);
 
-            if (keyLength <= 0 || keyLength != payload.Length - keyOffset)
+            if (keyLength <= 0 || keyLength != payload.Length - CursorHeaderLength)
                 throw InvalidCursor("The cursor key length is invalid.", paramName);
 
-            return payload.AsMemory(keyOffset, keyLength);
+            return payload.AsMemory(CursorHeaderLength, keyLength);
         }
         catch (FormatException error)
         {

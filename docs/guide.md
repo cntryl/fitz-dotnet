@@ -313,6 +313,10 @@ Primary-key pages are ascending and bounded, and use their own route-bound opaqu
 They read the primary rows already maintained by the directory, including historical rows, so
 they require no secondary index, backfill, migration marker, or request-path write.
 
+A cursor carries the last key of its page, so every primary key and index key must fit one. With the
+default `KvDirectoryOptions.MaximumCursorBytes` of 2,048, a key can be 2,027 bytes long. A write with a
+longer key fails before it sends anything; raise the option if your keys are longer.
+
 `UpsertAsync` reads the previous primary record so it can remove old index rows. Hot paths that
 already know the previous value use `ReplaceAsync(previous, current)` instead. To add an index
 generation, deploy a schema containing both generations (ordinary writes then dual-write), backfill
