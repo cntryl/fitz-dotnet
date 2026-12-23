@@ -225,6 +225,10 @@ sealed class FitzConnection : IAsyncDisposable
 
         return timeout + extra;
     }
+
+    /// <summary>Whether the client is being closed, which ends every subscription normally.</summary>
+    internal bool IsClosing => _closeRequested;
+
     internal int SubscriptionBufferCapacity => _config.ResolvedAsyncHandlers.SubscriptionBufferCapacity;
     // Read from a field rather than through the source: a retired source is disposed once
     // cancelled, and CancellationTokenSource.Token throws after disposal.

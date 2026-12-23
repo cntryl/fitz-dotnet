@@ -276,7 +276,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 Action? onDrop = _connection is { HasNotificationMetrics: true }
                     ? () => RecordNotificationDrop("local_delivery", 1)
                     : null;
-                SubscriptionPump.Start(registration, handler, _dispatchAsyncHandler, onDrop);
+                Func<bool>? isClosing = _connection is { } connection ? () => connection.IsClosing : null;
+                SubscriptionPump.Start(registration, handler, _dispatchAsyncHandler, onDrop, isClosing);
             }
 
             var reader = registration.Channel.Reader;
