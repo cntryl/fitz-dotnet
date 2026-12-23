@@ -2,13 +2,34 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- FITZ003, an error by default, reports discarded subscriptions in every domain, and discarded
+  handles when the call ends in `.ConfigureAwait(...)`. Code that drops these handles stops building
+  until it keeps them. To phase it in, set `dotnet_diagnostic.FITZ003.severity = warning`. (#162)
+- Invalid constant addresses passed to `ILeaseClient.SubscribeAsync` (FITZ002) and
+  `INoticeClient.PublishWithAckAsync` (FITZ001) fail the build. The client already rejected them at
+  run time. (#161)
+- Every lease acquisition is its own owner, so callers that share a client exclude each other. A
+  client can no longer take back a lease it failed to release; it waits for the lease to expire.
+  `LeaseInfo.Owner` and `LeaseListItem.OwnerId` now change with every acquisition. (#121)
+- A connection that closes before HELLO fails with `ConnectionException` instead of
+  `AuthenticationException`, and the client can connect again. `TokenProvider` is called before the
+  transport opens. (#124)
+- RPC calls and one-way sends report a socket that breaks during the send as `ConnectionException`,
+  as requests already did. They used to throw the socket's own `IOException`, `SocketException` or
+  `WebSocketException`, which is now the inner exception. (#140)
+- `KvDirectoryQuery.WithPrefix` matches whole key parts: a prefix of `acme` no longer returns rows of
+  `acme2`. A cursor from an earlier version that stopped on such a row is rejected as
+  `InvalidCursor`. (#127)
+- Directory writes and backfills reject a primary or index key that is too long for a page cursor
+  (2,027 bytes by default; raise `KvDirectoryOptions.MaximumCursorBytes`). (#156)
+
 ### Behavior changes
 
 Leases
 
-- Every lease acquisition is its own owner, so callers that share a client exclude each other. A
-  client can no longer take back a lease it failed to release; it waits for the lease to expire.
-  `LeaseInfo.Owner` and `LeaseListItem.OwnerId` now change with every acquisition. (#121)
+- A lease that the broker grants after its caller canceled or timed out is released at once. (#121)
 - `WithLeaseAsync` releases the lease when the caller cancels during a renewal, which can delay its
   return by up to five seconds. It cancels the callback at once when the process was suspended for a
   whole TTL. (#150)
@@ -18,9 +39,6 @@ Leases
 
 Connection
 
-- A connection that closes before HELLO fails with `ConnectionException` instead of
-  `AuthenticationException`, and the client can connect again. `TokenProvider` is called before the
-  transport opens. (#124)
 - A token rejected during a reconnect ends reconnection and closes the client, as documented. The
   client used to keep retrying. (#125)
 - Cancelling a request no longer closes the connection it shares, and returns at once instead of
@@ -33,7 +51,9 @@ Connection
 - A request holds its in-flight slot for as long as the broker counts it: an RPC call until it ends,
   and a canceled or timed-out request until its late response. With the broker's limit of 64, at most
   62 RPC calls are open at once and more calls wait. If late responses stay overdue and block new
-  requests for a whole `Timeout`, the client reconnects. (#131)
+  requests for a whole `Timeout`, the client reconnects. Brokers affected by cntryl/fitz#607 do not
+  free the slot of a running call that is canceled, so many cancellations on one connection still
+  end in a refused request and a reconnect. (#131)
 - Lease renew and release keep the reserved request slot, and lease acquire no longer has priority.
   Queue complete, nack and extend go ahead of other waiting requests, and requests that the broker may
   hold leave a slot free for short ones. One-way sends no longer wait for a slot. (#132)
@@ -57,7 +77,9 @@ Telemetry
 RPC
 
 - A worker handler that runs out of time, or returns without a final frame, fails the call with
-  `RpcTimeout` or `RpcBackendError` instead of leaving the caller waiting. (#122)
+  `RpcTimeout` or `RpcBackendError` instead of leaving the caller waiting. A handler that fails
+  because a call it made timed out reports `RpcTimeout` too. When a call's own `timeout` ends, the
+  caller can now get that `RpcException` instead of an `OperationCanceledException`. (#122)
 - RPC handlers are limited by each worker's `MaxConcurrency` by default, not by the processor count.
   Set `AsyncHandlerOptions.MaxConcurrency` to keep a limit per client. (#144)
 - `AsyncHandlerOptions.SubscriptionBufferCapacity` also sizes the response buffer of each RPC
@@ -88,23 +110,9 @@ KV, Stream and Queue
 
 `KvDirectory` and `InMemoryKvClient`
 
-- `KvDirectoryQuery.WithPrefix` matches whole key parts: a prefix of `acme` no longer returns rows of
-  `acme2`. A cursor from an earlier version that stopped on such a row is rejected as
-  `InvalidCursor`. (#127)
-- Directory writes and backfills reject a primary or index key that is too long for a page cursor
-  (2,027 bytes by default; raise `KvDirectoryOptions.MaximumCursorBytes`). (#156)
 - `InMemoryKvClient` fails like the real client: broker errors carry their class and effect, so
   conflicts are retryable; failures arrive on the returned task; `Completion` faults on overflow and
   ends on `Reset`; and routes follow the shared grammar. (#164)
-
-Analyzers
-
-- FITZ003, an error by default, reports discarded subscriptions in every domain, and discarded
-  handles when the call ends in `.ConfigureAwait(...)`. Code that drops these handles stops building
-  until it keeps them. To phase it in, set `dotnet_diagnostic.FITZ003.severity = warning`. (#162)
-- Invalid constant addresses passed to `ILeaseClient.SubscribeAsync` (FITZ002) and
-  `INoticeClient.PublishWithAckAsync` (FITZ001) fail the build. The client already rejected them at
-  run time. (#161)
 
 ### Additions
 

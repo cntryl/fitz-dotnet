@@ -248,6 +248,14 @@ was sent holds one until its late response. All slots are free again when the se
 If the broker leaves abandoned requests unanswered and no similar request gets a slot for a
 whole `ClientConfig.Timeout`, the client resets the connection to get those slots back.
 
+Keep `MaxInFlightRequests` above 2 for a client that makes RPC calls or waits for leases or queue
+messages. At 2 or less, one of those holds the only slot that is not kept for lease renewals, so
+every other request on the client waits until it ends.
+
+Some brokers do not free the slot of a running RPC call that is canceled
+([cntryl/fitz#607](https://github.com/cntryl/fitz/issues/607)). A client that cancels many calls on
+one connection then reaches the broker's limit, and reconnects.
+
 Overlapping RPC worker patterns use available matching handler capacity. When broker and
 local capacity become available in different orders, admitted calls wait locally within a
 bounded queue; their cancellation and remaining budget still apply during that wait.
@@ -419,6 +427,10 @@ timeout, ct)` adds an end-to-end budget, capped at one day. Worker
 time waiting in the local dispatcher. The handler token is cancelled by broker
 cancellation, local budget expiry, or connection loss.
 
+When the budget runs out, whoever notices first ends the call. The caller gets an
+`OperationCanceledException` from its own clock, or an `RpcException` with
+`FitzErrorCodes.RpcTimeout` from the worker or the broker. Handle both as a timeout.
+
 For an A → B → C chain, B passes both the remaining budget and its handler token:
 
 ```csharp
@@ -489,7 +501,8 @@ The caller buffers `AsyncHandlerOptions.SubscriptionBufferCapacity` frames per c
 default. If it falls further behind, the call fails with `SubscriptionBackpressureException`.
 If the handler finishes without marking one, the SDK ends the call with an error: `RpcTimeout`
 (6007) when the call's budget or `AsyncHandlerOptions.Timeout` ran out, `RpcBackendError` (6006)
-otherwise. A call the broker cancelled needs no final frame.
+otherwise. A handler that throws is reported the same way, and also as `RpcTimeout` when it throws
+the `RpcTimeout` of a call it made. A call the broker cancelled needs no final frame.
 
 A worker handles one call at a time unless `RpcWorkerOptions.MaxConcurrency` allows more. That is
 the only limit by default, whatever the processor count, so a handler may call another worker on
@@ -526,13 +539,15 @@ without asking the broker. Cancelling your own token cancels the callback at onc
 the lease. If a renewal is in flight, `WithLeaseAsync` first waits for its answer, for at most five
 seconds, because only a lease that is known to be held is released.
 
-Each acquisition is its own owner. Two callers that share one client therefore exclude each other
-just as two processes do: the second fails with `FitzErrorCodes.LeaseHeld`, or takes its own place
-in the broker's queue if it waits. The cost is that a client cannot take back a lease it failed to
-release. After a failed release, an `ILease` that was dropped without one, or a cancelled wait that
-the broker granted anyway, the same client waits for the old lease to expire, like any other
-client. The owner values that `QueryAsync` and `ListAsync` report name one acquisition, not a client
-or a process.
+Canceling a waiting acquire ends only your wait. If the broker grants the lease anyway, the client
+releases it as soon as the grant arrives.
+
+Each acquisition is its own owner. Two callers that share one client therefore exclude each
+other just as two processes do: the second fails with `FitzErrorCodes.LeaseHeld`, or takes its
+own place in the broker's queue if it waits. The cost is that a client cannot take back a lease
+it failed to release. After a failed release, or an `ILease` that was dropped without one, the
+same client waits for the old lease to expire, like any other client. The owner values that
+`QueryAsync` and `ListAsync` report name one acquisition, not a client or a process.
 
 Lease renew and release take priority over other operations waiting on the same connection.
 The SDK reserves one active slot and one waiting slot for them when the respective limit is

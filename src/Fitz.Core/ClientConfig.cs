@@ -62,6 +62,8 @@ public sealed record ClientConfig(Uri Url)
     /// Requests the broker may hold, such as a queue reserve or an RPC call, leave a second slot
     /// free for short requests when it exceeds two. An RPC call holds its slot until it ends, and
     /// a request canceled or timed out after it was sent holds its slot until its late response.
+    /// With a limit of 2 or less, one open RPC call or waiting request blocks every other request
+    /// except lease renewals and releases.
     /// </remarks>
     public int MaxInFlightRequests { get; init; } = 256;
 

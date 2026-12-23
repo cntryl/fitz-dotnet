@@ -28,7 +28,11 @@ public interface IRpcClient
     /// <param name="timeout">End-to-end budget propagated to supporting workers.</param>
     /// <param name="ct">Cancellation token for the call.</param>
     /// <returns>A single-use response sequence and its cancellation outcome. The first MoveNextAsync sends the request.</returns>
-    /// <remarks>Buffers response frames like the overload without a budget.</remarks>
+    /// <remarks>
+    /// Buffers response frames like the overload without a budget. When the budget runs out, the
+    /// sequence throws <see cref="OperationCanceledException"/>, or <c>RpcException</c> with
+    /// <c>FitzErrorCodes.RpcTimeout</c> if the worker or the broker reports it first.
+    /// </remarks>
     RpcCall CallStreamingAsync(string route, ReadOnlyMemory<byte> body, TimeSpan? timeout, CancellationToken ct = default);
 
     /// <summary>
