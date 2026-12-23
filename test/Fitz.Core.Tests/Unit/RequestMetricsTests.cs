@@ -77,6 +77,31 @@ public sealed class RequestMetricsTests
     }
 
     [Fact]
+    public async Task ShouldCountRequestGivenNoConnectionWhenReplyWouldOpenSomething()
+    {
+        // Arrange
+        await using var transport = new TestQueuedTransport();
+        var meter = new MeterRecorder();
+        await using var client = new FitzClient(new ClientConfig(transport.Url)
+        {
+            TransportFactory = _ => transport,
+            Reconnect = new ReconnectOptions(false),
+            Observability = new FitzObservabilityOptions(Meter: meter),
+        });
+
+        // Act
+        await Assert.ThrowsAsync<ConnectionException>(() => client.Lease.AcquireAsync("lease://prod/app/leader", TimeSpan.FromMinutes(1)));
+        await Assert.ThrowsAsync<ConnectionException>(() => client.Kv.BeginAsync("kv://prod/app/rows"));
+        await Assert.ThrowsAsync<ConnectionException>(() => client.Stream.BeginAsync("stream://prod/app/events"));
+        await Assert.ThrowsAsync<ConnectionException>(() => client.Queue.ReserveAsync("queue://prod/app/jobs", TimeSpan.FromMinutes(1)));
+
+        // Assert
+        Assert.Equal(["acquire", "begin", "begin", "reserve"], meter.Attribute("fitz.request.count", "operation"));
+        Assert.All(meter.Attribute("fitz.request.count", "outcome"), static outcome => Assert.Equal("not_sent", outcome));
+        Assert.Equal(4, meter.Named("fitz.request.duration").Count);
+    }
+
+    [Fact]
     public async Task ShouldCountDroppedNotificationGivenNoSubscriptionWhenFrameArrives()
     {
         // Arrange

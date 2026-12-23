@@ -128,6 +128,112 @@ public sealed class WithdrawalLimitTests
         Assert.True(client.IsConnected);
     }
 
+    [Fact]
+    public async Task ShouldUnregisterGivenSecondCallerAlsoGivesUpWhenFirstRegistrationIsWrittenLate()
+    {
+        // Arrange
+        await using var transport = new LateWriteTransport(MessageTypes.RpcSubscribeWorker);
+        var sent = new SentFrameReader(transport.Inner);
+        await using var client = new FitzClient(new ClientConfig(transport.Url)
+        {
+            TransportFactory = _ => transport,
+            MaxInFlightRequests = 2,
+            Reconnect = new ReconnectOptions(false),
+        });
+        await client.ConnectAsync();
+        using var firstCaller = new CancellationTokenSource();
+        using var secondCaller = new CancellationTokenSource();
+        var first = client.Rpc.RegisterWorkerAsync(Worker, Ignore, ct: firstCaller.Token);
+        await transport.Admitted.Task.WaitAsync(Deadline);
+        await firstCaller.CancelAsync();
+        var firstError = await Record.ExceptionAsync(() => first.WaitAsync(Deadline));
+
+        // The first registration keeps the only slot until it is answered, so the second is never sent.
+        var second = client.Rpc.RegisterWorkerAsync(Worker, Ignore, ct: secondCaller.Token);
+        transport.Resume.SetResult();
+        await sent.NextAsync(MessageTypes.RpcSubscribeWorker);
+
+        // Act
+        await secondCaller.CancelAsync();
+        var secondError = await Record.ExceptionAsync(() => second.WaitAsync(Deadline));
+        transport.Inner.QueueResponse(MessageTypes.RpcUnsubscribeWorker, WorkerReply);
+        transport.Inner.QueueResponse(MessageTypes.RpcSubscribeWorker, WorkerReply);
+        await sent.NextAsync(MessageTypes.RpcUnsubscribeWorker);
+
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(firstError);
+        Assert.IsAssignableFrom<OperationCanceledException>(secondError);
+        Assert.Equal(1, sent.Count(MessageTypes.RpcSubscribeWorker));
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task ShouldTimeOutGivenLateReplyIsBeingWithdrawnWhenSubscribingToOtherPattern()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var calls = new QueuedCalls();
+        await using var transport = new TestQueuedTransport();
+        var sent = new SentFrameReader(transport);
+        await using var client = new FitzClient(calls.Configure(transport), time);
+        await client.ConnectAsync();
+        using var caller = new CancellationTokenSource();
+        var abandoned = client.Notice.SubscribeAsync(Pattern, caller.Token);
+        await sent.NextAsync(MessageTypes.NoticeSubscribe);
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned.WaitAsync(Deadline));
+        using var stop = new CancellationTokenSource();
+        await calls.StartAsync(client, count: 1, queued: 1, stop.Token);
+
+        // The call takes the slot that the late reply frees, so the withdrawal cannot be sent.
+        transport.QueueResponse(MessageTypes.NoticeSubscribe, SubscribeReply(55));
+        await sent.NextAsync(MessageTypes.RpcRequest);
+
+        // Act
+        var subscribing = client.Notice.SubscribeAsync(Other);
+        await AdvanceUntilCompletedAsync(time, subscribing);
+        var error = await Record.ExceptionAsync(() => subscribing.WaitAsync(TimeSpan.Zero));
+
+        // Assert
+        Assert.IsType<RequestTimeoutException>(error);
+        Assert.True(FitzRequestOutcome.WasNotSent(error));
+        Assert.True(client.IsConnected);
+        await stop.CancelAsync();
+    }
+
+    [Fact]
+    public async Task ShouldTimeOutGivenSubscriptionIsBeingWithdrawnWhenUnsubscribingAll()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var calls = new QueuedCalls();
+        await using var transport = new TestQueuedTransport();
+        await using var client = new FitzClient(calls.Configure(transport), time);
+        await client.ConnectAsync();
+        transport.QueueResponse(MessageTypes.NoticeSubscribe, SubscribeReply(55));
+        var handle = await client.Notice.SubscribeAsync(Pattern);
+        using var stop = new CancellationTokenSource();
+        await calls.StartAsync(client, count: 1 + QueuedCalls.QueueSize, queued: QueuedCalls.QueueSize, stop.Token);
+
+        // The queue is full, so the withdrawal is refused at once and goes on in the background.
+        await handle.DisposeAsync().AsTask().WaitAsync(Deadline);
+
+        // Act
+        var unsubscribing = client.Notice.UnsubscribeAllAsync();
+        var subscribing = client.Notice.SubscribeAsync(Other);
+        await AdvanceUntilCompletedAsync(time, Task.WhenAll(unsubscribing, subscribing));
+        var error = await Record.ExceptionAsync(() => unsubscribing.WaitAsync(TimeSpan.Zero));
+        var subscribeError = await Record.ExceptionAsync(() => subscribing.WaitAsync(TimeSpan.Zero));
+
+        // Assert
+        Assert.IsType<RequestTimeoutException>(error);
+        Assert.True(FitzRequestOutcome.WasNotSent(error));
+        Assert.NotNull(subscribeError);
+        Assert.True(FitzRequestOutcome.WasNotSent(subscribeError));
+        Assert.True(client.IsConnected);
+        await stop.CancelAsync();
+    }
+
     static ValueTask Ignore(RpcRequest request, IRpcResponseWriter writer, CancellationToken ct) => ValueTask.CompletedTask;
 
     static ClientConfig BusyConfig(TestQueuedTransport transport) => new(transport.Url)
@@ -149,6 +255,18 @@ public sealed class WithdrawalLimitTests
             await sent.NextAsync(MessageTypes.NoticePublish);
     }
 
+    // Five simulated minutes, ten times the request timeout.
+    static async Task AdvanceUntilCompletedAsync(ManualTimeProvider time, Task task)
+    {
+        for (var i = 0; i < 60 && !task.IsCompleted; i++)
+        {
+            time.Advance(TimeSpan.FromSeconds(5));
+            await Task.Delay(TimeSpan.FromMilliseconds(20));
+        }
+
+        Forget(task);
+    }
+
     static void Forget(Task task) =>
         _ = task.ContinueWith(static done => _ = done.Exception, TaskScheduler.Default);
 
@@ -168,6 +286,49 @@ public sealed class WithdrawalLimitTests
         TestErrorEnvelope.Write(writer, FitzErrorCodes.NoticeSubscriptionLimit);
         writer.WriteString("refused");
         return writer.Build();
+    }
+
+    // RPC calls keep their slots for as long as they run, so unlike requests they never time out here.
+    // One slot and one place in the queue are kept for lease renewals.
+    sealed class QueuedCalls
+    {
+        internal const int QueueSize = 3;
+
+        readonly TaskCompletionSource _queued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int _expected = int.MaxValue;
+
+        internal ClientConfig Configure(TestQueuedTransport transport) => new(transport.Url)
+        {
+            TransportFactory = _ => transport,
+            Timeout = RequestTimeout,
+            MaxInFlightRequests = 2,
+            MaxRequestQueueSize = QueueSize + 1,
+            Reconnect = new ReconnectOptions(false),
+            Observability = new FitzObservabilityOptions(Meter: new MeterRecorder { OnGauge = Observe }),
+        };
+
+        internal async Task StartAsync(FitzClient client, int count, int queued, CancellationToken ct)
+        {
+            Volatile.Write(ref _expected, queued);
+
+            for (var i = 0; i < count; i++)
+                Forget(RunAsync(client, ct));
+
+            await _queued.Task.WaitAsync(Deadline, CancellationToken.None);
+        }
+
+        void Observe(string name, double value)
+        {
+            if (name == "fitz.request_gate.queued" && value >= Volatile.Read(ref _expected))
+                _queued.TrySetResult();
+        }
+
+        static async Task RunAsync(FitzClient client, CancellationToken ct)
+        {
+            await foreach (var _ in client.Rpc.CallStreamingAsync(Worker, ReadOnlyMemory<byte>.Empty, TimeSpan.FromHours(20), ct))
+            {
+            }
+        }
     }
 
     // Like the real transports, it writes one frame at a time, and checks whether a frame is still
