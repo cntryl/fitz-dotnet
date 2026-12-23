@@ -626,6 +626,11 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     /// </remarks>
     internal IDisposable RegisterReconnectListener(Action listener) => _reconnectListeners.Add(listener);
 
+    /// <summary>
+    /// Registers a listener that runs when the connection is lost, before any new session starts.
+    /// </summary>
+    internal IDisposable? RegisterDisconnectListener(Action listener) => _registerOnDisconnect?.Invoke(listener);
+
     /// <inheritdoc />
     public async Task<ILeaseInventoryObserver> ObserveAsync(
         string pattern,

@@ -14,15 +14,22 @@ public interface ILeaseInventoryObserver : IAsyncDisposable
 {
     /// <summary>
     /// The current observed view: route to its most recently known <see cref="LeaseListItem"/>.
-    /// This is a live snapshot reference that is safe to read concurrently with updates.
+    /// This is a live snapshot reference that is safe to read concurrently with updates. It keeps
+    /// the last known inventory while <see cref="IsReady"/> is <see langword="false"/>.
     /// </summary>
     IReadOnlyDictionary<string, LeaseListItem> View { get; }
 
     /// <summary>
     /// <see langword="true"/> once the initial bootstrap (subscribe, list, drain) has completed
     /// and <see cref="View"/> reflects a consistent snapshot. Goes back to <see langword="false"/>
-    /// while a reconnect-triggered rebootstrap is in progress.
+    /// as soon as the connection is lost or notifications may have been missed, and stays so until
+    /// the next complete LIST has been installed.
     /// </summary>
+    /// <remarks>
+    /// A reconnect does not wait for that LIST, so the client can be connected while the observer is
+    /// not ready yet. While the observer is ready, <see cref="View"/> can trail a change by the LIST
+    /// that picks it up. A LIST that fails is repeated with a growing delay of at most a few seconds.
+    /// </remarks>
     bool IsReady { get; }
 
     /// <summary>
