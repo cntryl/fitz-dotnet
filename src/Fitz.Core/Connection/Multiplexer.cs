@@ -361,7 +361,7 @@ sealed class Multiplexer : IDisposable
     )
     {
         ArgumentNullException.ThrowIfNull(send);
-        return RequestCoreAsync(new PendingRequest(this, messageType, correlationId, timeout, null, ct), frameData, send, expectedSession, ct);
+        return RequestCoreAsync(new PendingRequest(this, messageType, correlationId, timeout, null, null, ct), frameData, send, expectedSession, ct);
     }
 
     /// <summary>Sends a correlated request frame on a transport and awaits its response.</summary>
@@ -371,6 +371,7 @@ sealed class Multiplexer : IDisposable
     /// <param name="timeout">Deadline for the first response frame, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
     /// <param name="correlationId">Non-zero identifier the broker echoes on the response.</param>
     /// <param name="session">The session that owns <paramref name="transport"/>.</param>
+    /// <param name="onWriteStarted">Runs when the frame starts to write, on any thread. Must not throw.</param>
     /// <param name="ct">Cancellation token for the request.</param>
     /// <returns>The response payload.</returns>
     internal Task<byte[]> RequestAsync(
@@ -380,9 +381,11 @@ sealed class Multiplexer : IDisposable
         TimeSpan timeout,
         ulong correlationId,
         CancellationToken session,
+        Action? onWriteStarted,
         CancellationToken ct
     ) =>
-        RequestCoreAsync(new PendingRequest(this, messageType, correlationId, timeout, transport, ct), frameData, null, session, ct);
+        RequestCoreAsync(
+            new PendingRequest(this, messageType, correlationId, timeout, transport, onWriteStarted, ct), frameData, null, session, ct);
 
     async Task<byte[]> RequestCoreAsync(
         PendingRequest request,
@@ -632,6 +635,7 @@ sealed class Multiplexer : IDisposable
         readonly Multiplexer _owner;
         readonly ushort _messageType;
         readonly ITransport? _transport;
+        readonly Action? _onWriteStarted;
         readonly CancellationToken _cancellationToken;
         readonly TaskCompletionSource<byte[]> _promise = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CompletionKind _completionKind;
@@ -644,6 +648,7 @@ sealed class Multiplexer : IDisposable
             ulong correlationId,
             TimeSpan timeout,
             ITransport? transport,
+            Action? onWriteStarted,
             CancellationToken ct
         )
         {
@@ -652,6 +657,7 @@ sealed class Multiplexer : IDisposable
             CorrelationId = correlationId;
             ResponseTimeout = timeout;
             _transport = transport;
+            _onWriteStarted = onWriteStarted;
             _cancellationToken = ct;
         }
 
@@ -688,12 +694,21 @@ sealed class Multiplexer : IDisposable
             }
         }
 
-        internal Task WriteAsync(byte[] frame, CancellationToken session, CancellationToken admission) =>
-            _transport is ITrackedTransport tracked
-                ? tracked.SendAsync(frame, this, session, admission)
-                : _transport!.SendAsync(frame, admission);
+        internal Task WriteAsync(byte[] frame, CancellationToken session, CancellationToken admission)
+        {
+            if (_transport is ITrackedTransport tracked)
+                return tracked.SendAsync(frame, this, session, admission);
 
-        void IWriteObserver.WriteStarted() => SetSendPhase(SendPhase.Writing);
+            // A custom transport cannot say when its write starts, so assume that it starts now.
+            _onWriteStarted?.Invoke();
+            return _transport!.SendAsync(frame, admission);
+        }
+
+        void IWriteObserver.WriteStarted()
+        {
+            SetSendPhase(SendPhase.Writing);
+            _onWriteStarted?.Invoke();
+        }
 
         internal void CompleteSend()
         {

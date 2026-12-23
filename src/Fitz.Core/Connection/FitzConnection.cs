@@ -485,9 +485,10 @@ sealed class FitzConnection : IAsyncDisposable
         ushort messageType,
         ReadOnlyMemory<byte> payload,
         CancellationToken session,
-        CancellationToken ct
+        CancellationToken ct,
+        Action? onWriteAttempt = null
     ) =>
-        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, ct).ConfigureAwait(false)).Payload;
+        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, ct, onWriteAttempt).ConfigureAwait(false)).Payload;
 
     ValueTask<SessionResponse> RequestInSessionCoreAsync(
         ushort messageType,
@@ -495,11 +496,12 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
-        CancellationToken ct
+        CancellationToken ct,
+        Action? onWriteAttempt = null
     )
         => _requestMetrics is { } metrics
-            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, ct)
-            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, ct);
+            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct)
+            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct);
 
     async ValueTask<SessionResponse> MeasureRequestAsync(
         RequestMetrics metrics,
@@ -508,6 +510,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onWriteAttempt,
         CancellationToken ct
     )
     {
@@ -515,7 +518,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
-            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, ct).ConfigureAwait(false);
+            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct).ConfigureAwait(false);
             metrics.CompleteResponse(messageType, started, response.Payload);
             return response;
         }
@@ -536,6 +539,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onWriteAttempt,
         CancellationToken ct
     )
     {
@@ -558,6 +562,7 @@ sealed class FitzConnection : IAsyncDisposable
                 ResponseTimeout(extraResponseTime),
                 correlationId,
                 session,
+                onWriteAttempt,
                 ct).ConfigureAwait(false);
 
             return new SessionResponse(response, session);
