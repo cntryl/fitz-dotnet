@@ -23,6 +23,7 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
     readonly TransportSendLock _sendLock = new();
     TcpClient? _client;
     NetworkStream? _stream;
+    bool _disposed;
 
     /// <summary>Creates a TCP transport.</summary>
     /// <param name="url">Broker endpoint.</param>
@@ -279,9 +280,21 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
     }
 
     /// <inheritdoc />
+    /// <remarks>Waits at most two seconds for a write in progress, then drops the connection.</remarks>
     public async Task CloseAsync(CancellationToken ct = default)
     {
-        await _sendLock.EnterForCloseAsync(ct).ConfigureAwait(false);
+        using var deadline = new TransportDeadline(TransportDeadline.CloseTimeout, _time, ct);
+
+        try
+        {
+            await _sendLock.EnterForCloseAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // A stalled write still holds the lock. Closing its socket ends it.
+            AbortFrameWrite();
+            return;
+        }
 
         try
         {
@@ -301,12 +314,18 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
         }
     }
 
-    /// <summary>Closes the connection and releases transport resources.</summary>
+    /// <summary>Fails queued sends, closes the connection and releases transport resources.</summary>
     /// <returns>A task that completes once cleanup finishes.</returns>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, true))
+        {
+            return;
+        }
+
+        await _sendLock.FailQueuedAsync().ConfigureAwait(false);
         await CloseAsync().ConfigureAwait(false);
-        _sendLock.Dispose();
+        await _sendLock.DisposeAsync().ConfigureAwait(false);
     }
 
     static async Task<int> ReadExactOrClosedAsync(NetworkStream stream, Memory<byte> buffer, CancellationToken ct)

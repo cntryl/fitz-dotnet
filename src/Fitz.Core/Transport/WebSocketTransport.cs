@@ -17,6 +17,7 @@ public sealed class WebSocketTransport : ITransport, ITrackedTransport
     readonly TimeProvider _time;
     readonly TransportSendLock _sendLock = new();
     WebSocket? _socket;
+    bool _disposed;
 
     /// <summary>Creates a WebSocket transport.</summary>
     public WebSocketTransport(
@@ -219,6 +220,9 @@ public sealed class WebSocketTransport : ITransport, ITrackedTransport
                 if (session.IsCancellationRequested)
                     throw;
 
+                if (!deadline.Token.IsCancellationRequested)
+                    throw new ConnectionException("WebSocket closed while a frame was being written.", exception);
+
                 throw new TimeoutException($"WebSocket send exceeded {_timeout}.", exception);
             }
             catch
@@ -352,9 +356,24 @@ public sealed class WebSocketTransport : ITransport, ITrackedTransport
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Waits at most two seconds in total for a write in progress and for the peer to answer the
+    /// close, then drops the connection.
+    /// </remarks>
     public async Task CloseAsync(CancellationToken ct = default)
     {
-        await _sendLock.EnterForCloseAsync(ct).ConfigureAwait(false);
+        using var deadline = new TransportDeadline(TransportDeadline.CloseTimeout, _time, ct);
+
+        try
+        {
+            await _sendLock.EnterForCloseAsync(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // A stalled write still holds the lock. Disposing its socket ends it.
+            Interlocked.Exchange(ref _socket, null)?.Dispose();
+            return;
+        }
 
         try
         {
@@ -369,8 +388,12 @@ public sealed class WebSocketTransport : ITransport, ITrackedTransport
             {
                 if (socket.State == WebSocketState.Open)
                 {
-                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "client closing", ct).ConfigureAwait(false);
+                    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "client closing", deadline.Token).ConfigureAwait(false);
                 }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // The peer did not answer in time. Disposing the socket drops the connection.
             }
             finally
             {
@@ -383,12 +406,18 @@ public sealed class WebSocketTransport : ITransport, ITrackedTransport
         }
     }
 
-    /// <summary>Closes the connection and releases transport resources.</summary>
+    /// <summary>Fails queued sends, closes the connection and releases transport resources.</summary>
     /// <returns>A task that completes once cleanup finishes.</returns>
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, true))
+        {
+            return;
+        }
+
+        await _sendLock.FailQueuedAsync().ConfigureAwait(false);
         await CloseAsync().ConfigureAwait(false);
-        _sendLock.Dispose();
+        await _sendLock.DisposeAsync().ConfigureAwait(false);
     }
 
     WebSocket EnsureSocket(bool beforeSend = false)

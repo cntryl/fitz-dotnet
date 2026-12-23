@@ -2,6 +2,9 @@ namespace Cntryl.Fitz;
 
 readonly struct TransportDeadline : IDisposable
 {
+    /// <summary>How long closing waits for a stalled write and a silent peer, together.</summary>
+    internal static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
+
     readonly CancellationTokenSource? _timeout;
     readonly CancellationTokenSource? _linked;
 
