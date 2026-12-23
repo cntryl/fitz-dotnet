@@ -23,6 +23,9 @@ sealed class RpcWorkerHost : IDisposable
     // How long the broker has to confirm that an abandoned registration is gone.
     static readonly TimeSpan WithdrawalBudget = TimeSpan.FromSeconds(5);
 
+    // A timer can fire early by up to one tick of the system clock.
+    static readonly TimeSpan TimerResolution = TimeSpan.FromMilliseconds(20);
+
     // Upper bound for registrations in flight while a reconnect restores them.
     const int MaxConcurrentRestores = 16;
 
@@ -436,13 +439,15 @@ sealed class RpcWorkerHost : IDisposable
 
                 try
                 {
-                    await writer.TryEndAsync(
-                        RpcWire.EncodeTerminalError(FitzErrorCodes.RpcBackendError, "Local RPC worker failed")).ConfigureAwait(false);
+                    var failure = RanOutOfTime(error)
+                        ? RpcWire.EncodeTerminalError(FitzErrorCodes.RpcTimeout, "Local RPC worker ran out of time", errorClass: 7)
+                        : RpcWire.EncodeTerminalError(FitzErrorCodes.RpcBackendError, "Local RPC worker failed");
+                    await writer.TryEndAsync(failure).ConfigureAwait(false);
                 }
                 catch (Exception sendError) when (ExceptionPolicy.IsRecoverable(sendError))
                 {
                     // The handler's failure is the one to report; the lost error frame only
-                    // means the caller times out instead of seeing RPC_BACKEND_ERROR.
+                    // means the caller times out instead of seeing this error.
                     throw new AggregateException(error, sendError);
                 }
 
@@ -469,8 +474,16 @@ sealed class RpcWorkerHost : IDisposable
             if (writer.IsEnded || cancelledByBroker || connectionClosed.IsCancellationRequested)
                 return;
 
-            var timedOut = ct.IsCancellationRequested || remaining == TimeSpan.Zero || budget is { IsCancellationRequested: true };
-            await EndUnfinishedAsync(writer, timedOut, reserved is not null, invocation.IsCancellationRequested).ConfigureAwait(false);
+            await EndUnfinishedAsync(writer, TimedOut(), reserved is not null, invocation.IsCancellationRequested).ConfigureAwait(false);
+
+            bool TimedOut() =>
+                ct.IsCancellationRequested || remaining == TimeSpan.Zero || budget is { IsCancellationRequested: true };
+
+            // Along a chain of calls the budget ends at the last worker first. That must still be a
+            // timeout for the first caller, whichever clock or error reports it here.
+            bool RanOutOfTime(Exception error) => TimedOut() ||
+                error is RpcException { DomainCode: FitzErrorCodes.RpcTimeout } ||
+                (error is OperationCanceledException && RemainingBudget(request, receivedAt) < TimerResolution);
         }
         catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
         {
