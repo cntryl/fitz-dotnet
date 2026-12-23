@@ -77,8 +77,10 @@ public sealed class RpcWorkerDisposalTests
         var broker = new RpcRegistrationBroker();
         using var rpc = broker.CreateClient();
         var worker = await RegisterAsync(rpc);
+        await broker.NextAsync(MessageTypes.RpcSubscribeWorker);
         var restore = broker.HoldNext(MessageTypes.RpcSubscribeWorker);
         var restoring = broker.ReconnectAsync();
+        await broker.NextAsync(MessageTypes.RpcSubscribeWorker);
         await worker.DisposeAsync();
 
         // Act
