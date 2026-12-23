@@ -89,7 +89,8 @@ sealed class FitzConnection : IAsyncDisposable
             OnMultiplexerError,
             exception => ScheduleConnectionLoss(exception),
             timeProvider: time,
-            metrics: _requestMetrics);
+            metrics: _requestMetrics,
+            onAbandonedSendFailed: ScheduleConnectionLoss);
         _requestGate = CreateRequestGate();
         _connectionClosedCts = new CancellationTokenSource();
         _connectionClosedToken = _connectionClosedCts.Token;
@@ -135,7 +136,7 @@ sealed class FitzConnection : IAsyncDisposable
 
             Volatile.Write(ref _capabilities, capabilities);
             var inFlightLimit = Math.Min(capabilities.MaxInFlightRequests, (uint)_config.MaxInFlightRequests);
-            _requestGate.SetMaxConcurrency((int)inFlightLimit);
+            _requestGate.SetMaxConcurrency((int)inFlightLimit, (int)Math.Min(capabilities.MaxInFlightRequests, int.MaxValue));
             authentication = _authFailure;
         }
         authentication?.TrySetResult(true);
@@ -572,24 +573,37 @@ sealed class FitzConnection : IAsyncDisposable
         if (expectedSession.HasValue)
             _ = CaptureTransportSession(expectedSession);
         else
-            await WaitForRequestReadyAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
+            await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
-        using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
-        var (requestTransport, session) = CaptureTransportSession(expectedSession);
-        var correlationId = NextCorrelationId();
-        var frame = EncodeRequestFrame(messageType, payload.Span, flags, correlationId);
+        var slot = await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false);
+        ITransport requestTransport;
+        CancellationToken session;
+        ulong correlationId;
+        byte[] frame;
 
         try
         {
-            // Method group, not a lambda: the signatures match exactly, so this avoids a closure
-            // and an extra async state machine on every request.
+            (requestTransport, session) = CaptureTransportSession(expectedSession);
+            correlationId = NextCorrelationId();
+            frame = EncodeRequestFrame(messageType, payload.Span, flags, correlationId);
+        }
+        catch
+        {
+            slot.Dispose();
+            throw;
+        }
+
+        try
+        {
             var response = await _multiplexer.RequestAsync(
                 messageType,
                 frame,
-                onWriteAttempt is null ? requestTransport.SendAsync : ReportWrites(requestTransport, onWriteAttempt),
+                requestTransport,
+                slot,
                 ResponseTimeout(extraResponseTime),
                 correlationId,
                 session,
+                onWriteAttempt,
                 ct).ConfigureAwait(false);
 
             return new SessionResponse(response, session);
@@ -623,13 +637,6 @@ sealed class FitzConnection : IAsyncDisposable
             throw new ConnectionException($"Request failed for message type {messageType}: {ex.Message}", ex);
         }
     }
-
-    static Func<ReadOnlyMemory<byte>, CancellationToken, Task> ReportWrites(ITransport transport, Action onWriteAttempt) =>
-        (frame, ct) =>
-        {
-            onWriteAttempt();
-            return transport.SendAsync(frame, ct);
-        };
 
     /// <summary>Sends a frame without awaiting a response.</summary>
     public async ValueTask SendAsync(
@@ -692,44 +699,88 @@ sealed class FitzConnection : IAsyncDisposable
         if (expectedSession.HasValue)
             _ = CaptureTransportSession(expectedSession);
         else
-            await WaitForRequestReadyAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
+            await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
 
-        using var slot = await AcquireRequestSlotAsync(IsPriorityRequest(messageType), ct).ConfigureAwait(false);
-        var (sendTransport, session) = CaptureTransportSession(expectedSession);
-        var correlationId = correlate ? NextCorrelationId() : 0UL;
-        var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlationId);
+        // The broker counts only requests it answers, so a one-way frame never waits for one of them.
+        var slot = correlate ? await AcquireRequestSlotAsync(LaneOf(messageType), ct).ConfigureAwait(false) : default;
+        CancellationToken session;
+        Task send;
 
         try
         {
-            if (onWriteAttempt is not null && sendTransport is WebSocketTransport webSocket)
-            {
-                await webSocket.SendRpcRequestAsync(frame, onWriteAttempt, session, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                ct.ThrowIfCancellationRequested();
-                onWriteAttempt?.Invoke();
-                await sendTransport.SendAsync(frame, ct).ConfigureAwait(false);
-            }
-
-            return session;
+            (var sendTransport, session) = CaptureTransportSession(expectedSession);
+            var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlate ? NextCorrelationId() : 0UL);
+            RpcSlot? rpc = correlate ? RpcSlot.TakenBy(messageType, payload.Span) : null;
+            send = SendFrameAsync(sendTransport, frame, rpc, slot, onWriteAttempt, session, ct);
         }
-        catch (TransportSendCanceledException exception)
+        catch
         {
-            ScheduleConnectionLoss(exception, sendTransport);
+            slot.Dispose();
             throw;
+        }
+
+        try
+        {
+            // An RPC call reports whether its frame went out, so it waits for a started write.
+            await (onWriteAttempt is null ? send.WaitAsync(ct) : send).ConfigureAwait(false);
+            return session;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            // The write may outlive this caller. SendFrameAsync reports its failure to the connection.
+            _ = send.ContinueWith(
+                static abandoned => _ = abandoned.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             throw;
         }
         catch (OperationCanceledException error) when (session.IsCancellationRequested)
         {
             throw new ConnectionException("The owning connection session has ended.", error);
         }
-        catch (Exception ex)
+    }
+
+    // Takes over the slot, which an RPC frame keeps until the broker answers it.
+    async Task SendFrameAsync(
+        ITransport transport,
+        byte[] frame,
+        RpcSlot? rpc,
+        RequestGate.Releaser slot,
+        Action? onWriteAttempt,
+        CancellationToken session,
+        CancellationToken ct
+    )
+    {
+        try
         {
-            ScheduleConnectionLoss(ex, sendTransport);
+            // Before the write, because the answer can arrive before the write returns.
+            if (rpc is { } held)
+                _multiplexer.HoldRpcSlot(held, slot, session);
+
+            if (transport is ITrackedTransport tracked)
+            {
+                var observer = onWriteAttempt is null ? WriteObserver.None : new WriteObserver(onWriteAttempt);
+                await tracked.SendAsync(frame, observer, session, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                ct.ThrowIfCancellationRequested();
+                onWriteAttempt?.Invoke();
+                await transport.SendAsync(frame, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error)
+        {
+            if (rpc is { } unsent)
+                _multiplexer.ReleaseRpcSlot(unsent);
+
+            if (error is TransportSendCanceledException or not OperationCanceledException
+                || !(ct.IsCancellationRequested || session.IsCancellationRequested))
+            {
+                ScheduleConnectionLoss(error, transport);
+            }
+
             throw;
         }
     }
@@ -1705,19 +1756,25 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    static bool IsPriorityRequest(ushort type) =>
-        type is MessageTypes.LeaseAcquire or MessageTypes.LeaseRenew or MessageTypes.LeaseRelease;
+    static RequestLane LaneOf(ushort type) => type switch
+    {
+        MessageTypes.LeaseRenew or MessageTypes.LeaseRelease => RequestLane.Renewal,
+        MessageTypes.QueueComplete or MessageTypes.QueueNack or MessageTypes.QueueExtend => RequestLane.Settlement,
+        MessageTypes.RpcCancel => RequestLane.Cancellation,
+        MessageTypes.QueueReserve or MessageTypes.LeaseAcquire or MessageTypes.RpcRequest => RequestLane.LongWait,
+        _ => RequestLane.Ordinary,
+    };
 
     RequestGate CreateRequestGate() =>
         new(Math.Max(1, _config.MaxInFlightRequests), _config.ResolvedMaxRequestQueueSize, reservePriority: true);
 
-    async ValueTask<RequestGate.Releaser> AcquireRequestSlotAsync(bool priority, CancellationToken ct)
+    async ValueTask<RequestGate.Releaser> AcquireRequestSlotAsync(RequestLane lane, CancellationToken ct)
     {
         ValueTask<RequestGate.Releaser> pending;
 
         try
         {
-            pending = _requestGate.AcquireAsync(ct, priority);
+            pending = _requestGate.AcquireAsync(lane, ct);
         }
         catch (RequestQueueFullException)
         {

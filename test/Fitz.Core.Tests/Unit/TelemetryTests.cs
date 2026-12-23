@@ -301,12 +301,13 @@ public sealed class TelemetryTests
         using var telemetry = new TelemetryCapture();
         using var cancellation = new CancellationTokenSource();
         var holding = client.Schedule.CancelAsync("schedule://acme/jobs/nightly/run", cancellation.Token);
-        await NextRequestAsync(broker, MessageTypes.ScheduleCancel);
+        var held = await NextRequestAsync(broker, MessageTypes.ScheduleCancel);
 
         // Act
         var waiting = client.Queue.EnqueueAsync("queue://acme/orders/created", "body"u8.ToArray());
         await Task.Delay(100);
         await cancellation.CancelAsync();
+        broker.Answer(held, [0]);
         _ = await waiting.WaitAsync(TimeSpan.FromSeconds(5));
         _ = await Record.ExceptionAsync(() => holding);
 

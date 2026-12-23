@@ -52,11 +52,16 @@ public sealed record ClientConfig(Uri Url)
     public int MaxFrameSize { get; init; } = FitzLimits.MaxFrameSize;
 
     /// <summary>Maximum requests admitted at once, subject to the negotiated broker limit.</summary>
-    /// <remarks>One slot is reserved for lease operations when the effective limit exceeds one.</remarks>
+    /// <remarks>
+    /// One slot is reserved for lease renewals and releases when the effective limit exceeds one.
+    /// Requests the broker may hold, such as a queue reserve or an RPC call, leave a second slot
+    /// free for short requests when it exceeds two. An RPC call holds its slot until it ends, and
+    /// a request canceled or timed out after it was sent holds its slot until its late response.
+    /// </remarks>
     public int MaxInFlightRequests { get; init; } = 256;
 
     /// <summary>Maximum pending requests before admission rejects them with <see cref="RequestQueueFullException"/>.</summary>
-    /// <remarks>One waiting slot is reserved for lease operations when the limit exceeds one.</remarks>
+    /// <remarks>One waiting slot is reserved for lease renewals and releases when the limit exceeds one.</remarks>
     public int MaxRequestQueueSize { get; init; } = DefaultRequestQueueSize;
 
     internal const int DefaultRequestQueueSize = 1024;
