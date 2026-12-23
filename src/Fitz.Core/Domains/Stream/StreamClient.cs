@@ -193,8 +193,31 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
         options ??= new StreamReadOptions();
         return mode == StreamReadMode.Replay
-            ? ReadSnapshotAsync(route, scope, fromOffset, options, default, ct)
+            ? ReplayAsync(route, scope, fromOffset, options, ct)
             : FollowAsync(route, scope, fromOffset, options, ct);
+    }
+
+    // Replay is one snapshot unless its session ends. The broker process that issued a cursor is the
+    // only one that accepts it, so what is left then comes from a new snapshot.
+    async IAsyncEnumerable<StreamReadBatch> ReplayAsync(
+        string route,
+        StreamSelectorScope scope,
+        ulong fromOffset,
+        StreamReadOptions options,
+        [EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        var caughtUp = false;
+
+        while (!caughtUp)
+        {
+            await foreach (var batch in ReadSnapshotAsync(route, scope, fromOffset, options, session: null, ct).ConfigureAwait(false))
+            {
+                yield return batch;
+                fromOffset = batch.NextOffset;
+                caughtUp = batch.CaughtUp;
+            }
+        }
     }
 
     async IAsyncEnumerable<StreamReadBatch> FollowAsync(
@@ -251,12 +274,14 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         }
     }
 
+    // Reads one snapshot on one session: the given one, or the one that answers the first page. If that
+    // session ends, so does the enumeration, without a caught-up batch.
     async IAsyncEnumerable<StreamReadBatch> ReadSnapshotAsync(
         string route,
         StreamSelectorScope scope,
         ulong fromOffset,
         StreamReadOptions options,
-        CancellationToken session,
+        CancellationToken? session,
         [EnumeratorCancellation] CancellationToken ct
     )
     {
@@ -264,16 +289,17 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         ulong? watermark = null;
         ulong? previousNext = null;
 
-        while (!session.IsCancellationRequested)
+        while (session is not { IsCancellationRequested: true })
         {
             StreamReadPage page;
 
             try
             {
                 ct.ThrowIfCancellationRequested();
-                page = await ReadPageAsync(route, fromOffset, options, fingerprint, watermark, session, ct).ConfigureAwait(false);
+                (page, var answeredOn) = await ReadPageAsync(route, fromOffset, options, fingerprint, watermark, session, ct).ConfigureAwait(false);
+                session = answeredOn;
             }
-            catch (Exception error) when (session.IsCancellationRequested &&
+            catch (Exception error) when (session is { IsCancellationRequested: true } &&
                 error is OperationCanceledException or ConnectionException or IOException)
             {
                 yield break;
@@ -307,13 +333,14 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         }
     }
 
-    Task<StreamReadPage> ReadPageAsync(
+    // Returns the page with the session that answered it.
+    Task<(StreamReadPage Page, CancellationToken Session)> ReadPageAsync(
         string route,
         ulong startOffset,
         StreamReadOptions options,
         ulong? cursorFingerprint,
         ulong? capturedWatermark,
-        CancellationToken session,
+        CancellationToken? session,
         CancellationToken ct
     ) =>
         Operations.StreamRead.IsEnabled
@@ -323,13 +350,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
                     s.route, s.startOffset, s.options, s.cursorFingerprint, s.capturedWatermark, s.session, s.ct))
             : ReadPageCoreAsync(route, startOffset, options, cursorFingerprint, capturedWatermark, session, ct);
 
-    async Task<StreamReadPage> ReadPageCoreAsync(
+    async Task<(StreamReadPage Page, CancellationToken Session)> ReadPageCoreAsync(
         string route,
         ulong startOffset,
         StreamReadOptions options,
         ulong? cursorFingerprint,
         ulong? capturedWatermark,
-        CancellationToken session,
+        CancellationToken? session,
         CancellationToken ct
     )
     {
@@ -367,11 +394,26 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             writer.WriteU64(capturedWatermark.Value);
 
 
-        var response = session.CanBeCanceled && _connection is not null
-            ? await _connection.ExecuteWithRetryAsync(RetryOperations.StreamRead,
-                token => _connection.RequestOnSessionAsync(MessageTypes.StreamRead, writer.WrittenMemory, session, token), ct).ConfigureAwait(false)
-            : await RequestWithRetryAsync(RetryOperations.StreamRead, MessageTypes.StreamRead, writer.WrittenMemory, ct).ConfigureAwait(false);
-        return StreamWireHelpers.ReadReadPage(StreamWireHelpers.ReadOptionalPayload(response, "READ"), "READ", route);
+        var response = await RequestPageAsync(writer.WrittenMemory, session, ct).ConfigureAwait(false);
+        var page = StreamWireHelpers.ReadReadPage(StreamWireHelpers.ReadOptionalPayload(response.Payload, "READ"), "READ", route);
+        return (page, response.Closed);
+    }
+
+    // Without a session, a retry may move the read to a new one. That is safe only without a cursor.
+    async ValueTask<SessionResponse> RequestPageAsync(ReadOnlyMemory<byte> payload, CancellationToken? session, CancellationToken ct)
+    {
+        if (_connection is not { } connection)
+        {
+            var response = await RequestWithRetryAsync(RetryOperations.StreamRead, MessageTypes.StreamRead, payload, ct).ConfigureAwait(false);
+            return new SessionResponse(response, CancellationToken.None);
+        }
+
+        return await connection.ExecuteWithRetryAsync<SessionResponse>(
+            RetryOperations.StreamRead,
+            async token => session is { } bound
+                ? new SessionResponse(await connection.RequestOnSessionAsync(MessageTypes.StreamRead, payload, bound, token).ConfigureAwait(false), bound)
+                : await connection.RequestInSessionAsync(MessageTypes.StreamRead, payload, ct: token).ConfigureAwait(false),
+            ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />

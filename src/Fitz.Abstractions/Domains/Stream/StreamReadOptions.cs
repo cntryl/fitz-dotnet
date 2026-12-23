@@ -4,6 +4,12 @@ namespace Cntryl.Fitz;
 public enum StreamReadMode
 {
     /// <summary>Complete after yielding the first caught-up batch.</summary>
+    /// <remarks>
+    /// One replay reads one snapshot. If the connection is replaced between two batches, the rest
+    /// comes from a newer snapshot that starts at the last yielded
+    /// <see cref="StreamReadBatch.NextOffset"/>: nothing is skipped or repeated, but events committed
+    /// after the replay started can be included.
+    /// </remarks>
     Replay,
     /// <summary>Subscribe before reading and resume after commits and reconnections.</summary>
     Follow,
