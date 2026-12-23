@@ -138,17 +138,9 @@ static class RpcWire
     /// <returns>The error, or <see langword="null"/> when the body is ordinary data.</returns>
     internal static RpcException? TryDecodeTerminalError(byte[] body)
     {
-        ResponseErrorEnvelope error;
-
-        try
-        {
-            error = ResponseError.Read(body);
-        }
-        catch (FitzException)
-        {
+        // Almost every final body is data, so this must not signal it by throwing.
+        if (!ResponseError.TryRead(body, out var error))
             return null;
-        }
-
 
         return new RpcException(
             string.IsNullOrWhiteSpace(error.Message) ? "RPC error" : error.Message,
