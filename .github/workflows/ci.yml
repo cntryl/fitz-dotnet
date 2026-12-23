@@ -7,6 +7,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Windows and macOS run only on request: Run workflow on the Actions page, or
+  # `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
 
 # One run per branch. A new push supersedes the run still going for the branch it replaced,
 # except on main, where every commit keeps its own result rather than being cancelled by
@@ -16,7 +19,8 @@ permissions:
   packages: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # The event keeps a push from cancelling a manual run of the same branch.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -32,7 +36,7 @@ jobs:
       # report rather than hiding a second failure behind the first.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     defaults:
       run:
         shell: bash

@@ -39,6 +39,13 @@ dotnet test test/Fitz.Analyzers.Tests/Fitz.Analyzers.Tests.csproj -c Release --n
 dotnet pack Fitz.slnx -c Release --no-build --output artifacts/packages
 ```
 
+CI runs them on Linux only. If your change could behave differently on Windows or macOS, such as
+one to the transports, also start the CI workflow by hand on your branch. That run covers both:
+
+```bash
+gh workflow run ci.yml --ref <branch>
+```
+
 Broker-backed suites (the brokers take a few seconds to listen after `up`; the script waits):
 
 ```bash
