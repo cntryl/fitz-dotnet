@@ -29,7 +29,9 @@
 
 Leases
 
-- A lease that the broker grants after its caller canceled or timed out is released at once. (#121)
+- A lease that the broker grants after its caller canceled or timed out is released at once. If the
+  broker does not answer a waiting acquire at all, it now fails after the wait plus `Timeout`, or
+  plus five seconds if that is shorter, instead of after `Timeout` alone. (#121)
 - `WithLeaseAsync` releases the lease when the caller cancels during a renewal, which can delay its
   return by up to five seconds. It cancels the callback at once when the process was suspended for a
   whole TTL. (#150)
