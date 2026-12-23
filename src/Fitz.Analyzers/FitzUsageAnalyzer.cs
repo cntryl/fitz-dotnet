@@ -35,18 +35,18 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
     static void AnalyzeInvocation(OperationAnalysisContext context, FitzRouteRules.ApiSymbols apiSymbols)
     {
         var invocation = (IInvocationOperation)context.Operation;
-        AnalyzeAddress(context, invocation, apiSymbols);
         AnalyzeDiscard(context, invocation, apiSymbols);
-        AnalyzeArguments(context, invocation, apiSymbols);
+
+        if (apiSymbols.TryGetClientName(invocation, out var clientName))
+        {
+            AnalyzeAddress(context, invocation, clientName);
+            AnalyzeArguments(context, invocation, clientName);
+        }
     }
 
-    static void AnalyzeAddress(
-        OperationAnalysisContext context,
-        IInvocationOperation invocation,
-        FitzRouteRules.ApiSymbols apiSymbols
-    )
+    static void AnalyzeAddress(OperationAnalysisContext context, IInvocationOperation invocation, string clientName)
     {
-        if (!FitzRouteRules.TryGetRule(invocation, apiSymbols, out var rule))
+        if (!FitzRouteRules.TryGetRule(clientName, invocation.TargetMethod.Name, out var rule))
         {
             return;
         }
@@ -101,7 +101,7 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
         FitzRouteRules.ApiSymbols apiSymbols
     )
     {
-        if (invocation.Parent is not IAwaitOperation awaited || !IsResultDiscarded(awaited))
+        if (FindAwait(invocation) is not { } awaited || !IsResultDiscarded(awaited))
         {
             return;
         }
@@ -121,6 +121,17 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
     }
 
     /// <summary>
+    /// The await of the task <paramref name="invocation"/> returns, either direct or through
+    /// <c>ConfigureAwait</c>, or null when it is not awaited in place.
+    /// </summary>
+    static IAwaitOperation? FindAwait(IInvocationOperation invocation) => invocation.Parent switch
+    {
+        IAwaitOperation awaited => awaited,
+        IInvocationOperation { TargetMethod.Name: nameof(Task.ConfigureAwait), Parent: IAwaitOperation awaited } => awaited,
+        _ => null,
+    };
+
+    /// <summary>
     /// Whether the awaited value is dropped: either a bare <c>await x;</c> statement or an
     /// explicit discard assignment, <c>_ = await x;</c>.
     /// </summary>
@@ -131,17 +142,8 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
         _ => false,
     };
 
-    static void AnalyzeArguments(
-        OperationAnalysisContext context,
-        IInvocationOperation invocation,
-        FitzRouteRules.ApiSymbols apiSymbols
-    )
+    static void AnalyzeArguments(OperationAnalysisContext context, IInvocationOperation invocation, string clientName)
     {
-        if (!FitzRouteRules.IsFitzMethod(invocation, apiSymbols))
-        {
-            return;
-        }
-
         foreach (var argument in invocation.Arguments)
         {
             if (argument.Parameter is null)
@@ -167,7 +169,7 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
             {
                 var constant = GetConstantValue(argument.Value);
 
-                if (!IsInvalidConstant(invocation, apiSymbols, argument.Parameter.Name, constant))
+                if (!IsInvalidConstant(clientName, invocation.TargetMethod.Name, argument.Parameter.Name, constant))
                 {
                     continue;
                 }
@@ -200,8 +202,8 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
     }
 
     static bool IsInvalidConstant(
-        IInvocationOperation invocation,
-        FitzRouteRules.ApiSymbols apiSymbols,
+        string clientName,
+        string methodName,
         string parameterName,
         Optional<object?> constant
     )
@@ -211,10 +213,7 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
             return false;
         }
 
-        if (parameterName == "limit" &&
-            invocation.TargetMethod.Name == "ListAsync" &&
-            apiSymbols.TryGetClientName(invocation, out var clientName) &&
-            clientName == "ILeaseClient")
+        if (parameterName == "limit" && methodName == "ListAsync" && clientName == "ILeaseClient")
         {
             return ToInt64(constant.Value) <= 0;
         }
