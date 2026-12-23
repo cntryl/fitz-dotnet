@@ -3,6 +3,9 @@
     <ProjectReference Include="..\Fitz.Abstractions\Fitz.Abstractions.csproj" />
     <ProjectReference Include="..\Fitz.Core\Fitz.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\RouteGrammar.cs" Link="Shared\RouteGrammar.cs" />
+  </ItemGroup>
   <PropertyGroup>
     <IsAotCompatible>true</IsAotCompatible>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

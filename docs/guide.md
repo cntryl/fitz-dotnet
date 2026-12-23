@@ -266,6 +266,12 @@ var page = await service.ListAsync(/* ... */);
 Assert.Contains(kv.Operations, operation => operation.Operation == KvTestOperation.Scan);
 ```
 
+Failures match the real client's: the same codes, error class and effect, so `Retryability.IsRetryable`
+gives the production answer, and they arrive on the returned task. `ExpireOpenTransactions` simulates
+the broker dropping idle transactions. `DisconnectOpenTransactions` simulates a lost connection, which
+also closes the handles your code holds. A `GetBatchAsync` call is recorded as one
+`KvTestOperation.GetBatch`, with its lookups in `BatchRequests`.
+
 Production and test transactions can use `ScanAllAsync` to own continuation safely in
 either direction. It rejects an empty page whose `HasMore` flag is set. Use `Cntryl.LexKey` to construct typed keys and range bounds, then pass
 `LexKey.AsMemory()` directly to Fitz without copying.
