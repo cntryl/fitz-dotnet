@@ -144,6 +144,10 @@ public interface IRpcResponseWriter
     /// <summary>
     /// Sends a response frame. Set isEnd=true to finalize the RPC response stream.
     /// </summary>
+    /// <remarks>
+    /// A handler that finishes without a final frame fails the call: the caller receives a timeout
+    /// error if the handler was out of time, and a backend error otherwise.
+    /// </remarks>
     ValueTask SendAsync(ReadOnlyMemory<byte> body, bool isEnd = false, CancellationToken ct = default);
 }
 
