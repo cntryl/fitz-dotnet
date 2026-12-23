@@ -32,7 +32,8 @@ public interface IQueueClient
     /// <param name="ct">Cancellation token for the enqueue.</param>
     /// <returns>The broker-assigned message identifier.</returns>
     /// <exception cref="NotSupportedException">
-    /// A time-to-live was requested but the broker did not negotiate queue TTL support.
+    /// A time-to-live was requested but the connected broker did not negotiate queue TTL support.
+    /// A call made while the client connects or reconnects waits for the session first.
     /// </exception>
     Task<ulong> EnqueueAsync(
         string route,

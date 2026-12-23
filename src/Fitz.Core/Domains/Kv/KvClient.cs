@@ -14,6 +14,8 @@ namespace Cntryl.Fitz.Domains.Kv;
 /// </remarks>
 sealed class KvClient : IKvClient, IAsyncDisposable
 {
+    const uint GetBatchCapability = 3;
+
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
@@ -208,8 +210,11 @@ sealed class KvClient : IKvClient, IAsyncDisposable
                 throw new ArgumentException($"route '{request.Route}' must be kv://{{realm}}/{{area}}/{{resource}}", nameof(requests));
         }
 
-        if (_connection?.Capabilities.SupportsCapability(3) != true)
+        if (_connection is not { } connection ||
+            !await SessionCapabilities.SupportsWhenReadyAsync(connection, GetBatchCapability, ct).ConfigureAwait(false))
+        {
             return await ReadBatchFallbackAsync(requests, ct).ConfigureAwait(false);
+        }
 
         var results = new KvGetResult[requests.Count];
         var start = 0;

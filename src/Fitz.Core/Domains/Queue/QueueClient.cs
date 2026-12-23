@@ -17,6 +17,8 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
     // The broker returns at most this many items per RESERVE (queue spec, "RESERVE Long Polling").
     const int MaxReserveBatch = 1024;
 
+    const uint TtlCapability = 1;
+
     // Bounds returning a whole late batch. What is left over returns when its lease expires.
     static readonly TimeSpan LateReleaseBudget = TimeSpan.FromSeconds(30);
 
@@ -153,8 +155,11 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
         if (configuredTtlHours is { } ttlHours)
         {
-            if (_handleContext.SupportsCapability?.Invoke(1) != true || _requestWithFlags is null)
+            if (_connection is not { } connection || _requestWithFlags is null ||
+                !await SessionCapabilities.SupportsWhenReadyAsync(connection, TtlCapability, ct).ConfigureAwait(false))
+            {
                 throw new NotSupportedException("Queue TTL capability was not negotiated.");
+            }
 
             var ttl = new byte[4];
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ttl, ttlHours);
