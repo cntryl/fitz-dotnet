@@ -9,6 +9,7 @@ static class FitzRouteRules
     internal sealed class ApiSymbols
     {
         readonly ImmutableArray<INamedTypeSymbol> _clients;
+        readonly HashSet<string> _clientMethodNames;
         readonly ImmutableArray<HandleSymbol> _lifecycleHandles;
         readonly INamedTypeSymbol? _subscriptionHandle;
         readonly INamedTypeSymbol? _task;
@@ -25,6 +26,11 @@ static class FitzRouteRules
             AddType(clients, compilation, "Cntryl.Fitz.IScheduleClient");
             AddType(clients, compilation, "Cntryl.Fitz.IStreamClient");
             _clients = clients.ToImmutable();
+            _clientMethodNames =
+            [
+                with(StringComparer.Ordinal),
+                .. _clients.SelectMany(static client => client.GetMembers().OfType<IMethodSymbol>()).Select(static method => method.Name),
+            ];
 
             var lifecycleHandles = ImmutableArray.CreateBuilder<HandleSymbol>();
             AddHandle(lifecycleHandles, compilation, "Cntryl.Fitz.IKvTransaction", "transaction");
@@ -46,6 +52,14 @@ static class FitzRouteRules
         internal bool TryGetClientName(IInvocationOperation invocation, out string clientName)
         {
             var method = invocation.TargetMethod;
+            clientName = string.Empty;
+
+            // This runs for every call in the project, so rule out the unrelated ones by name first.
+            if (!_clientMethodNames.Contains(method.Name))
+            {
+                return false;
+            }
+
             var containingType = method.ContainingType;
             var receiverType = invocation.Instance?.Type as INamedTypeSymbol;
 
@@ -63,7 +77,6 @@ static class FitzRouteRules
             }
 
 
-            clientName = string.Empty;
             return false;
         }
 
@@ -227,21 +240,9 @@ static class FitzRouteRules
 
     internal static ApiSymbols ResolveApiSymbols(Compilation compilation) => new(compilation);
 
-    internal static bool IsFitzMethod(IInvocationOperation invocation, ApiSymbols apiSymbols) =>
-        apiSymbols.TryGetClientName(invocation, out _);
-
-    internal static bool TryGetRule(IInvocationOperation invocation, ApiSymbols apiSymbols, out Rule rule)
+    internal static bool TryGetRule(string clientName, string methodName, out Rule rule)
     {
-        rule = default;
-
-        if (!apiSymbols.TryGetClientName(invocation, out var type))
-        {
-            return false;
-        }
-
-
-        var name = invocation.TargetMethod.Name;
-        rule = (type, name) switch
+        rule = (clientName, methodName) switch
         {
             ("IKvClient", "BeginAsync") => new("route", "kv", 3, false),
             ("IKvClient", "SubscribeAsync") => new("pattern", "kv", 3, true),
@@ -249,16 +250,17 @@ static class FitzRouteRules
             ("IQueueClient", "ReserveAsync") => new("route", "queue", 3, true),
             ("IQueueClient", "SubscribeAsync") => new("pattern", "queue", 3, true),
             ("ILeaseClient", "AcquireAsync" or "WithLeaseAsync" or "QueryAsync") => new("route", "lease", 3, false),
-            ("ILeaseClient", "SubscribeAsync" or "ListAsync" or "ObserveAsync") => new("pattern", "lease", 3, true),
-            ("INoticeClient", "PublishAsync") => new("route", "notice", 3, false),
+            ("ILeaseClient", "SubscribeAsync") => new("route", "lease", 3, true),
+            ("ILeaseClient", "ListAsync" or "ObserveAsync") => new("pattern", "lease", 3, true),
+            ("INoticeClient", "PublishAsync" or "PublishWithAckAsync") => new("route", "notice", 3, false),
             ("INoticeClient", "SubscribeAsync") => new("pattern", "notice", 0, true),
             ("IRpcClient", "CallStreamingAsync") => new("route", "rpc", 0, false),
             ("IRpcClient", "RegisterWorkerAsync") => new("pattern", "rpc", 0, true),
             ("IScheduleClient", "CreateAsync" or "CancelAsync") => new("route", "schedule", 4, false),
             ("IScheduleClient", "ListBySelectorAsync") => new("selector", "schedule", 4, true),
             ("IScheduleClient", "SubscribeAsync") => new("pattern", "schedule", 4, true),
-            ("IStreamClient", "BeginAsync" or "PeekAsync" or "MetadataAsync") => new("route", "stream", 3, false),
-            ("IStreamClient", "ReadAsync") => new("route", "stream", 3, true, true),
+            ("IStreamClient", "BeginAsync" or "PeekAsync") => new("route", "stream", 3, false),
+            ("IStreamClient", "ReadAsync" or "MetadataAsync") => new("route", "stream", 3, true, true),
             ("IStreamClient", "SubscribeAsync") => new("pattern", "stream", 3, true, true),
             _ => default,
         };

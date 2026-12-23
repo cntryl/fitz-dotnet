@@ -47,6 +47,8 @@ either a literal or exactly `*`.
 
 The same source file, `src/Shared/RouteGrammar.cs`, defines these rules for both the
 analyzer and the client runtime, so what the analyzer accepts is what the client accepts.
+The exception is the selector of `IKvClient.DropAsync` and `IStreamClient.DropAsync`: it has a
+narrower grammar, which only the client checks.
 
 <a id="fitz001"></a>
 ## FITZ001: Invalid Fitz route
@@ -72,8 +74,9 @@ and no wildcards. When the only problem is the scheme, the code fix offers to re
 <a id="fitz002"></a>
 ## FITZ002: Invalid Fitz pattern
 
-**What it catches.** A constant string passed as the `pattern` or `selector` argument of a
-subscription, listing, or worker registration, where the string is not a valid pattern.
+**What it catches.** A constant string that is not a valid pattern, passed to an operation that
+accepts one: a subscription, listing, or worker registration, `IQueueClient.ReserveAsync`, and
+`IStreamClient.ReadAsync` and `MetadataAsync`.
 
 **Why.** Patterns are matched segment by segment on the broker. A wildcard inside a segment,
 an empty segment, adjacent `**`, or a pattern that can never match the scheme's segment
