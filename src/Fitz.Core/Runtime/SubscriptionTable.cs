@@ -20,7 +20,11 @@ delegate Task<ulong> SubscribeWire(string pattern, SubscriptionSession session, 
 /// <returns>A task that completes once the broker accepts the unsubscribe.</returns>
 delegate Task UnsubscribeWire(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct);
 
-readonly record struct SubscriptionSession(FitzConnection? Connection, CancellationToken Closed)
+/// <summary>The broker session a subscription change belongs to.</summary>
+/// <param name="Connection">The connection, or <see langword="null"/> when requests use a plain delegate.</param>
+/// <param name="Closed">Identifies the session, and is canceled when it ends.</param>
+/// <param name="OnSending">Runs just before a request is written to <paramref name="Connection"/>.</param>
+readonly record struct SubscriptionSession(FitzConnection? Connection, CancellationToken Closed, Action? OnSending = null)
 {
     internal bool IsCurrent => Connection?.IsRequestSessionCurrent(Closed) ?? true;
 
@@ -31,7 +35,7 @@ readonly record struct SubscriptionSession(FitzConnection? Connection, Cancellat
         CancellationToken ct
     ) =>
         Connection is { } connection
-            ? connection.RequestOnSessionAsync(messageType, payload, Closed, ct)
+            ? connection.RequestOnSessionAsync(messageType, payload, Closed, ct, OnSending)
             : request(messageType, payload, ct);
 }
 
@@ -539,14 +543,22 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     internal async Task RemoveAllAsync(Func<SubscriptionSession, CancellationToken, Task> request, CancellationToken ct)
     {
         var acquired = await EnterExclusiveOnReadySessionAsync(ct).ConfigureAwait(false);
+        var sent = false;
 
         try
         {
             await DrainChangesAsync(ct).ConfigureAwait(false);
-            await request(acquired, ct).ConfigureAwait(false);
+            await request(acquired with { OnSending = () => sent = true }, ct).ConfigureAwait(false);
 
             foreach (var registration in DetachAll())
                 registration.Dispose();
+        }
+        catch (Exception error) when (sent && (error is OperationCanceledException || IsUncertain(error)))
+        {
+            // The broker may have dropped every subscription. The handles are still open, so they
+            // must be restored on a new session to receive anything again.
+            acquired.Connection?.InvalidateSubscriptionSession(error, acquired.Closed);
+            throw;
         }
         finally
         {
@@ -882,7 +894,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
     static bool IsUncertain(Exception error) => error is RequestTimeoutException or ProtocolException
         or FitzException { ErrorEffect: 2 }
-        or StreamException { Code: "MISSING_SUB_ID" or "SUBSCRIBE_INVALID_RESPONSE" or "UNSUBSCRIBE_INVALID_RESPONSE" };
+        or StreamException { Code: "MISSING_SUB_ID" or "SUBSCRIBE_INVALID_RESPONSE" or "UNSUBSCRIBE_INVALID_RESPONSE" }
+        or NoticeException { Code: "UNSUBSCRIBE_ALL_INVALID_RESPONSE" };
 
     SubscriptionSession CurrentSession() => new(_connection, _connection?.ConnectionClosedToken ?? default);
 

@@ -200,6 +200,10 @@ the client was offline. Disposal waits at most five seconds for the broker. If t
 not end the subscription, the SDK resets the connection so that nothing is left behind. An
 explicit `UnsubscribeAsync` that fails leaves the handle subscribed, so you can retry it.
 
+If `Notice.UnsubscribeAllAsync` is canceled or times out after its request was sent, the broker
+may already have dropped every notice subscription. The SDK then resets the connection, and the
+handles that are still open are restored on the new session.
+
 ## Reconnect
 
 Reconnection is automatic and configured with `ReconnectOptions`. Active subscriptions and RPC
