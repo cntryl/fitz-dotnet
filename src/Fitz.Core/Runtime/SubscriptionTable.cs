@@ -82,6 +82,9 @@ delegate TSubscription BufferedSubscriptionFactory<TNotification, TSubscription>
 /// </remarks>
 sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 {
+    // Upper bound for patterns restored at once, before the request limit is applied.
+    const int MaxConcurrentRestores = 16;
+
     // The token SubscriptionHandle passes when it was disposed but could not unsubscribe.
     static readonly CancellationToken Abandoned = new(canceled: true);
 
@@ -580,7 +583,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             }
 
             var restored = new ulong?[snapshot.Length];
-            var degree = WireConcurrency(session);
+            var degree = RestoreConcurrency(session);
             async ValueTask RestoreOneAsync(int index, CancellationToken token) =>
                 restored[index] = await _subscribe(snapshot[index].Key, session, token).ConfigureAwait(false);
 
@@ -955,6 +958,11 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
     int WireConcurrency(SubscriptionSession session) =>
         session.Connection?.SubscriptionRequestConcurrency(_maxConcurrentChanges) ?? _maxConcurrentChanges;
+
+    // A restore sends one SUBSCRIBE per pattern, and order matters only within a pattern. Every
+    // domain can therefore restore in parallel, including those that make live changes serially.
+    int RestoreConcurrency(SubscriptionSession session) =>
+        session.Connection?.SubscriptionRequestConcurrency(MaxConcurrentRestores) ?? _maxConcurrentChanges;
 
     // Change tracking and group membership are protected by _gate. Completion tasks always
     // resolve to an error value so an exclusive operation can drain changes that failed.
