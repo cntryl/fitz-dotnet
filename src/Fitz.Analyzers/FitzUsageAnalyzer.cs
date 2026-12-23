@@ -101,7 +101,7 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
         FitzRouteRules.ApiSymbols apiSymbols
     )
     {
-        if (invocation.Parent is not IAwaitOperation awaited || !IsResultDiscarded(awaited))
+        if (FindAwait(invocation) is not { } awaited || !IsResultDiscarded(awaited))
         {
             return;
         }
@@ -119,6 +119,17 @@ public sealed class FitzUsageAnalyzer : DiagnosticAnalyzer
             handleType.Name,
             invocation.TargetMethod.Name));
     }
+
+    /// <summary>
+    /// The await of the task <paramref name="invocation"/> returns, either direct or through
+    /// <c>ConfigureAwait</c>, or null when it is not awaited in place.
+    /// </summary>
+    static IAwaitOperation? FindAwait(IInvocationOperation invocation) => invocation.Parent switch
+    {
+        IAwaitOperation awaited => awaited,
+        IInvocationOperation { TargetMethod.Name: nameof(Task.ConfigureAwait), Parent: IAwaitOperation awaited } => awaited,
+        _ => null,
+    };
 
     /// <summary>
     /// Whether the awaited value is dropped: either a bare <c>await x;</c> statement or an

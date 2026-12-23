@@ -39,7 +39,7 @@ static class FitzRouteRules
             AddHandle(lifecycleHandles, compilation, "Cntryl.Fitz.RpcWorkerRegistration", "registration");
             AddHandle(lifecycleHandles, compilation, "Cntryl.Fitz.IStreamSession", "session");
             _lifecycleHandles = lifecycleHandles.ToImmutable();
-            _subscriptionHandle = compilation.GetTypeByMetadataName("Cntryl.Fitz.Runtime.SubscriptionHandle");
+            _subscriptionHandle = compilation.GetTypeByMetadataName("Cntryl.Fitz.SubscriptionHandle");
             _task = compilation.GetTypeByMetadataName("System.Threading.Tasks.Task`1");
             _valueTask = compilation.GetTypeByMetadataName("System.Threading.Tasks.ValueTask`1");
         }
