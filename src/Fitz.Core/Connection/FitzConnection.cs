@@ -224,22 +224,6 @@ sealed class FitzConnection : IAsyncDisposable
             ? System.Threading.Timeout.InfiniteTimeSpan
             : timeout + extra;
     }
-
-    // A long poll is not worth sending once a whole timeout has passed without a slot for it. A
-    // caller that asks for unlimited response time limits the wait for a slot itself.
-    TimeSpan SlotTimeout(TimeSpan extra) =>
-        extra == TimeSpan.MaxValue ? System.Threading.Timeout.InfiniteTimeSpan : ResponseTimeout(TimeSpan.Zero);
-
-    // How long the broker may hold a request on purpose before it answers. A caller that asks for
-    // unlimited response time gives up only once that time has passed.
-    static TimeSpan BrokerHold(ushort messageType, TimeSpan extra)
-    {
-        if (messageType == MessageTypes.LeaseAcquire)
-            return MaxLeaseAcquireWait;
-
-        return extra == TimeSpan.MaxValue ? TimeSpan.Zero : extra;
-    }
-
     internal int SubscriptionBufferCapacity => _config.ResolvedAsyncHandlers.SubscriptionBufferCapacity;
     // Read from a field rather than through the source: a retired source is disposed once
     // cancelled, and CancellationTokenSource.Token throws after disposal.
@@ -1882,6 +1866,21 @@ sealed class FitzConnection : IAsyncDisposable
             if (waiting)
                 FitzOperation.Current?.AddGateWait(Time.GetElapsedTime(started));
         }
+    }
+
+    // A long poll is not worth sending once a whole timeout has passed without a slot for it. A
+    // caller that asks for unlimited response time limits the wait for a slot itself.
+    TimeSpan SlotTimeout(TimeSpan extra) =>
+        extra == TimeSpan.MaxValue ? System.Threading.Timeout.InfiniteTimeSpan : ResponseTimeout(TimeSpan.Zero);
+
+    // How long the broker may hold a request on purpose before it answers. A caller that asks for
+    // unlimited response time gives up only once that time has passed.
+    static TimeSpan BrokerHold(ushort messageType, TimeSpan extra)
+    {
+        if (messageType == MessageTypes.LeaseAcquire)
+            return MaxLeaseAcquireWait;
+
+        return extra == TimeSpan.MaxValue ? TimeSpan.Zero : extra;
     }
 
     RequestTimeoutException TimedOutBeforeSend(ushort messageType)
