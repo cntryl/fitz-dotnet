@@ -204,7 +204,14 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
 
         session.EnsureValid();
-        return new LeaseHandle(session.BoundRequest, route, fencedToken, session.RegisterOnDisconnect, _handleContext, ownerId);
+        return new LeaseHandle(
+            session.BoundRequest,
+            route,
+            fencedToken,
+            session.RegisterOnDisconnect,
+            _handleContext,
+            ownerId,
+            termIsUnknown: responseType == AcquireResponseAlreadyHeld);
     }
 
     // The broker tells the owners in one session apart only by this id. Without one of its own, an

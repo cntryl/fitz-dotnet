@@ -32,12 +32,14 @@ sealed class LeaseHandle : ILease
         ulong token,
         Func<Action, IDisposable>? registerOnDisconnect = null,
         HandleContext? context = null,
-        string ownerId = ""
+        string ownerId = "",
+        bool termIsUnknown = false
     )
     {
         _request = request;
         _context = context ?? HandleContext.Default;
         _ownerId = ownerId;
+        TermIsUnknown = termIsUnknown;
         _closingToken = _closing.Token;
         Route = route;
         FencingToken = token;
@@ -49,6 +51,12 @@ sealed class LeaseHandle : ILease
 
     /// <inheritdoc />
     public ulong FencingToken { get; private set; }
+
+    /// <summary>
+    /// Whether the broker answered the acquisition with a lease it already held, whose remaining
+    /// term it neither extends nor reports.
+    /// </summary>
+    internal bool TermIsUnknown { get; }
 
     internal Task ConnectionLost => _connectionLost.Task;
 

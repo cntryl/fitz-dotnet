@@ -37,8 +37,9 @@ static class LeaseScope
         var schedule = LeaseRenewalSchedule.For(ttl);
 
         // Fitz starts the term at the broker before the acknowledgement reaches this process.
-        // If the first renewal is already due, confirm ownership before exposing the authority.
-        if (time.GetElapsedTime(requestedAt) >= schedule.Interval)
+        // If the first renewal is already due, or the broker did not start a term at all because the
+        // lease was already held, confirm ownership before exposing the authority.
+        if (lease.TermIsUnknown || time.GetElapsedTime(requestedAt) >= schedule.Interval)
         {
             requestedAt = await ConfirmGrantAsync(lease, ttl, schedule, requestedAt, time, ct).ConfigureAwait(false);
         }

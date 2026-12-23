@@ -29,6 +29,12 @@ public interface ILeaseClient
     /// locally; if the broker grants it afterwards, the lease is held until its TTL expires.
     /// </param>
     /// <returns>A handle holding the lease.</returns>
+    /// <remarks>
+    /// The lease normally has the full <paramref name="ttl"/> ahead of it. If the broker answers that
+    /// this acquisition already holds the lease, it does not extend it, and less may be left. The
+    /// handle is returned as is, without a renewal; call <see cref="ILease.ExtendAsync"/> before
+    /// relying on the term. The <c>WithLeaseAsync</c> overloads do that before running the callback.
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="wait"/> exceeds 30 seconds.</exception>
     Task<ILease> AcquireAsync(string route, TimeSpan ttl, TimeSpan wait = default, CancellationToken ct = default);
 
