@@ -119,11 +119,16 @@ await client.Kv.SubscribeAsync("kv://realm/area/*");                 // FITZ003
 await using var lease = await client.Lease.AcquireAsync("lease://realm/area/name", ttl);
 ```
 
-The code fix does this. Fix All gives each retained handle a unique local name (`lease`,
-`lease2`, ...), and when the discarded call is the unbraced body of an `if` or loop it wraps
-the declaration in a block so the code still compiles. Comments and spacing around the
-statement are kept. If you really want a handle that lives as long as the connection, hold
-it in a field and dispose it with the owner instead of discarding it.
+The code fix does this for both forms, and Fix All gives each retained handle a unique local
+name (`lease`, `lease2`, ...). When the discarded call is the unbraced body of an `if` or loop,
+the fix wraps the declaration in a block. In a `switch` section it moves the rest of the section
+into the block as well, so the handle is held until the section ends. Comments around the
+statement are kept.
+
+No fix is offered where a declaration cannot go: in an expression-bodied lambda or member, next
+to a `goto` label, or in a `switch` section whose locals another section uses. If you really want
+a handle that lives as long as the connection, hold it in a field and dispose it with the owner
+instead of discarding it.
 
 <a id="fitz004"></a>
 ## FITZ004: Invalid Fitz operation argument
