@@ -958,11 +958,12 @@ sealed class FitzConnection : IAsyncDisposable
         _telemetry.LifecycleEvent(isReconnect ? "reconnect_start" : "connect_start");
 
         var transport = _transportFactory();
+        var authentication = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         ITransport? previousTransport;
         lock (_gate)
         {
             Volatile.Write(ref _capabilities, null);
-            _authFailure = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _authFailure = authentication;
             _goAwayTransport = null;
             previousTransport = Interlocked.Exchange(ref _transport, transport);
         }
@@ -981,17 +982,19 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
+            // Before the transport opens, because the broker closes a connection that takes too
+            // long to send CONNECT.
+            var tokenProvider = _config.TokenProvider;
+            var token = tokenProvider is null
+                ? string.Empty
+                : await tokenProvider(ct).ConfigureAwait(false);
+
             await transport.ConnectAsync(ct).ConfigureAwait(false);
             SetState(ConnectionState.Connected);
             Interlocked.Exchange(ref _nextCorrelationId, 0);
             SetState(ConnectionState.Authenticating);
             _authAttemptIsReconnect = isReconnect;
             var receiveLoop = StartReceiveLoop();
-
-            var tokenProvider = _config.TokenProvider;
-            var token = tokenProvider is null
-                ? string.Empty
-                : await tokenProvider(ct).ConfigureAwait(false);
             byte[] connectPayload;
             using (var writer = new BinaryBufferWriter())
             {
@@ -1049,25 +1052,21 @@ sealed class FitzConnection : IAsyncDisposable
         }
         catch (Exception ex) when (ExceptionPolicy.IsRecoverable(ex))
         {
+            // Losing the connection can also fail the CONNECT write. The loss is the reason to report.
+            var failure = authentication.Task.Exception?.InnerException ?? ex;
             _multiplexer.AbortNotificationRestore();
             // The type only: a message can carry broker text, including routes.
-            activity?.SetTag("error.type", ex.GetType().Name);
-            activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
-            ConnectionTelemetry.RecordSpanException(customSpan, ex);
+            activity?.SetTag("error.type", failure.GetType().Name);
+            activity?.SetStatus(ActivityStatusCode.Error, failure.GetType().Name);
+            ConnectionTelemetry.RecordSpanException(customSpan, failure);
             _requestGate.Close();
             _multiplexer.SetDisconnected();
 
-            var authFailure = ex is AuthenticationException
-                ? ex
-                : !isReconnect && _authRejected
-                    ? new AuthenticationException(DescribeConnectionLoss(ex), ex)
-                    : ex;
-
-            if (authFailure is AuthenticationException)
+            if (failure is AuthenticationException)
             {
                 _authRejected = true;
                 SetState(ConnectionState.Closed);
-                _telemetry.LifecycleEvent("auth_rejected", authFailure);
+                _telemetry.LifecycleEvent("auth_rejected", failure);
             }
             else if (_closeRequested)
             {
@@ -1076,7 +1075,7 @@ sealed class FitzConnection : IAsyncDisposable
             else
             {
                 SetState(ConnectionState.Disconnected);
-                _telemetry.LifecycleEvent(isReconnect ? "reconnect_failed" : "connect_failed", authFailure);
+                _telemetry.LifecycleEvent(isReconnect ? "reconnect_failed" : "connect_failed", failure);
             }
 
             var detached = DetachTransport();
@@ -1100,7 +1099,7 @@ sealed class FitzConnection : IAsyncDisposable
                 throw;
             }
 
-            throw authFailure;
+            throw failure;
         }
         finally
         {
@@ -1404,16 +1403,16 @@ sealed class FitzConnection : IAsyncDisposable
         {
             _authFailure?.TrySetException(exception);
         }
-        else if (_authAttemptIsReconnect)
+        else if (_authAttemptIsReconnect || exception is not AuthenticationException)
         {
+            // Only CONNECT_REJECTED judges the token. Without an answer to CONNECT, the close is a
+            // transport failure and connecting again may succeed.
             _authFailure?.TrySetException(new ConnectionException(DescribeConnectionLoss(exception), exception));
         }
         else if (stateAtLoss == ConnectionState.Authenticating)
         {
             _authRejected = true;
-            var authError = exception as AuthenticationException
-                ?? new AuthenticationException(DescribeConnectionLoss(exception), exception);
-            _authFailure?.TrySetException(authError);
+            _authFailure?.TrySetException(exception);
         }
 
         if (_closeRequested)

@@ -20,7 +20,8 @@ public sealed record ClientConfig(Uri Url)
     public TimeSpan? Timeout { get; init; }
 
     /// <summary>Supplies a bearer token per connection attempt. Invoked again on every reconnect, so it
-    /// can return a freshly minted token.</summary>
+    /// can return a freshly minted token. Called before the transport opens, so the broker's time limit
+    /// for authentication does not cover it.</summary>
     public Func<CancellationToken, ValueTask<string>>? TokenProvider { get; init; }
 
     /// <summary>Automatic reconnection behavior. Enabled by default.</summary>
