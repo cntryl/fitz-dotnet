@@ -45,6 +45,8 @@ sealed class FitzConnection : IAsyncDisposable
     CancellationTokenSource? _connectCts;
     Task? _reconnectTask;
     Task? _connectionLossTask;
+    // Closes transports that no longer carry a session. Guarded by _gate.
+    Task _transportCleanup = Task.CompletedTask;
     CancellationTokenSource? _reconnectCts;
     volatile bool _closeRequested;
     volatile bool _authRejected;
@@ -862,6 +864,21 @@ sealed class FitzConnection : IAsyncDisposable
             }
         }
 
+        // Read after the loss handler and the reconnect loop ended, because both retire transports.
+        Task transportCleanup;
+        lock (_gate)
+        {
+            transportCleanup = _transportCleanup;
+        }
+
+        try
+        {
+            await transportCleanup.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+
         try
         {
             await _multiplexer.CompleteNotificationDispatchAsync(Timeout, ct).ConfigureAwait(false);
@@ -999,7 +1016,7 @@ sealed class FitzConnection : IAsyncDisposable
 
             if (previousTransport is not null && !ReferenceEquals(previousTransport, transport))
             {
-                await DisposeTransportAsync(previousTransport, CancellationToken.None).ConfigureAwait(false);
+                RetireTransport(previousTransport);
             }
 
             ConnectionTelemetry.SetEndpointTags(activity, transport);
@@ -1101,17 +1118,8 @@ sealed class FitzConnection : IAsyncDisposable
 
             if (transport is not null && TryDetachTransport(transport))
             {
-                try
-                {
-                    await transport.CloseAsync(CancellationToken.None).WaitAsync(Timeout, Time, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-                {
-                }
-
-                await DisposeTransportAsync(transport, CancellationToken.None).ConfigureAwait(false);
+                RetireTransport(transport);
             }
-
 
             if (ex is OperationCanceledException && ct.IsCancellationRequested)
             {
@@ -1175,7 +1183,8 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    // Loss handling never waits on a session attempt, so an attempt may wait on loss handling.
+    // Loss handling never waits on a session attempt or on closing the lost transport, so an attempt
+    // may wait on loss handling.
     Task PendingConnectionLoss() => Volatile.Read(ref _connectionLossTask) ?? Task.CompletedTask;
 
     CancellationToken StartReceiveLoop(ITransport receiveTransport)
@@ -1369,14 +1378,14 @@ sealed class FitzConnection : IAsyncDisposable
         // Those are caller callbacks, so they must not run while _gate is held. The lock therefore
         // no longer keeps teardown ahead of the next session; OpenAndAuthenticateAsync does, by
         // waiting on _connectionLossTask before it starts.
-        _ = HandleConnectionLossSafelyAsync(exception, failedTransport, lossCompletion);
+        HandleConnectionLossSafely(exception, failedTransport, lossCompletion);
     }
 
-    async Task HandleConnectionLossSafelyAsync(Exception exception, ITransport? failedTransport, TaskCompletionSource completion)
+    void HandleConnectionLossSafely(Exception exception, ITransport? failedTransport, TaskCompletionSource completion)
     {
         try
         {
-            await HandleConnectionLossAsync(exception, failedTransport, completion).ConfigureAwait(false);
+            HandleConnectionLoss(exception, failedTransport, completion);
         }
         catch (Exception cleanupError) when (ExceptionPolicy.IsRecoverable(cleanupError))
         {
@@ -1392,7 +1401,7 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    async Task HandleConnectionLossAsync(Exception exception, ITransport? failedTransport, TaskCompletionSource handled)
+    void HandleConnectionLoss(Exception exception, ITransport? failedTransport, TaskCompletionSource handled)
     {
         if (failedTransport is not null && !TryDetachTransport(failedTransport))
         {
@@ -1420,22 +1429,14 @@ sealed class FitzConnection : IAsyncDisposable
         _authFailure?.TrySetException(rejection ?? new ConnectionException(DescribeConnectionLoss(exception), exception));
         PublishSessionEnd();
 
+        if (transport is not null)
+        {
+            RetireTransport(transport);
+        }
+
         if (_closeRequested)
         {
             return;
-        }
-
-        if (transport is not null)
-        {
-            try
-            {
-                await transport.CloseAsync().WaitAsync(Timeout, Time).ConfigureAwait(false);
-            }
-            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-            {
-            }
-
-            await DisposeTransportAsync(transport, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (_authRejected)
@@ -1925,6 +1926,30 @@ sealed class FitzConnection : IAsyncDisposable
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
         }
+    }
+
+    // Closing can wait on a peer that has gone silent, so nothing that leads to the next session waits
+    // for it. CloseAsync does, so a closed client leaves no transport behind.
+    void RetireTransport(ITransport transport)
+    {
+        var cleanup = CloseAndDisposeTransportAsync(transport);
+        lock (_gate)
+        {
+            _transportCleanup = _transportCleanup.IsCompleted ? cleanup : Task.WhenAll(_transportCleanup, cleanup);
+        }
+    }
+
+    async Task CloseAndDisposeTransportAsync(ITransport transport)
+    {
+        try
+        {
+            await transport.CloseAsync().WaitAsync(Timeout, Time).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+
+        await DisposeTransportAsync(transport, CancellationToken.None).ConfigureAwait(false);
     }
 
     async Task DisposeTransportAsync(ITransport transport, CancellationToken ct)
