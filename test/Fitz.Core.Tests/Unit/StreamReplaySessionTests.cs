@@ -45,6 +45,41 @@ public sealed class StreamReplaySessionTests
     }
 
     [Fact]
+    public async Task ShouldReadPageAgainGivenItsSessionEndedWhenConsumerReachesPageReadAhead()
+    {
+        // Arrange
+        await using var first = new TestQueuedTransport();
+        await using var second = new TestQueuedTransport();
+        var sent = new SentFrameReader(first);
+        first.QueueResponse(MessageTypes.StreamRead, Page(lastOffset: 40, more: true, fingerprint: 67));
+        first.QueueResponse(MessageTypes.StreamRead, Page(lastOffset: 50, more: true, fingerprint: 67));
+        second.QueueResponse(MessageTypes.StreamRead, Page(lastOffset: 60, more: false, fingerprint: 68));
+        await using var connection = Connect(first, second);
+        await using var stream = new StreamClient(connection);
+        await connection.ConnectAsync();
+        var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listening = connection.OnDisconnect(() => lost.TrySetResult());
+        using var deadline = new CancellationTokenSource(Deadline);
+        await using var replay = stream.ReadAsync(GlobalSelector, 0, StreamReadMode.Replay, ct: deadline.Token).GetAsyncEnumerator(deadline.Token);
+        Assert.True(await replay.MoveNextAsync());
+        await sent.NextAsync(MessageTypes.StreamRead);
+        await sent.NextAsync(MessageTypes.StreamRead);
+
+        // Act
+        first.QueueClosed();
+        await lost.Task.WaitAsync(Deadline);
+        Assert.True(await replay.MoveNextAsync());
+        var batch = replay.Current;
+
+        // Assert
+        Assert.Equal(41UL, batch.FromOffset);
+        Assert.Equal(61UL, batch.NextOffset);
+        Assert.True(batch.CaughtUp);
+        Assert.False(await replay.MoveNextAsync());
+        Assert.Equal(new ReadRequest[] { new(41, null, null) }, Reads(second));
+    }
+
+    [Fact]
     public async Task ShouldFailGivenClosedConnectionBetweenReplayPages()
     {
         // Arrange
@@ -79,7 +114,7 @@ public sealed class StreamReplaySessionTests
             .Select(frame => ReadRequest.Parse(frame.Payload)),
     ];
 
-    static byte[] Page(ulong lastOffset, bool more, ulong fingerprint)
+    internal static byte[] Page(ulong lastOffset, bool more, ulong fingerprint = 1)
     {
         using var page = new BinaryBufferWriter();
         page.WriteU32(0);
