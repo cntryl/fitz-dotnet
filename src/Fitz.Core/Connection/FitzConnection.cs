@@ -749,7 +749,7 @@ sealed class FitzConnection : IAsyncDisposable
         {
             var capabilities = Capabilities;
             return capabilities.ProtocolVersion >= 2
-                ? Math.Min(_config.MaxFrameSize, checked((int)capabilities.MaxMessageBytes))
+                ? (int)Math.Min((uint)_config.MaxFrameSize, capabilities.MaxMessageBytes)
                 : _config.MaxFrameSize;
         }
     }
