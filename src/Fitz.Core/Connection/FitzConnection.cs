@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
@@ -772,6 +774,11 @@ sealed class FitzConnection : IAsyncDisposable
         catch (OperationCanceledException error) when (session.IsCancellationRequested)
         {
             throw new ConnectionException("The owning connection session has ended.", error);
+        }
+        catch (Exception error) when (error is IOException or SocketException or WebSocketException)
+        {
+            // Reported like a failed request. Part of the frame may have gone out.
+            throw new ConnectionException($"Sending message type {messageType} failed: {error.Message}", error);
         }
     }
 
