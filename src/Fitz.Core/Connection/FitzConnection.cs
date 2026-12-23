@@ -45,11 +45,14 @@ sealed class FitzConnection : IAsyncDisposable
     CancellationTokenSource? _connectCts;
     Task? _reconnectTask;
     Task? _connectionLossTask;
+    // Closes transports that no longer carry a session. Guarded by _gate.
+    Task _transportCleanup = Task.CompletedTask;
     CancellationTokenSource? _reconnectCts;
-    volatile bool _authAttemptIsReconnect;
     volatile bool _closeRequested;
     volatile bool _authRejected;
     volatile bool _hasEstablishedSession;
+    // Set when automatic reconnect gives up, until a session is established again. A manual attempt
+    // leaves it set, because nothing retries that attempt.
     volatile bool _reconnectExhausted;
     int _readyWaiterCount;
     int _priorityReadyWaiterCount;
@@ -176,6 +179,7 @@ sealed class FitzConnection : IAsyncDisposable
     static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
     const string SessionLostWhileEstablishing = "Connection closed while establishing the session.";
+    const string AuthenticationRejected = "Authentication rejected";
 
     internal TimeSpan Timeout => _config.Timeout ?? DefaultTimeout;
 
@@ -349,46 +353,62 @@ sealed class FitzConnection : IAsyncDisposable
     {
         ct.ThrowIfCancellationRequested();
 
-        Task? connectTask;
-        lock (_gate)
+        while (true)
         {
-            if (_closeRequested || State == ConnectionState.Closed)
+            Task? connectTask;
+            TaskCompletionSource? claimed = null;
+            var isReconnect = false;
+            CancellationToken attemptToken = default;
+            lock (_gate)
             {
-                throw new ConnectionException("Connection closed");
+                if (_closeRequested || State == ConnectionState.Closed)
+                {
+                    throw new ConnectionException("Connection closed");
+                }
+
+                // A reconnect can publish an authenticated session while this caller is entering
+                // the lock. Check readiness and claim a connect attempt under the same lock.
+                if (State == ConnectionState.Authenticated)
+                {
+                    return;
+                }
+
+                connectTask = _connectTask;
+
+                if (connectTask is null && !CanWaitForReconnectUnsafe())
+                {
+                    claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    connectTask = _connectTask = claimed.Task;
+                    _connectCts = new CancellationTokenSource();
+                    attemptToken = _connectCts.Token;
+                    isReconnect = _hasEstablishedSession;
+                    SetState(isReconnect ? ConnectionState.Reconnecting : ConnectionState.Connecting);
+                }
             }
 
-            // A reconnect can publish an authenticated session while this caller is entering
-            // the lock. Check readiness and claim a connect attempt under the same lock.
-            if (State == ConnectionState.Authenticated)
+            // Outside the lock, because an attempt runs caller callbacks. Every other caller already
+            // shares the claimed attempt.
+            if (claimed is not null)
             {
+                _ = RunConnectAttemptAsync(claimed, isReconnect, attemptToken);
+            }
+
+            if (connectTask is not null)
+            {
+                await connectTask.WaitAsync(ct).ConfigureAwait(false);
                 return;
             }
 
-            connectTask = _connectTask;
-            var waitForReady = connectTask is null
-                && (State is ConnectionState.Connecting
-                    or ConnectionState.Connected
-                    or ConnectionState.Authenticating
-                    or ConnectionState.Reconnecting
-                    || (State == ConnectionState.Disconnected && CanWaitForReconnectUnsafe()));
-
-            if (connectTask is null && !waitForReady)
+            try
             {
-                _authRejected = false;
-                _reconnectExhausted = false;
-                var isReconnect = _hasEstablishedSession;
-                _connectCts = new CancellationTokenSource();
-                connectTask = TrackConnectTask(() => OpenAndAuthenticateAsync(isReconnect, _connectCts.Token));
+                await WaitUntilReadyAsync(Timeout, ct).ConfigureAwait(false);
+                return;
+            }
+            catch (ConnectionException) when (_reconnectExhausted && State == ConnectionState.Disconnected)
+            {
+                // Reconnect gave up while this caller waited for it, so dial instead.
             }
         }
-
-        if (connectTask is not null)
-        {
-            await connectTask.WaitAsync(ct).ConfigureAwait(false);
-            return;
-        }
-
-        await WaitUntilReadyAsync(Timeout, ct).ConfigureAwait(false);
     }
 
     internal Task<CancellationToken> WaitUntilReadyAsync(TimeSpan waitTimeout, CancellationToken ct = default) =>
@@ -729,7 +749,7 @@ sealed class FitzConnection : IAsyncDisposable
         {
             var capabilities = Capabilities;
             return capabilities.ProtocolVersion >= 2
-                ? Math.Min(_config.MaxFrameSize, checked((int)capabilities.MaxMessageBytes))
+                ? (int)Math.Min((uint)_config.MaxFrameSize, capabilities.MaxMessageBytes)
                 : _config.MaxFrameSize;
         }
     }
@@ -844,6 +864,21 @@ sealed class FitzConnection : IAsyncDisposable
             }
         }
 
+        // Read after the loss handler and the reconnect loop ended, because both retire transports.
+        Task transportCleanup;
+        lock (_gate)
+        {
+            transportCleanup = _transportCleanup;
+        }
+
+        try
+        {
+            await transportCleanup.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+
         try
         {
             await _multiplexer.CompleteNotificationDispatchAsync(Timeout, ct).ConfigureAwait(false);
@@ -896,38 +931,37 @@ sealed class FitzConnection : IAsyncDisposable
         _multiplexer.Dispose();
     }
 
-    Task<bool> TrackConnectTask(Func<Task> operation)
+    async Task RunConnectAttemptAsync(TaskCompletionSource attempt, bool isReconnect, CancellationToken ct)
     {
-        ArgumentNullException.ThrowIfNull(operation);
+        Exception? failure = null;
 
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _connectTask = completion.Task;
-        _ = RunAsync(completion, operation);
-        return completion.Task;
-
-        async Task RunAsync(TaskCompletionSource<bool> trackedTask, Func<Task> inner)
+        try
         {
-            try
+            await OpenAndAuthenticateAsync(isReconnect, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ExceptionPolicy.IsRecoverable(ex))
+        {
+            failure = ex;
+        }
+        finally
+        {
+            // Before the outcome is published, so a caller that connects again starts a new attempt
+            // instead of joining this one.
+            lock (_gate)
             {
-                await inner().ConfigureAwait(false);
-                trackedTask.TrySetResult(true);
+                _connectTask = null;
+                _connectCts?.Dispose();
+                _connectCts = null;
             }
-            catch (Exception ex) when (ExceptionPolicy.IsRecoverable(ex))
-            {
-                trackedTask.TrySetException(ex);
-            }
-            finally
-            {
-                lock (_gate)
-                {
-                    if (ReferenceEquals(_connectTask, trackedTask.Task))
-                    {
-                        _connectTask = null;
-                        _connectCts?.Dispose();
-                        _connectCts = null;
-                    }
-                }
-            }
+        }
+
+        if (failure is null)
+        {
+            attempt.SetResult();
+        }
+        else
+        {
+            attempt.SetException(failure);
         }
     }
 
@@ -952,46 +986,54 @@ sealed class FitzConnection : IAsyncDisposable
         // here; otherwise its remaining steps would land on the session this attempt establishes.
         await PendingConnectionLoss().WaitAsync(ct).ConfigureAwait(false);
 
-        ResetSessionState(isReconnect);
+        if (_authRejected)
+        {
+            throw AuthenticationException.BeforeSend(AuthenticationRejected);
+        }
+
         Interlocked.Exchange(ref _requestGate, CreateRequestGate()).Close();
         SetState(isReconnect ? ConnectionState.Reconnecting : ConnectionState.Connecting);
         _telemetry.LifecycleEvent(isReconnect ? "reconnect_start" : "connect_start");
 
-        var transport = _transportFactory();
-        ITransport? previousTransport;
-        lock (_gate)
-        {
-            Volatile.Write(ref _capabilities, null);
-            _authFailure = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _goAwayTransport = null;
-            previousTransport = Interlocked.Exchange(ref _transport, transport);
-        }
-
-        if (previousTransport is not null && !ReferenceEquals(previousTransport, transport))
-        {
-            await DisposeTransportAsync(previousTransport, CancellationToken.None).ConfigureAwait(false);
-        }
-
-
+        var authentication = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ITransport? transport = null;
+        IFitzSpan? customSpan = null;
         using var activity = FitzDiagnostics.ActivitySource.StartActivity(
             isReconnect ? "fitz.reconnect" : "fitz.connect",
             ActivityKind.Client);
-        ConnectionTelemetry.SetEndpointTags(activity, transport);
-        var customSpan = _telemetry.StartSpan(isReconnect ? "fitz.reconnect" : "fitz.connect", transport);
 
         try
         {
-            await transport.ConnectAsync(ct).ConfigureAwait(false);
-            SetState(ConnectionState.Connected);
-            Interlocked.Exchange(ref _nextCorrelationId, 0);
-            SetState(ConnectionState.Authenticating);
-            _authAttemptIsReconnect = isReconnect;
-            var receiveLoop = StartReceiveLoop();
+            transport = _transportFactory();
+            ITransport? previousTransport;
+            lock (_gate)
+            {
+                Volatile.Write(ref _capabilities, null);
+                _authFailure = authentication;
+                _goAwayTransport = null;
+                previousTransport = Interlocked.Exchange(ref _transport, transport);
+            }
 
+            if (previousTransport is not null && !ReferenceEquals(previousTransport, transport))
+            {
+                RetireTransport(previousTransport);
+            }
+
+            ConnectionTelemetry.SetEndpointTags(activity, transport);
+            customSpan = _telemetry.StartSpan(isReconnect ? "fitz.reconnect" : "fitz.connect", transport);
+
+            // Before the transport opens, because the broker closes a connection that takes too
+            // long to send CONNECT.
             var tokenProvider = _config.TokenProvider;
             var token = tokenProvider is null
                 ? string.Empty
                 : await tokenProvider(ct).ConfigureAwait(false);
+
+            await transport.ConnectAsync(ct).ConfigureAwait(false);
+            SetState(ConnectionState.Connected);
+            Interlocked.Exchange(ref _nextCorrelationId, 0);
+            SetState(ConnectionState.Authenticating);
+            var receiveLoop = StartReceiveLoop(transport);
             byte[] connectPayload;
             using (var writer = new BinaryBufferWriter())
             {
@@ -1017,8 +1059,8 @@ sealed class FitzConnection : IAsyncDisposable
             }
 
 
-            await WaitForAuthSettlementAsync(ct).ConfigureAwait(false);
-            await ThrowIfAttemptFailedAsync(transport).ConfigureAwait(false);
+            await WaitForAuthSettlementAsync(authentication.Task, ct).ConfigureAwait(false);
+            await ThrowIfAttemptFailedAsync(authentication.Task, transport).ConfigureAwait(false);
 
             if (isReconnect)
             {
@@ -1035,89 +1077,71 @@ sealed class FitzConnection : IAsyncDisposable
 
             var notificationSession = new NotificationSession(receiveLoop, ConnectionClosedToken);
             _multiplexer.SetConnected(notificationSession);
-            _reconnectExhausted = false;
 
             if (isReconnect)
             {
                 await RestoreReconnectStateAsync(ct).ConfigureAwait(false);
             }
 
-            await ThrowIfAttemptFailedAsync(transport).ConfigureAwait(false);
+            await ThrowIfAttemptFailedAsync(authentication.Task, transport).ConfigureAwait(false);
 
             CommitSession(transport, notificationSession);
             _telemetry.LifecycleEvent(isReconnect ? "reconnect_succeeded" : "connect_succeeded");
         }
         catch (Exception ex) when (ExceptionPolicy.IsRecoverable(ex))
         {
+            // Losing the connection can also fail the CONNECT write. The loss is the reason to report.
+            var failure = authentication.Task.Exception?.InnerException ?? ex;
             _multiplexer.AbortNotificationRestore();
             // The type only: a message can carry broker text, including routes.
-            activity?.SetTag("error.type", ex.GetType().Name);
-            activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
-            ConnectionTelemetry.RecordSpanException(customSpan, ex);
+            activity?.SetTag("error.type", failure.GetType().Name);
+            activity?.SetStatus(ActivityStatusCode.Error, failure.GetType().Name);
+            ConnectionTelemetry.RecordSpanException(customSpan, failure);
             _requestGate.Close();
             _multiplexer.SetDisconnected();
 
-            var authFailure = ex is AuthenticationException
-                ? ex
-                : !isReconnect && _authRejected
-                    ? new AuthenticationException(DescribeConnectionLoss(ex), ex)
-                    : ex;
-
-            if (authFailure is AuthenticationException)
+            if (failure is AuthenticationException)
             {
                 _authRejected = true;
-                SetState(ConnectionState.Closed);
-                _telemetry.LifecycleEvent("auth_rejected", authFailure);
             }
-            else if (_closeRequested)
+
+            PublishSessionEnd();
+
+            if (failure is AuthenticationException)
             {
-                SetState(ConnectionState.Closed);
+                _telemetry.LifecycleEvent("auth_rejected", failure);
             }
-            else
+            else if (!_closeRequested)
             {
-                SetState(ConnectionState.Disconnected);
-                _telemetry.LifecycleEvent(isReconnect ? "reconnect_failed" : "connect_failed", authFailure);
+                _telemetry.LifecycleEvent(isReconnect ? "reconnect_failed" : "connect_failed", failure);
             }
 
-            var detached = DetachTransport();
-
-            if (detached is not null)
+            if (transport is not null && TryDetachTransport(transport))
             {
-                try
-                {
-                    await detached.CloseAsync(CancellationToken.None).WaitAsync(Timeout, Time, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-                {
-                }
-
-                await DisposeTransportAsync(detached, CancellationToken.None).ConfigureAwait(false);
+                RetireTransport(transport);
             }
-
 
             if (ex is OperationCanceledException && ct.IsCancellationRequested)
             {
                 throw;
             }
 
-            throw authFailure;
+            throw failure;
         }
         finally
         {
             ConnectionTelemetry.FinishSpan(customSpan);
-            _authFailure = null;
-            _authAttemptIsReconnect = false;
+            // Reconnect may already have replaced a session that was lost right after its commit, so
+            // this clears only what the attempt itself published.
+            Interlocked.CompareExchange(ref _authFailure, null, authentication);
         }
     }
 
-    async Task WaitForAuthSettlementAsync(CancellationToken ct)
+    async Task WaitForAuthSettlementAsync(Task authentication, CancellationToken ct)
     {
-        var authentication = _authFailure
-            ?? throw new ConnectionException("Connection closed during the Wire 3 handshake.");
-
         try
         {
-            await authentication.Task.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
+            await authentication.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
         }
         catch (TimeoutException exception)
         {
@@ -1125,15 +1149,12 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    async Task ThrowIfAttemptFailedAsync(ITransport transport)
+    async Task ThrowIfAttemptFailedAsync(Task authentication, ITransport transport)
     {
-        var authFailure = _authFailure;
-
-        if (authFailure?.Task.IsCompleted == true)
+        if (authentication.IsCompleted)
         {
-            await authFailure.Task.ConfigureAwait(false);
+            await authentication.ConfigureAwait(false);
         }
-
 
         if (!ReferenceEquals(Volatile.Read(ref _transport), transport))
         {
@@ -1157,21 +1178,22 @@ sealed class FitzConnection : IAsyncDisposable
 
             _multiplexer.CompleteNotificationRestore(notificationSession);
             _hasEstablishedSession = true;
+            _reconnectExhausted = false;
             SetState(ConnectionState.Authenticated);
         }
     }
 
-    // Loss handling never waits on a session attempt, so an attempt may wait on loss handling.
+    // Loss handling never waits on a session attempt or on closing the lost transport, so an attempt
+    // may wait on loss handling.
     Task PendingConnectionLoss() => Volatile.Read(ref _connectionLossTask) ?? Task.CompletedTask;
 
-    CancellationToken StartReceiveLoop()
+    CancellationToken StartReceiveLoop(ITransport receiveTransport)
     {
         _receiveLoopCts?.Cancel();
         _receiveLoopCts = new CancellationTokenSource();
         var token = _receiveLoopCts.Token;
-        var receiveTransport = EnsureTransport();
 
-        _receiveLoop = Task.Run(async () =>
+        _receiveLoop = BackgroundLoop.Run(async () =>
         {
             while (!token.IsCancellationRequested && !_closeRequested)
             {
@@ -1211,7 +1233,7 @@ sealed class FitzConnection : IAsyncDisposable
                     return;
                 }
             }
-        }, token);
+        });
         return token;
     }
 
@@ -1356,14 +1378,14 @@ sealed class FitzConnection : IAsyncDisposable
         // Those are caller callbacks, so they must not run while _gate is held. The lock therefore
         // no longer keeps teardown ahead of the next session; OpenAndAuthenticateAsync does, by
         // waiting on _connectionLossTask before it starts.
-        _ = HandleConnectionLossSafelyAsync(exception, failedTransport, lossCompletion);
+        HandleConnectionLossSafely(exception, failedTransport, lossCompletion);
     }
 
-    async Task HandleConnectionLossSafelyAsync(Exception exception, ITransport? failedTransport, TaskCompletionSource completion)
+    void HandleConnectionLossSafely(Exception exception, ITransport? failedTransport, TaskCompletionSource completion)
     {
         try
         {
-            await HandleConnectionLossAsync(exception, failedTransport, completion).ConfigureAwait(false);
+            HandleConnectionLoss(exception, failedTransport, completion);
         }
         catch (Exception cleanupError) when (ExceptionPolicy.IsRecoverable(cleanupError))
         {
@@ -1379,62 +1401,42 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    async Task HandleConnectionLossAsync(Exception exception, ITransport? failedTransport, TaskCompletionSource handled)
+    void HandleConnectionLoss(Exception exception, ITransport? failedTransport, TaskCompletionSource handled)
     {
-        var transport = failedTransport is null
-            ? DetachTransport()
-            : ReferenceEquals(Interlocked.CompareExchange(ref _transport, null, failedTransport), failedTransport)
-                ? failedTransport
-                : null;
-
-        if (failedTransport is not null && transport is null)
+        if (failedTransport is not null && !TryDetachTransport(failedTransport))
         {
             return;
         }
 
+        var transport = failedTransport ?? DetachTransport();
 
         SignalConnectionClosed();
         NotifyDisconnect();
         _requestGate.Close();
         _multiplexer.SetDisconnected();
 
-        var stateAtLoss = State;
+        // Only CONNECT_REJECTED answers CONNECT, so only it reaches the caller as it is. Any other
+        // loss is a transport failure, and connecting again may succeed.
+        var rejection = exception is AuthenticationException or ProtocolException { RejectionCode: not null }
+            ? exception
+            : null;
 
-        if (exception is ProtocolException { RejectionCode: not null })
-        {
-            _authFailure?.TrySetException(exception);
-        }
-        else if (_authAttemptIsReconnect)
-        {
-            _authFailure?.TrySetException(new ConnectionException(DescribeConnectionLoss(exception), exception));
-        }
-        else if (stateAtLoss == ConnectionState.Authenticating)
+        if (rejection is AuthenticationException)
         {
             _authRejected = true;
-            var authError = exception as AuthenticationException
-                ?? new AuthenticationException(DescribeConnectionLoss(exception), exception);
-            _authFailure?.TrySetException(authError);
+        }
+
+        _authFailure?.TrySetException(rejection ?? new ConnectionException(DescribeConnectionLoss(exception), exception));
+        PublishSessionEnd();
+
+        if (transport is not null)
+        {
+            RetireTransport(transport);
         }
 
         if (_closeRequested)
         {
-            SetState(ConnectionState.Closed);
             return;
-        }
-
-        SetState(_authRejected ? ConnectionState.Closed : ConnectionState.Disconnected);
-
-        if (transport is not null)
-        {
-            try
-            {
-                await transport.CloseAsync().WaitAsync(Timeout, Time).ConfigureAwait(false);
-            }
-            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-            {
-            }
-
-            await DisposeTransportAsync(transport, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (_authRejected)
@@ -1484,23 +1486,24 @@ sealed class FitzConnection : IAsyncDisposable
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    return;
+                    break;
                 }
                 catch (ProtocolException error) when (error.RejectionCode is not null)
                 {
                     break;
                 }
-                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error) && !_closeRequested && !_authRejected)
+                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
                 {
-                    // Try again after the next backoff delay.
+                    // Try again after the next backoff delay, unless the client closed or the
+                    // broker rejected the token.
                 }
             }
 
-            _reconnectExhausted = true;
-
-            if (!_closeRequested && !_authRejected)
+            // Together, so this state cannot overwrite that of a manual attempt that saw the loop stop.
+            lock (_gate)
             {
-                SetState(ConnectionState.Disconnected);
+                _reconnectExhausted = true;
+                PublishSessionEnd();
             }
         }
         finally
@@ -1534,7 +1537,9 @@ sealed class FitzConnection : IAsyncDisposable
 
             _reconnectCts?.Dispose();
             _reconnectCts = new CancellationTokenSource();
-            _reconnectTask = ReconnectLoopAsync(_reconnectCts.Token);
+            var ct = _reconnectCts.Token;
+            // Queued, not started here: the loop runs caller callbacks, which must not run under _gate.
+            _reconnectTask = BackgroundLoop.Run(() => ReconnectLoopAsync(ct));
         }
     }
 
@@ -1578,16 +1583,6 @@ sealed class FitzConnection : IAsyncDisposable
         if (failures is not null)
         {
             throw new AggregateException("One or more reconnect listeners failed to restore session state.", failures);
-        }
-    }
-
-    void ResetSessionState(bool isReconnect)
-    {
-        _authRejected = false;
-
-        if (!isReconnect)
-        {
-            _hasEstablishedSession = false;
         }
     }
 
@@ -1647,7 +1642,9 @@ sealed class FitzConnection : IAsyncDisposable
 
     ITransport? DetachTransport() => Interlocked.Exchange(ref _transport, null);
 
-    ITransport EnsureTransport() => Volatile.Read(ref _transport) ?? throw new ConnectionException("No active transport");
+    // Whoever detaches a transport closes it, so no other session's transport is ever closed.
+    bool TryDetachTransport(ITransport transport) =>
+        ReferenceEquals(Interlocked.CompareExchange(ref _transport, null, transport), transport);
 
     (ITransport Transport, CancellationToken Session) CaptureTransportSession(CancellationToken? expectedSession)
     {
@@ -1799,7 +1796,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         if (_authRejected)
         {
-            return AuthenticationException.BeforeSend("Authentication rejected");
+            return AuthenticationException.BeforeSend(AuthenticationRejected);
         }
 
         if (_closeRequested || State == ConnectionState.Closed)
@@ -1852,6 +1849,17 @@ sealed class FitzConnection : IAsyncDisposable
         }
 
         previous.TrySetResult(true);
+    }
+
+    // Publishes the state of a connection without a session. A close and a rejected token are both
+    // final, so they are read under the lock that publishes the state: whichever of the loss
+    // handler, the attempt and the reconnect loop comes last, a final state stays.
+    void PublishSessionEnd()
+    {
+        lock (_gate)
+        {
+            SetState(_closeRequested || _authRejected ? ConnectionState.Closed : ConnectionState.Disconnected);
+        }
     }
 
     AsyncHandlerDispatcher[] SnapshotAsyncHandlerDispatchers()
@@ -1918,6 +1926,30 @@ sealed class FitzConnection : IAsyncDisposable
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
         }
+    }
+
+    // Closing can wait on a peer that has gone silent, so nothing that leads to the next session waits
+    // for it. CloseAsync does, so a closed client leaves no transport behind.
+    void RetireTransport(ITransport transport)
+    {
+        var cleanup = CloseAndDisposeTransportAsync(transport);
+        lock (_gate)
+        {
+            _transportCleanup = _transportCleanup.IsCompleted ? cleanup : Task.WhenAll(_transportCleanup, cleanup);
+        }
+    }
+
+    async Task CloseAndDisposeTransportAsync(ITransport transport)
+    {
+        try
+        {
+            await transport.CloseAsync().WaitAsync(Timeout, Time).ConfigureAwait(false);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+        }
+
+        await DisposeTransportAsync(transport, CancellationToken.None).ConfigureAwait(false);
     }
 
     async Task DisposeTransportAsync(ITransport transport, CancellationToken ct)

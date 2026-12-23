@@ -20,7 +20,8 @@ public sealed record ClientConfig(Uri Url)
     public TimeSpan? Timeout { get; init; }
 
     /// <summary>Supplies a bearer token per connection attempt. Invoked again on every reconnect, so it
-    /// can return a freshly minted token.</summary>
+    /// can return a freshly minted token. Called before the transport opens, so the broker's time limit
+    /// for authentication does not cover it.</summary>
     public Func<CancellationToken, ValueTask<string>>? TokenProvider { get; init; }
 
     /// <summary>Automatic reconnection behavior. Enabled by default.</summary>
@@ -44,6 +45,10 @@ public sealed record ClientConfig(Uri Url)
     /// <summary>Largest transport frame accepted or produced, including the fixed Wire 3 header. This is
     /// bounded by the protocol: see
     /// <see cref="FitzLimits.MinFrameSize"/> and <see cref="FitzLimits.MaxFrameSize"/>.</summary>
+    /// <remarks>
+    /// The connection uses the smaller of this and the limit the broker announces. If the broker allows
+    /// larger messages, a response over this limit is refused and ends the connection.
+    /// </remarks>
     public int MaxFrameSize { get; init; } = FitzLimits.MaxFrameSize;
 
     /// <summary>Maximum requests admitted at once, subject to the negotiated broker limit.</summary>

@@ -59,6 +59,10 @@ exception — check `InnerException` before assuming the broker was merely slow.
 `ClientConfig` is validated eagerly, so a bad configuration throws at construction rather than
 on first use. `ClientTransport.Auto` (the default) picks WebSocket or TCP from the URL scheme.
 
+A frame can be at most 1 MiB, or less if `MaxFrameSize` or the broker sets a lower limit. The
+client connects to a broker configured to allow larger messages, but a broker response over the
+client's limit is refused and ends the connection.
+
 To control client deadlines, retries, and built-in transport timeouts, pass a `TimeProvider` to
 `new FitzClient(config, timeProvider)` or register it as a `TimeProvider` service for DI.
 The default is `TimeProvider.System`. Native socket keepalive and WebSocket heartbeats run

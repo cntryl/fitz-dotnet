@@ -7,9 +7,10 @@ namespace Cntryl.Fitz;
 /// <see cref="ClientConfig.Validate"/>.
 /// </summary>
 /// <remarks>
-/// These are fixed by the Fitz wire format, not by this client, so they are safe to compare
-/// against at any time. The codec that defines them is internal; this type is the supported
-/// way to read them.
+/// These never change while the client runs, so they are safe to compare against at any time. A
+/// broker can be configured to allow larger messages, but this client does not send or accept
+/// them. The codec that defines the bounds is internal; this type is the supported way to read
+/// them.
 /// </remarks>
 public static class FitzLimits
 {
