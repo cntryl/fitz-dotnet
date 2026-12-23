@@ -72,10 +72,10 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
             return;
         }
 
-        var cancellationSource = Volatile.Read(ref _cancellationSource);
-        cancellationSource?.Cancel();
+        // Completion comes first, so that nothing done with the token can prevent it.
         Channel.Writer.TryComplete();
         _completion.TrySetResult();
+        Cancel(TakeCancellationSource());
     }
 
     internal Task FailOverflowAsync() => FailAsync(_directReader
@@ -89,15 +89,20 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
             return;
         }
 
-        var cancellationSource = Volatile.Read(ref _cancellationSource);
-
-        if (cancellationSource is not null)
-        {
-            await cancellationSource.CancelAsync().ConfigureAwait(false);
-        }
-
         Channel.Writer.TryComplete(error);
         _completion.TrySetException(error);
+
+        if (TakeCancellationSource() is { } cancellationSource)
+        {
+            try
+            {
+                await cancellationSource.CancelAsync().ConfigureAwait(false);
+            }
+            catch (AggregateException)
+            {
+                // A handler's own callback on the token failed. The broker cleanup must still run.
+            }
+        }
 
         if (_overflowCleanup is not null)
         {
@@ -140,8 +145,30 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
         return created;
     }
 
-    internal void DisposeCancellationSource() =>
-        Interlocked.Exchange(ref _cancellationSource, null)?.Dispose();
+    // Whoever takes the source is the only one to cancel or dispose it. After canceling it is left
+    // undisposed, because a reader may still be fetching its token; without a timer it holds nothing.
+    CancellationTokenSource? TakeCancellationSource() => Interlocked.Exchange(ref _cancellationSource, null);
+
+    internal void DisposeCancellationSource()
+    {
+        using var source = TakeCancellationSource();
+
+        // The pump can get here after the registration ended but before it canceled the source.
+        if (IsDisposed)
+            Cancel(source);
+    }
+
+    static void Cancel(CancellationTokenSource? source)
+    {
+        try
+        {
+            source?.Cancel();
+        }
+        catch (AggregateException)
+        {
+            // A handler's own callback on the token failed. The subscription has ended all the same.
+        }
+    }
 }
 
 static class SubscriptionPump
@@ -150,12 +177,13 @@ static class SubscriptionPump
         SubscriptionRegistration<TNotification> registration,
         Func<TNotification, CancellationToken, ValueTask> handler,
         AsyncHandlerDispatch? dispatch = null,
-        Action? onDrop = null
+        Action? onDrop = null,
+        Func<bool>? isClosing = null
     )
     {
         ThreadPool.UnsafeQueueUserWorkItem(
-            static state => _ = RunAsync(state.Registration, state.Handler, state.Dispatch, state.OnDrop),
-            new PumpState<TNotification>(registration, handler, dispatch, onDrop),
+            static state => _ = RunAsync(state.Registration, state.Handler, state.Dispatch, state.OnDrop, state.IsClosing),
+            new PumpState<TNotification>(registration, handler, dispatch, onDrop, isClosing),
             preferLocal: false);
     }
 
@@ -163,7 +191,8 @@ static class SubscriptionPump
         SubscriptionRegistration<TNotification> registration,
         Func<TNotification, CancellationToken, ValueTask> handler,
         AsyncHandlerDispatch? dispatch,
-        Action? onDrop
+        Action? onDrop,
+        Func<bool>? isClosing
     )
     {
         try
@@ -206,7 +235,13 @@ static class SubscriptionPump
                             }, exception => callbackCompletion.TrySetException(exception)))
                             {
                                 onDrop?.Invoke();
-                                await registration.FailOverflowAsync().ConfigureAwait(false);
+
+                                // The dispatcher also refuses work once the client is closing.
+                                if (isClosing?.Invoke() == true)
+                                    registration.Dispose();
+                                else
+                                    await registration.FailOverflowAsync().ConfigureAwait(false);
+
                                 return;
                             }
 
@@ -214,9 +249,10 @@ static class SubscriptionPump
                             await callbackCompletion.Task.ConfigureAwait(false);
                         }
                     }
-                    catch (OperationCanceledException) when (registration.IsDisposed)
+                    catch (OperationCanceledException) when (registration.IsDisposed || isClosing?.Invoke() == true)
                     {
                         onDrop?.Invoke();
+                        registration.Dispose();
                         return;
                     }
                     catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
@@ -246,5 +282,6 @@ static class SubscriptionPump
         SubscriptionRegistration<TNotification> Registration,
         Func<TNotification, CancellationToken, ValueTask> Handler,
         AsyncHandlerDispatch? Dispatch,
-        Action? OnDrop);
+        Action? OnDrop,
+        Func<bool>? IsClosing);
 }

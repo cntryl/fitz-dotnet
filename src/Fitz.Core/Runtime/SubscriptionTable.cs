@@ -20,7 +20,11 @@ delegate Task<ulong> SubscribeWire(string pattern, SubscriptionSession session, 
 /// <returns>A task that completes once the broker accepts the unsubscribe.</returns>
 delegate Task UnsubscribeWire(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct);
 
-readonly record struct SubscriptionSession(FitzConnection? Connection, CancellationToken Closed)
+/// <summary>The broker session a subscription change belongs to.</summary>
+/// <param name="Connection">The connection, or <see langword="null"/> when requests use a plain delegate.</param>
+/// <param name="Closed">Identifies the session, and is canceled when it ends.</param>
+/// <param name="OnSending">Runs just before a request is written to <paramref name="Connection"/>.</param>
+readonly record struct SubscriptionSession(FitzConnection? Connection, CancellationToken Closed, Action? OnSending = null)
 {
     internal bool IsCurrent => Connection?.IsRequestSessionCurrent(Closed) ?? true;
 
@@ -31,7 +35,7 @@ readonly record struct SubscriptionSession(FitzConnection? Connection, Cancellat
         CancellationToken ct
     ) =>
         Connection is { } connection
-            ? connection.RequestOnSessionAsync(messageType, payload, Closed, ct)
+            ? connection.RequestOnSessionAsync(messageType, payload, Closed, ct, OnSending)
             : request(messageType, payload, ct);
 }
 
@@ -72,10 +76,18 @@ delegate TSubscription BufferedSubscriptionFactory<TNotification, TSubscription>
 /// Domains own only what differs between them: pattern validation, the wire encoding of
 /// SUBSCRIBE and UNSUBSCRIBE, and the NOTIFY decoder. Changes to a single pattern are ordered,
 /// and the broker subscription is withdrawn only when the last local handle leaves. A failed
-/// wire unsubscribe keeps the handle registered so the caller can retry.
+/// wire unsubscribe keeps the handle registered so the caller can retry. A handle that was
+/// disposed or that faulted has no caller to retry: it always leaves, and the table settles the
+/// broker subscription it leaves behind.
 /// </remarks>
 sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 {
+    // Upper bound for patterns restored at once, before the request limit is applied.
+    const int MaxConcurrentRestores = 16;
+
+    // The token SubscriptionHandle passes when it was disposed but could not unsubscribe.
+    static readonly CancellationToken Abandoned = new(canceled: true);
+
     readonly object _owner;
     readonly string _domain;
     readonly ushort _notifyMessageType;
@@ -89,6 +101,9 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     readonly int _maxConcurrentChanges;
     readonly SemaphoreSlim _exclusiveGate = new(1, 1);
     readonly HashSet<Task<Exception?>> _changes = [];
+    // Dropped subscriptions are withdrawn one at a time, so that ending many handles at once does
+    // not flood the connection. Its queue holds at most the subscriptions the broker accepted.
+    readonly RequestGate _withdrawGate = new(1, int.MaxValue);
     RequestGate _wireGate;
     CancellationToken? _configuredSession;
     TaskCompletionSource? _paused;
@@ -173,6 +188,10 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     /// <param name="preDispatch">Optional receive-path hook; see <see cref="SubscribeAsync"/>.</param>
     /// <param name="ct">Cancellation token for the subscribe request.</param>
     /// <returns>The domain handle.</returns>
+    /// <remarks>
+    /// The handle reads its own buffer. It does not use the callback dispatcher, so other handles
+    /// and handlers in the domain cannot delay it or make it overflow.
+    /// </remarks>
     internal async Task<TSubscription> SubscribeBufferedAsync<TSubscription>(
         string pattern,
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
@@ -180,32 +199,19 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         CancellationToken ct
     )
     {
-        var buffer = new AsyncSubscriptionBuffer<TNotification>(pattern, BufferCapacity);
-        var binding = await SubscribeAsync(pattern, (notification, _) =>
-        {
-            buffer.Write(notification);
-            return ValueTask.CompletedTask;
-        }, preDispatch, ct).ConfigureAwait(false);
-        buffer.ObserveCompletion(binding.Completion);
-        return create(pattern, buffer.ReadAllAsync(CancellationToken.None), async token =>
-        {
-            await binding.Unsubscribe(token).ConfigureAwait(false);
-            buffer.Complete();
-        }, binding.Completion, _time);
+        var (binding, reader) = await SubscribeCoreAsync(pattern, handler: null, preDispatch, bestEffort: false, ct).ConfigureAwait(false);
+        return create(pattern, reader.ReadAllAsync(CancellationToken.None), binding.Unsubscribe, binding.Completion, _time);
     }
 
     /// <summary>The clock that bounds subscription cleanup, for handles built outside the table.</summary>
     internal TimeProvider Time => _time;
 
-    internal async Task<TSubscription> SubscribeReaderAsync<TSubscription>(
+    internal Task<TSubscription> SubscribeReaderAsync<TSubscription>(
         string pattern,
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
         CancellationToken ct
-    )
-    {
-        var (binding, reader) = await SubscribeCoreAsync(pattern, handler: null, preDispatch: null, false, ct).ConfigureAwait(false);
-        return create(pattern, reader.ReadAllAsync(CancellationToken.None), binding.Unsubscribe, binding.Completion, _time);
-    }
+    ) =>
+        SubscribeBufferedAsync(pattern, create, preDispatch: null, ct);
 
     /// <summary>Subscribes a callback to a pattern.</summary>
     /// <param name="pattern">A route or pattern the domain has already validated.</param>
@@ -245,12 +251,12 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             SubscriptionRegistration<TNotification>.CreateChannel(BufferCapacity),
             _domain,
             pattern,
-            token => UnsubscribeAsync(pattern, handleId, token),
+            token => UnsubscribeAndDropAsync(pattern, handleId, token),
             preDispatch,
             _time,
             directReader: handler is null);
-        ValueTask Unsubscribe(CancellationToken token) => bestEffort
-            ? UnsubscribeFollowAsync(pattern, handleId, token)
+        ValueTask Unsubscribe(CancellationToken token) => bestEffort || token == Abandoned
+            ? UnsubscribeAndDropAsync(pattern, handleId, token)
             : UnsubscribeAsync(pattern, handleId, token);
         var binding = new SubscriptionBinding(Unsubscribe, registration.Completion,
             bestEffort ? registration.CancellationToken : default);
@@ -264,7 +270,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 Action? onDrop = _connection is { HasNotificationMetrics: true }
                     ? () => RecordNotificationDrop("local_delivery", 1)
                     : null;
-                SubscriptionPump.Start(registration, handler, _dispatchAsyncHandler, onDrop);
+                Func<bool>? isClosing = _connection is { } connection ? () => connection.IsClosing : null;
+                SubscriptionPump.Start(registration, handler, _dispatchAsyncHandler, onDrop, isClosing);
             }
 
             var reader = registration.Channel.Reader;
@@ -432,7 +439,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             lock (_gate)
             {
                 EnsureActivationCurrent(group, session);
-                group.SubscriptionId = id;
+                group.Publish(id, session.Closed);
                 var error = _activationBuffer.Take(id, out var frames);
 
                 if (group.Count > 0)
@@ -531,14 +538,22 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     internal async Task RemoveAllAsync(Func<SubscriptionSession, CancellationToken, Task> request, CancellationToken ct)
     {
         var acquired = await EnterExclusiveOnReadySessionAsync(ct).ConfigureAwait(false);
+        var sent = false;
 
         try
         {
             await DrainChangesAsync(ct).ConfigureAwait(false);
-            await request(acquired, ct).ConfigureAwait(false);
+            await request(acquired with { OnSending = () => sent = true }, ct).ConfigureAwait(false);
 
             foreach (var registration in DetachAll())
                 registration.Dispose();
+        }
+        catch (Exception error) when (sent && (error is OperationCanceledException || IsUncertain(error)))
+        {
+            // The broker may have dropped every subscription. The handles are still open, so they
+            // must be restored on a new session to receive anything again.
+            acquired.Connection?.InvalidateSubscriptionSession(error, acquired.Closed);
+            throw;
         }
         finally
         {
@@ -564,11 +579,11 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             KeyValuePair<string, PatternSubscription>[] snapshot;
             lock (_gate)
             {
-                snapshot = [.. _byPattern];
+                snapshot = [.. _byPattern.Where(static entry => entry.Value.Count > 0)];
             }
 
             var restored = new ulong?[snapshot.Length];
-            var degree = WireConcurrency(session);
+            var degree = RestoreConcurrency(session);
             async ValueTask RestoreOneAsync(int index, CancellationToken token) =>
                 restored[index] = await _subscribe(snapshot[index].Key, session, token).ConfigureAwait(false);
 
@@ -614,14 +629,15 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                     var (pattern, group) = snapshot[i];
                     var id = restored[i].GetValueOrDefault();
 
-                    if (_byPattern.TryGetValue(pattern, out var current) && ReferenceEquals(current, group))
+                    if (group.Count > 0 && _byPattern.TryGetValue(pattern, out var current) && ReferenceEquals(current, group))
                     {
-                        group.SubscriptionId = id;
+                        group.Publish(id, session.Closed);
                         _byId.Add(id, group);
                     }
                     else
                     {
-                        // The reader left while SUBSCRIBE was in flight.
+                        // Every handle left while SUBSCRIBE was in flight.
+                        RemoveGroup(pattern, group);
                         (withdrawn ??= []).Add((pattern, id));
                     }
                 }
@@ -687,7 +703,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         _closing.Dispose();
     }
 
-    async ValueTask UnsubscribeFollowAsync(string pattern, long handleId, CancellationToken ct)
+    async ValueTask UnsubscribeAndDropAsync(string pattern, long handleId, CancellationToken ct)
     {
         try
         {
@@ -695,17 +711,60 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         }
         finally
         {
-            // An ended reader must never be restored, even when its wire cleanup fails.
+            // An ended handle must never be restored, even when its wire cleanup fails.
             SubscriptionRegistration<TNotification>? removed = null;
             lock (_gate)
             {
-                if (_byPattern.TryGetValue(pattern, out var group) &&
-                    group.Remove(handleId, out removed) && group.Count == 0 && group.Change is null)
-                {
-                    RemoveGroup(pattern, group);
-                }
+                if (_byPattern.TryGetValue(pattern, out var group) && group.Remove(handleId, out removed))
+                    SettleDropped(pattern, group);
             }
             removed?.Dispose();
+        }
+    }
+
+    // Callers hold _gate. Settles a broker subscription that no handle uses any more. A change or
+    // an exclusive operation that owns the pattern calls this again when it ends.
+    void SettleDropped(string pattern, PatternSubscription group)
+    {
+        if (group.Count > 0 || group.Change is not null || _paused is not null || _closingToken.IsCancellationRequested ||
+            !_byPattern.TryGetValue(pattern, out var current) || !ReferenceEquals(current, group))
+        {
+            return;
+        }
+
+        // Losing a connection runs caller callbacks, so none of this may run under _gate.
+        var change = StartChange(group);
+        _ = Task.Run(() => SettleDroppedAsync(pattern, group, change), CancellationToken.None);
+    }
+
+    async Task SettleDroppedAsync(string pattern, PatternSubscription group, TaskCompletionSource<Exception?> change)
+    {
+        var session = new SubscriptionSession(_connection, group.Session);
+
+        try
+        {
+            using var slot = await _withdrawGate.AcquireAsync(_closingToken).ConfigureAwait(false);
+
+            // The broker keeps the subscription after it refuses to end it, and a session that is
+            // still being restored cannot take the request. Both end with the session, and
+            // resetting one that has already ended does nothing.
+            if (group.WithdrawalFailure is { } failure)
+                session.Connection?.InvalidateSubscriptionSession(failure, session.Closed);
+            else if (session.IsCurrent)
+                await WithdrawAbandonedAsync(pattern, group.SubscriptionId.GetValueOrDefault(), session).ConfigureAwait(false);
+            else
+                session.Connection?.InvalidateSubscriptionSession(new ConnectionException("The connection was not ready."), session.Closed);
+        }
+        catch (OperationCanceledException) when (_closingToken.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                RemoveGroup(pattern, group);
+                FinishChange(group, change, error: null);
+            }
         }
     }
 
@@ -783,6 +842,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     {
         SubscriptionRegistration<TNotification>? removed = null;
         var started = false;
+        var withdrawn = false;
 
         try
         {
@@ -791,6 +851,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             queued.Token.ThrowIfCancellationRequested();
             started = true;
             await _unsubscribe(pattern, group.SubscriptionId.GetValueOrDefault(), session, _closingToken).ConfigureAwait(false);
+            withdrawn = true;
             lock (_gate)
                 group.Remove(handleId, out removed);
             return null;
@@ -804,16 +865,23 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             if (started && IsUncertain(error))
                 session.Connection?.InvalidateSubscriptionSession(error, session.Closed);
 
+            if (started && error is not FitzException { RequestWasNotSent: true })
+            {
+                lock (_gate)
+                    group.WithdrawalFailure = error;
+            }
+
             return error;
         }
         finally
         {
             lock (_gate)
             {
-                if (group.Count == 0)
+                if (withdrawn)
                     RemoveGroup(pattern, group);
 
                 FinishChange(group, change, error: null);
+                SettleDropped(pattern, group);
             }
             removed?.Dispose();
         }
@@ -821,7 +889,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
     static bool IsUncertain(Exception error) => error is RequestTimeoutException or ProtocolException
         or FitzException { ErrorEffect: 2 }
-        or StreamException { Code: "MISSING_SUB_ID" or "SUBSCRIBE_INVALID_RESPONSE" or "UNSUBSCRIBE_INVALID_RESPONSE" };
+        or StreamException { Code: "MISSING_SUB_ID" or "SUBSCRIBE_INVALID_RESPONSE" or "UNSUBSCRIBE_INVALID_RESPONSE" }
+        or NoticeException { Code: "UNSUBSCRIBE_ALL_INVALID_RESPONSE" };
 
     SubscriptionSession CurrentSession() => new(_connection, _connection?.ConnectionClosedToken ?? default);
 
@@ -880,12 +949,20 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         {
             _paused?.SetResult();
             _paused = null;
+
+            foreach (var (pattern, group) in _byPattern.Where(static entry => entry.Value.Count == 0).ToArray())
+                SettleDropped(pattern, group);
         }
         _exclusiveGate.Release();
     }
 
     int WireConcurrency(SubscriptionSession session) =>
         session.Connection?.SubscriptionRequestConcurrency(_maxConcurrentChanges) ?? _maxConcurrentChanges;
+
+    // A restore sends one SUBSCRIBE per pattern, and order matters only within a pattern. Every
+    // domain can therefore restore in parallel, including those that make live changes serially.
+    int RestoreConcurrency(SubscriptionSession session) =>
+        session.Connection?.SubscriptionRequestConcurrency(MaxConcurrentRestores) ?? _maxConcurrentChanges;
 
     // Change tracking and group membership are protected by _gate. Completion tasks always
     // resolve to an error value so an exclusive operation can drain changes that failed.
@@ -1087,12 +1164,26 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         readonly Dictionary<long, SubscriptionRegistration<TNotification>> _handles = [];
         SubscriptionRegistration<TNotification>[]? _snapshot;
 
-        internal ulong? SubscriptionId { get; set; }
+        internal ulong? SubscriptionId { get; private set; }
+
+        /// <summary>The session <see cref="SubscriptionId"/> belongs to.</summary>
+        internal CancellationToken Session { get; private set; }
+
+        /// <summary>Why the broker may still hold the subscription after an UNSUBSCRIBE was sent.</summary>
+        internal Exception? WithdrawalFailure { get; set; }
+
         internal TaskCompletionSource<Exception?>? Change { get; set; }
         internal CancellationTokenSource? Admission { get; set; }
         internal Exception? Failure { get; set; }
         internal int Count => _handles.Count;
         internal SubscriptionRegistration<TNotification>[] Snapshot => _snapshot ??= [.. _handles.Values];
+
+        internal void Publish(ulong subscriptionId, CancellationToken session)
+        {
+            SubscriptionId = subscriptionId;
+            Session = session;
+            WithdrawalFailure = null;
+        }
 
         internal bool Contains(long handleId) => _handles.ContainsKey(handleId);
 

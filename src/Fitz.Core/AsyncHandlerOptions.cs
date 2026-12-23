@@ -12,8 +12,8 @@ namespace Cntryl.Fitz;
 /// configure a finite value only when callback cancellation is an explicit application policy.
 /// </param>
 /// <param name="QueueCapacity">
-/// Depth of the callback delivery queue. Overflow faults the affected subscription's
-/// <c>Completion</c> with <c>AsyncHandlerOverflowException</c> and ends its registration.
+/// Depth of the callback delivery queue. Overflow ends the delivery that needed it, such as a
+/// stream read that follows new records, with <c>AsyncHandlerOverflowException</c>.
 /// </param>
 /// <param name="SubscriptionBufferCapacity">
 /// Per-subscription notification buffer depth. Overflow terminates that handle with

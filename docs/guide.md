@@ -177,11 +177,13 @@ await foreach (var message in subscription.WithCancellation(ct))
 }
 ```
 
-Delivery is bounded. Callbacks run on a dedicated pump rather than on the transport receive
-loop, so a slow consumer cannot stall the connection — but it can overflow its own buffer,
-which surfaces as `SubscriptionBackpressureException` or `AsyncHandlerOverflowException` and
-terminates that subscription rather than silently dropping records. Size the buffer and
-concurrency with `AsyncHandlerOptions`.
+Delivery is bounded. Each handle has its own buffer, so a slow consumer cannot stall the
+connection or other handles — but it can overflow its own buffer, which surfaces as
+`SubscriptionBackpressureException` and terminates that subscription rather than silently
+dropping records. Size the buffer with `AsyncHandlerOptions.SubscriptionBufferCapacity`.
+
+A stream read in `Follow` mode is notified on the callback queue that `MaxConcurrency` and
+`QueueCapacity` size. If that queue is full, the read ends with `AsyncHandlerOverflowException`.
 
 Notifications received while a subscription is being activated are buffered up to
 `SubscriptionBufferCapacity`; overflow faults that handle with
@@ -198,6 +200,15 @@ registrations or revise your subscription strategy before retrying. See the
 
 `subscription.Completion` completes when the subscription ends, and faults with the reason if
 it ended abnormally. Await it if you need to observe that.
+
+Disposing a handle always ends it: a reconnect never restores it, even if it was disposed while
+the client was offline. Disposal waits at most five seconds for the broker. If the broker does
+not end the subscription, the SDK resets the connection so that nothing is left behind. An
+explicit `UnsubscribeAsync` that fails leaves the handle subscribed, so you can retry it.
+
+If `Notice.UnsubscribeAllAsync` is canceled or times out after its request was sent, the broker
+may already have dropped every notice subscription. The SDK then resets the connection, and the
+handles that are still open are restored on the new session.
 
 ## Reconnect
 

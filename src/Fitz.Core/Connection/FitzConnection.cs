@@ -229,6 +229,10 @@ sealed class FitzConnection : IAsyncDisposable
 
         return timeout + extra;
     }
+
+    /// <summary>Whether the client is being closed, which ends every subscription normally.</summary>
+    internal bool IsClosing => _closeRequested;
+
     internal int SubscriptionBufferCapacity => _config.ResolvedAsyncHandlers.SubscriptionBufferCapacity;
     // Read from a field rather than through the source: a retired source is disposed once
     // cancelled, and CancellationTokenSource.Token throws after disposal.
@@ -490,7 +494,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken ct = default
     ) =>
-        (await RequestInSessionCoreAsync(messageType, payload, flags, expectedSession: null, TimeSpan.Zero, ct).ConfigureAwait(false)).Payload;
+        (await RequestInSessionCoreAsync(messageType, payload, flags, expectedSession: null, TimeSpan.Zero, onWriteAttempt: null, ct).ConfigureAwait(false)).Payload;
 
     internal ValueTask<SessionResponse> RequestInSessionAsync(
         ushort messageType,
@@ -498,15 +502,16 @@ sealed class FitzConnection : IAsyncDisposable
         TimeSpan extraResponseTime = default,
         CancellationToken ct = default
     ) =>
-        RequestInSessionCoreAsync(messageType, payload, 0, expectedSession: null, extraResponseTime, ct);
+        RequestInSessionCoreAsync(messageType, payload, 0, expectedSession: null, extraResponseTime, onWriteAttempt: null, ct);
 
     internal async ValueTask<ReadOnlyMemory<byte>> RequestOnSessionAsync(
         ushort messageType,
         ReadOnlyMemory<byte> payload,
         CancellationToken session,
-        CancellationToken ct
+        CancellationToken ct,
+        Action? onWriteAttempt = null
     ) =>
-        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, ct).ConfigureAwait(false)).Payload;
+        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, onWriteAttempt, ct).ConfigureAwait(false)).Payload;
 
     ValueTask<SessionResponse> RequestInSessionCoreAsync(
         ushort messageType,
@@ -514,11 +519,12 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onWriteAttempt,
         CancellationToken ct
     )
         => _requestMetrics is { } metrics
-            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, ct)
-            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, ct);
+            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct)
+            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct);
 
     async ValueTask<SessionResponse> MeasureRequestAsync(
         RequestMetrics metrics,
@@ -527,6 +533,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onWriteAttempt,
         CancellationToken ct
     )
     {
@@ -534,7 +541,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
-            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, ct).ConfigureAwait(false);
+            var response = await ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onWriteAttempt, ct).ConfigureAwait(false);
             metrics.CompleteResponse(messageType, started, response.Payload);
             return response;
         }
@@ -555,6 +562,7 @@ sealed class FitzConnection : IAsyncDisposable
         byte flags,
         CancellationToken? expectedSession,
         TimeSpan extraResponseTime,
+        Action? onWriteAttempt,
         CancellationToken ct
     )
     {
@@ -575,7 +583,7 @@ sealed class FitzConnection : IAsyncDisposable
             var response = await _multiplexer.RequestAsync(
                 messageType,
                 frame,
-                requestTransport.SendAsync,
+                onWriteAttempt is null ? requestTransport.SendAsync : ReportWrites(requestTransport, onWriteAttempt),
                 ResponseTimeout(extraResponseTime),
                 correlationId,
                 session,
@@ -612,6 +620,13 @@ sealed class FitzConnection : IAsyncDisposable
             throw new ConnectionException($"Request failed for message type {messageType}: {ex.Message}", ex);
         }
     }
+
+    static Func<ReadOnlyMemory<byte>, CancellationToken, Task> ReportWrites(ITransport transport, Action onWriteAttempt) =>
+        (frame, ct) =>
+        {
+            onWriteAttempt();
+            return transport.SendAsync(frame, ct);
+        };
 
     /// <summary>Sends a frame without awaiting a response.</summary>
     public async ValueTask SendAsync(
