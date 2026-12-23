@@ -788,12 +788,12 @@ sealed class FitzConnection : IAsyncDisposable
         CancellationToken ct
     )
     {
+        // Before the write, because the answer can arrive before the write returns.
+        if (rpc is { } held)
+            _multiplexer.HoldRpcSlot(held, slot, session);
+
         try
         {
-            // Before the write, because the answer can arrive before the write returns.
-            if (rpc is { } held)
-                _multiplexer.HoldRpcSlot(held, slot, session);
-
             if (transport is ITrackedTransport tracked)
             {
                 var observer = onWriteAttempt is null ? WriteObserver.None : new WriteObserver(onWriteAttempt);
