@@ -38,7 +38,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     bool _disposed;
     readonly SubscriptionTable<LeaseChangeEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
-    readonly ListenerRegistry<Func<CancellationToken, ValueTask>> _reconnectListeners = new();
+    readonly ListenerRegistry<Action> _reconnectListeners = new();
 
     internal LeaseClient(FitzConnection connection)
         : this(
@@ -604,7 +604,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
 
         foreach (var listener in _reconnectListeners.Snapshot())
         {
-            await listener(ct).ConfigureAwait(false);
+            listener();
         }
     }
 
@@ -620,7 +620,11 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     /// <see cref="ILeaseInventoryObserver"/> to rebuild its view from scratch, since Lease
     /// subscriptions and state do not survive a broker-side disconnect.
     /// </summary>
-    internal IDisposable RegisterReconnectListener(Func<CancellationToken, ValueTask> listener) => _reconnectListeners.Add(listener);
+    /// <remarks>
+    /// The listener runs before the new session is committed, and every domain waits for it. It
+    /// must return at once and must not wait for a request.
+    /// </remarks>
+    internal IDisposable RegisterReconnectListener(Action listener) => _reconnectListeners.Add(listener);
 
     /// <inheritdoc />
     public async Task<ILeaseInventoryObserver> ObserveAsync(

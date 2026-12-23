@@ -28,8 +28,9 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
     CancellationTokenSource? _consumerLoopCts;
     Task? _consumerLoopTask;
     Task? _reconciliationLoopTask;
-    Task? _subscriptionRecoveryTask;
-    bool _subscriptionRecoveryRequested;
+    Task? _rebuildTask;
+    bool _rebuildRequested;
+    bool _replaceSubscription;
     long _subscriptionGeneration;
     volatile IReadOnlyDictionary<string, LeaseListItem> _view =
         new Dictionary<string, LeaseListItem>(StringComparer.Ordinal);
@@ -62,7 +63,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
     internal async Task StartAsync(CancellationToken ct)
     {
-        _reconnectRegistration = _client.RegisterReconnectListener(HandleReconnectAsync);
+        _reconnectRegistration = _client.RegisterReconnectListener(HandleReconnect);
 
         try
         {
@@ -76,48 +77,12 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         }
     }
 
-    async ValueTask HandleReconnectAsync(CancellationToken ct)
-    {
-        if (Volatile.Read(ref _disposed) || _lifetime.IsCancellationRequested)
-        {
-            return;
-        }
+    // Runs before the new session is committed, and no domain can send a request until it is. So
+    // this only marks the view out of date. The LIST that repairs it runs in the background and
+    // waits for the committed session like any other request.
+    void HandleReconnect() => RequestRebuild(replaceSubscription: false);
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime);
-        lock (_gate)
-        {
-            _isReady = false;
-            _bootstrapDirty = true;
-            _subscriptionGeneration++;
-        }
-
-        try
-        {
-            // Threading the lifetime token in means DisposeAsync's cancellation actually
-            // stops an in-flight reconnect bootstrap rather than racing it unsynchronized.
-            await BootstrapAsync(linked.Token, isReconnect: true).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (Volatile.Read(ref _disposed))
-        {
-            // Disposed concurrently with a reconnect-triggered bootstrap; DisposeAsync
-            // already tears down the subscription and background consumer loop itself.
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested || _lifetime.IsCancellationRequested)
-        {
-            // The reconnect attempt or observer lifetime ended; there is no live
-            // recovery target for a background retry.
-        }
-        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-        {
-            // The restored wire subscription may still be healthy, but a failed LIST
-            // leaves the view knowingly stale. Hand recovery to the bounded retry loop;
-            // replacing the subscription also closes any ambiguity about the restored
-            // registration after a transport failure.
-            RequestSubscriptionRecovery();
-        }
-    }
-
-    async Task BootstrapAsync(CancellationToken ct, bool isReconnect = false)
+    async Task BootstrapAsync(CancellationToken ct)
     {
         await _refreshGate.WaitAsync(ct).ConfigureAwait(false);
 
@@ -130,19 +95,20 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
                 return;
             }
 
+            bool replaceSubscription;
             lock (_gate)
             {
                 _isReady = false;
                 _bootstrapDirty = false;
                 _pendingRoutes.Clear();
+                replaceSubscription = _replaceSubscription;
             }
 
             // On a reconnect, LeaseClient.HandleReconnect already restored the wire-level
-            // subscription (RestoreSubscriptionsAsync) for this observer's route before this
-            // listener ran, reusing the same registration/buffer that _subscription reads
-            // from. Tearing it down and re-subscribing here would just add a redundant
-            // UNSUBSCRIBE+SUBSCRIBE round trip pair.
-            if (!isReconnect || _subscription is null)
+            // subscription for this observer's route before it notified this observer, reusing
+            // the registration and buffer that _subscription reads from. Replacing it then
+            // would only add a redundant UNSUBSCRIBE and SUBSCRIBE.
+            if (replaceSubscription || _subscription is null)
             {
                 await StopConsumerLoopAsync().ConfigureAwait(false);
 
@@ -162,6 +128,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
                 lock (_gate)
                 {
                     _subscriptionGeneration++;
+                    _replaceSubscription = false;
                 }
 
                 // 2. Start buffering incoming notifications for this subscription; they are not
@@ -199,11 +166,9 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
                     if (_subscriptionGeneration != passSubscriptionGeneration)
                     {
-                        // A newer reconnect or subscription-recovery request
-                        // superseded this candidate while LIST was in flight.
-                        // Leave readiness false and release _refreshGate so
-                        // that already-coalesced bootstrap can run next;
-                        // throwing here would escape the reconnect listener.
+                        // A newer reconnect or a failed subscription superseded this
+                        // candidate while LIST was in flight. Leave readiness false; the
+                        // rebuild that request asked for runs next.
                         return;
                     }
 
@@ -288,7 +253,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
             // that gap, so immediately replace the subscription and rebuild
             // the view. The recovery loop owns retry/backoff for transient
             // SUBSCRIBE or LIST failures.
-            RequestSubscriptionRecovery();
+            RequestRebuild(replaceSubscription: true);
             return;
         }
 
@@ -315,7 +280,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         _updates.Writer.TryComplete();
     }
 
-    void RequestSubscriptionRecovery()
+    void RequestRebuild(bool replaceSubscription)
     {
         lock (_gate)
         {
@@ -327,24 +292,38 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
             _isReady = false;
             _bootstrapDirty = true;
             _subscriptionGeneration++;
-            _subscriptionRecoveryRequested = true;
-
-            if (_subscriptionRecoveryTask is null || _subscriptionRecoveryTask.IsCompleted)
-            {
-                _subscriptionRecoveryTask = Task.Run(RecoverSubscriptionLoopAsync, CancellationToken.None);
-            }
+            _rebuildRequested = true;
+            _replaceSubscription |= replaceSubscription;
+            _rebuildTask ??= RunDetached(RebuildLoopAsync);
         }
     }
 
-    async Task RecoverSubscriptionLoopAsync()
+    // A reconnect listener runs in a context that lets its requests bypass the wait for a committed
+    // session. Work that outlives the listener must not inherit that.
+    static Task RunDetached(Func<Task> work)
+    {
+        if (ExecutionContext.IsFlowSuppressed())
+            return Task.Run(work, CancellationToken.None);
+
+        using var flow = ExecutionContext.SuppressFlow();
+        return Task.Run(work, CancellationToken.None);
+    }
+
+    async Task RebuildLoopAsync()
     {
         var attempt = 0;
 
-        while (!Volatile.Read(ref _disposed))
+        while (true)
         {
             lock (_gate)
             {
-                _subscriptionRecoveryRequested = false;
+                if (!_rebuildRequested || Volatile.Read(ref _disposed))
+                {
+                    _rebuildTask = null;
+                    return;
+                }
+
+                _rebuildRequested = false;
             }
 
             try
@@ -358,25 +337,21 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
-                attempt++;
-                await Task.Delay(NextSubscriptionRecoveryDelay(attempt), _time, _lifetime).ConfigureAwait(false);
-                continue;
-            }
-
-            lock (_gate)
-            {
-                if (_subscriptionRecoveryRequested)
+                lock (_gate)
                 {
-                    continue;
+                    // A restored wire subscription may still be healthy, but a request that failed
+                    // on it leaves that in doubt. Replacing it settles the question.
+                    _replaceSubscription |= !_rebuildRequested;
+                    _rebuildRequested = true;
                 }
 
-                _subscriptionRecoveryTask = null;
-                return;
+                attempt++;
+                await Task.Delay(NextRebuildDelay(attempt), _time, _lifetime).ConfigureAwait(false);
             }
         }
     }
 
-    static TimeSpan NextSubscriptionRecoveryDelay(int attempt)
+    static TimeSpan NextRebuildDelay(int attempt)
     {
         const double baseMilliseconds = 50;
         const double maximumMilliseconds = 2_000;
@@ -617,17 +592,17 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
             }
         }
 
-        Task? subscriptionRecoveryTask;
+        Task? rebuildTask;
         lock (_gate)
         {
-            subscriptionRecoveryTask = _subscriptionRecoveryTask;
+            rebuildTask = _rebuildTask;
         }
 
-        if (subscriptionRecoveryTask is not null)
+        if (rebuildTask is not null)
         {
             try
             {
-                await subscriptionRecoveryTask.ConfigureAwait(false);
+                await rebuildTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -635,10 +610,9 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
             }
         }
 
-        // _disposed is already set above, so no new BootstrapAsync/HandleReconnectAsync call can
-        // start past this point (both check it before ever touching _refreshGate). Acquiring the
-        // gate here therefore just waits out one that is already in flight - once acquired, it is
-        // safe to tear down (and, at the very end, dispose) the shared state without racing it.
+        // _disposed is already set above, so no new rebuild can start past this point. Acquiring
+        // the gate here therefore just waits out one that is already in flight - once acquired, it
+        // is safe to tear down (and, at the very end, dispose) the shared state without racing it.
 
         await _refreshGate.WaitAsync().ConfigureAwait(false);
 
