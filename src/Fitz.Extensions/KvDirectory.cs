@@ -646,16 +646,17 @@ public sealed class KvDirectory<T, TKey>
         ValidateLimit(limit, nameof(query));
         var prefix = IndexPrefix(index, query.Prefix);
         var rangeStart = LexKey.EncodeFirst(prefix).AsMemory();
-        var rangeEnd = LexKey.EncodeLast(prefix).AsMemory();
+        var rangeEnd = WholePartEnd(rangeStart.Span);
         var fingerprint = Fingerprint(route, index, query.IsDescending, query.Prefix, "query");
         var cursorKey = DecodeCursor(query.Cursor, fingerprint, nameof(query));
         ValidateCursorRange(cursorKey, rangeStart, rangeEnd, nameof(query));
-        // Reverse bounds are directional: StartKey is the inclusive upper bound and EndKey the
-        // exclusive lower bound. A cursor is the last key returned, so resume strictly below it.
+        // Reverse bounds are directional: StartKey is the upper bound and EndKey the exclusive lower
+        // bound. Neither the range end nor a cursor, which is the last key returned, may come back, so
+        // start strictly below them. The prefix without its separator is the key just below rangeStart.
         var scan = query.IsDescending
             ? new KvScanQuery(
-                cursorKey ?? rangeEnd, rangeStart, (uint)(limit + 1), Reverse: true,
-                StartExclusive: cursorKey is not null)
+                cursorKey ?? rangeEnd, LexKey.EncodeComposite(prefix).AsMemory(), (uint)(limit + 1), Reverse: true,
+                StartExclusive: true)
             : new KvScanQuery(cursorKey is null ? rangeStart : After(cursorKey.Value.Span), rangeEnd,
                 (uint)(limit + 1));
         return new QueryPlan(scan, fingerprint, limit);
@@ -812,6 +813,15 @@ public sealed class KvDirectory<T, TKey>
 
         if (key.Span.SequenceCompareTo(rangeStart.Span) < 0 || key.Span.SequenceCompareTo(rangeEnd.Span) >= 0)
             throw InvalidCursor("The cursor key falls outside the selected query range.", paramName);
+    }
+
+    // rangeStart ends with the separator that follows the last prefix part. A longer value has some other
+    // byte there, and no byte sorts below the separator, so the next byte value ends the range.
+    static ReadOnlyMemory<byte> WholePartEnd(ReadOnlySpan<byte> rangeStart)
+    {
+        var result = rangeStart.ToArray();
+        result[^1]++;
+        return result;
     }
 
     static byte[] After(ReadOnlySpan<byte> key)

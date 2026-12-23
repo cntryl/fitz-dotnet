@@ -304,6 +304,11 @@ read forms open a short read-only transaction. Cursors are bound to the route
 the query ran on, taken from `IKvTransaction.Route`, so a cursor from one route is rejected on
 another.
 
+`WithPrefix` restricts a query to the rows whose index key begins with the given parts. Parts match
+as a whole: `byTenant.Query().WithPrefix(["acme"])` returns the rows of `acme` and not those of
+`acme2`. A string or byte-array part that contains a zero byte cannot be told apart from several
+parts, because a zero byte separates the parts of a stored key.
+
 Primary-key pages are ascending and bounded, and use their own route-bound opaque cursors.
 They read the primary rows already maintained by the directory, including historical rows, so
 they require no secondary index, backfill, migration marker, or request-path write.
