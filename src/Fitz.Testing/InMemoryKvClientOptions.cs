@@ -48,6 +48,8 @@ public enum KvTestOperation
     Rollback,
     /// <summary>Subscribe to mutations.</summary>
     Subscribe,
+    /// <summary>Read several keys in one request, without a transaction.</summary>
+    GetBatch,
 }
 
 /// <summary>Describes one operation observed by an in-memory KV client.</summary>
@@ -69,4 +71,8 @@ public sealed record KvTestOperationRecord(
     ReadOnlyMemory<byte>? Key = null,
     ReadOnlyMemory<byte>? Value = null,
     ReadOnlyMemory<byte>? EndKey = null,
-    KvScanQuery? ScanQuery = null);
+    KvScanQuery? ScanQuery = null)
+{
+    /// <summary>Gets the deeply cloned lookups in request order, for a batch read.</summary>
+    public IReadOnlyList<KvGetBatchRequest>? BatchRequests { get; init; }
+}

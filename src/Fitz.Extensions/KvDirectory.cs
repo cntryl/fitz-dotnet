@@ -64,6 +64,7 @@ public sealed class KvDirectory<T, TKey>
 {
     const byte CursorVersion = 1;
     const int FingerprintLength = 16;
+    const int CursorHeaderLength = sizeof(byte) + FingerprintLength + sizeof(int);
     readonly string _name;
     readonly JsonTypeInfo<T> _valueTypeInfo;
     readonly Func<T, TKey> _identity;
@@ -101,7 +102,7 @@ public sealed class KvDirectory<T, TKey>
         if (_options.DefaultPageSize <= 0 || _options.DefaultPageSize > _options.MaximumPageSize)
             throw new ArgumentOutOfRangeException(nameof(options), "DefaultPageSize must be within MaximumPageSize.");
 
-        if (_options.MaximumCursorBytes < CursorVersion + FingerprintLength + sizeof(int))
+        if (_options.MaximumCursorBytes < CursorHeaderLength)
             throw new ArgumentOutOfRangeException(nameof(options), "MaximumCursorBytes is too small.");
 
         if (_options.MaximumSerializedValueBytes <= 0)
@@ -137,10 +138,13 @@ public sealed class KvDirectory<T, TKey>
     {
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(value);
-        var bytes = Serialize(value);
-        var indexes = IndexKeys(value);
-        await transaction.InsertAsync(PrimaryKey(_identity(value)), bytes, ct).ConfigureAwait(false);
-        await PutIndexesAsync(transaction, indexes, bytes, ct).ConfigureAwait(false);
+        await InsertEncodedAsync(transaction, Encode(value), ct).ConfigureAwait(false);
+    }
+
+    static async ValueTask InsertEncodedAsync(IKvTransaction transaction, EncodedEntity value, CancellationToken ct)
+    {
+        await transaction.InsertAsync(value.Key, value.Bytes, ct).ConfigureAwait(false);
+        await PutIndexesAsync(transaction, value.Indexes, value.Bytes, ct).ConfigureAwait(false);
     }
 
     /// <summary>Replaces a known previous value without reading, maintaining every configured index.</summary>
@@ -168,17 +172,30 @@ public sealed class KvDirectory<T, TKey>
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(current);
-        var previousIdentity = _identity(previous);
+        await ReplaceEncodedAsync(transaction, previous, Encode(current), ct).ConfigureAwait(false);
+    }
 
-        if (!EqualityComparer<TKey>.Default.Equals(previousIdentity, _identity(current)))
+    async ValueTask ReplaceEncodedAsync(
+        IKvTransaction transaction,
+        T previous,
+        EncodedEntity current,
+        CancellationToken ct
+    )
+    {
+        // Compare what is stored: an identity type such as byte[] has no value equality of its own.
+        if (!PrimaryKey(_identity(previous)).Span.SequenceEqual(current.Key.Span))
             throw new ArgumentException("A replacement cannot change the entity identity.", nameof(current));
 
-        var bytes = Serialize(current);
-        var previousIndexes = IndexKeys(previous);
-        var currentIndexes = IndexKeys(current);
-        await DeleteIndexesAsync(transaction, previousIndexes, ct).ConfigureAwait(false);
-        await transaction.PutAsync(PrimaryKey(previousIdentity), bytes, ct).ConfigureAwait(false);
-        await PutIndexesAsync(transaction, currentIndexes, bytes, ct).ConfigureAwait(false);
+        // Every current row is written again because it holds the entity, so only a key that is gone
+        // needs a delete. The comparison spans all indexes: a delete can never remove a current row.
+        var removed = IndexKeys(previous).SelectMany(static keys => keys)
+            .Except(current.Indexes.SelectMany(static keys => keys));
+
+        foreach (var key in removed)
+            await transaction.DeleteAsync(key.AsMemory(), ct).ConfigureAwait(false);
+
+        await transaction.PutAsync(current.Key, current.Bytes, ct).ConfigureAwait(false);
+        await PutIndexesAsync(transaction, current.Indexes, current.Bytes, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -223,13 +240,14 @@ public sealed class KvDirectory<T, TKey>
     {
         ArgumentNullException.ThrowIfNull(transaction);
         ArgumentNullException.ThrowIfNull(value);
-        var key = PrimaryKey(_identity(value));
-        var existing = await transaction.GetAsync(key, ct).ConfigureAwait(false);
+        // Encoded before the read, so a value that cannot be written sends nothing.
+        var current = Encode(value);
+        var existing = await transaction.GetAsync(current.Key, ct).ConfigureAwait(false);
 
         if (existing is KvFound { Value: var stored })
-            await ReplaceAsync(transaction, ReadStored(stored, readStored), value, ct).ConfigureAwait(false);
+            await ReplaceEncodedAsync(transaction, ReadStored(stored, readStored), current, ct).ConfigureAwait(false);
         else
-            await InsertAsync(transaction, value, ct).ConfigureAwait(false);
+            await InsertEncodedAsync(transaction, current, ct).ConfigureAwait(false);
     }
 
     /// <summary>Deletes a known value and all its configured index rows without reading first.</summary>
@@ -304,7 +322,10 @@ public sealed class KvDirectory<T, TKey>
         return result is KvFound { Value: var stored } ? Deserialize(stored) : default;
     }
 
-    /// <summary>Reads one primary record in a short read-only transaction.</summary>
+    /// <summary>
+    /// Reads one primary record. This is one request when the broker supports batch reads, and a short
+    /// read-only transaction when it does not.
+    /// </summary>
     public async ValueTask<T?> GetAsync(
         IKvClient client,
         string route,
@@ -313,11 +334,10 @@ public sealed class KvDirectory<T, TKey>
     )
     {
         ArgumentNullException.ThrowIfNull(client);
-        var transaction = await client.BeginAsync(route, KvMode.ReadOnly, ct).ConfigureAwait(false);
-        await using (transaction.ConfigureAwait(false))
-        {
-            return await GetAsync(transaction, identity, ct).ConfigureAwait(false);
-        }
+        ArgumentException.ThrowIfNullOrWhiteSpace(route);
+        KvGetBatchRequest[] requests = [new(route, PrimaryKey(identity))];
+        var results = await client.GetBatchAsync(requests, ct).ConfigureAwait(false);
+        return results[0] is KvFound { Value: var stored } ? Deserialize(stored) : default;
     }
 
     /// <summary>
@@ -463,17 +483,21 @@ public sealed class KvDirectory<T, TKey>
             }
 
             var processed = records.Take(limit).ToArray();
+            // Built before the commit: a caller without the cursor could not continue after this page.
+            var next = records.Count > limit ? EncodeCursor(fingerprint, processed[^1].Key) : null;
 
             foreach (var record in processed)
             {
                 var value = Deserialize(record.Value);
 
                 foreach (var key in IndexKeys(index, value))
-                    await transaction.PutAsync(key, record.Value, ct).ConfigureAwait(false);
+                {
+                    EnsureFitsCursor(key.AsMemory(), index);
+                    await transaction.PutAsync(key.AsMemory(), record.Value, ct).ConfigureAwait(false);
+                }
             }
 
             await transaction.CommitAsync(durability, ct).ConfigureAwait(false);
-            var next = records.Count > limit ? EncodeCursor(fingerprint, processed[^1].Key) : null;
             return new KvDirectoryBackfillPage(processed.Length, next);
         }
     }
@@ -513,7 +537,7 @@ public sealed class KvDirectory<T, TKey>
 
     static async ValueTask PutIndexesAsync(
         IKvTransaction transaction,
-        IReadOnlyList<ReadOnlyMemory<byte>[]> indexes,
+        IReadOnlyList<LexKey[]> indexes,
         ReadOnlyMemory<byte> bytes,
         CancellationToken ct
     )
@@ -521,21 +545,55 @@ public sealed class KvDirectory<T, TKey>
         foreach (var index in indexes)
         {
             foreach (var key in index)
-                await transaction.PutAsync(key, bytes, ct).ConfigureAwait(false);
+                await transaction.PutAsync(key.AsMemory(), bytes, ct).ConfigureAwait(false);
         }
     }
 
     static async ValueTask DeleteIndexesAsync(
         IKvTransaction transaction,
-        IReadOnlyList<ReadOnlyMemory<byte>[]> indexes,
+        IReadOnlyList<LexKey[]> indexes,
         CancellationToken ct
     )
     {
         foreach (var index in indexes)
         {
             foreach (var key in index)
-                await transaction.DeleteAsync(key, ct).ConfigureAwait(false);
+                await transaction.DeleteAsync(key.AsMemory(), ct).ConfigureAwait(false);
         }
+    }
+
+    // Everything a write stores for one entity, worked out and checked before anything is sent.
+    readonly record struct EncodedEntity(ReadOnlyMemory<byte> Key, byte[] Bytes, LexKey[][] Indexes);
+
+    EncodedEntity Encode(T value)
+    {
+        var bytes = Serialize(value);
+        var key = PrimaryKey(_identity(value));
+        var indexes = IndexKeys(value);
+        EnsureFitsCursor(key);
+
+        for (var position = 0; position < _indexes.Length; position++)
+        {
+            foreach (var indexKey in indexes[position])
+                EnsureFitsCursor(indexKey.AsMemory(), _indexes[position]);
+        }
+
+        return new EncodedEntity(key, bytes, indexes);
+    }
+
+    // Any row can be the last one of a page, and its key then becomes the cursor. Only writes check this,
+    // so rows that are already stored with a longer key can still be read and deleted.
+    void EnsureFitsCursor(ReadOnlyMemory<byte> key, KvDirectoryIndex<T>? index = null)
+    {
+        var maximum = _options.MaximumCursorBytes - CursorHeaderLength;
+
+        if (key.Length <= maximum)
+            return;
+
+        var row = index is null ? "primary key" : $"key for index '{index.Name}'";
+        throw new InvalidOperationException(
+            $"The {row} is {key.Length} bytes long, but a page can only continue after a key of at most {maximum} " +
+            $"bytes. Shorten the key or raise {nameof(KvDirectoryOptions)}.{nameof(KvDirectoryOptions.MaximumCursorBytes)}.");
     }
 
     ReadOnlyMemory<byte> PrimaryKey(TKey identity) =>
@@ -543,9 +601,9 @@ public sealed class KvDirectory<T, TKey>
 
     LexKeyPart[] PrimaryPrefix() => [_name, "record"];
 
-    ReadOnlyMemory<byte>[][] IndexKeys(T value)
+    LexKey[][] IndexKeys(T value)
     {
-        var result = new ReadOnlyMemory<byte>[_indexes.Length][];
+        var result = new LexKey[_indexes.Length][];
 
         for (var position = 0; position < _indexes.Length; position++)
             result[position] = IndexKeys(_indexes[position], value);
@@ -553,7 +611,7 @@ public sealed class KvDirectory<T, TKey>
         return result;
     }
 
-    ReadOnlyMemory<byte>[] IndexKeys(KvDirectoryIndex<T> index, T value)
+    LexKey[] IndexKeys(KvDirectoryIndex<T> index, T value)
     {
         var selected = index.Select(value);
 
@@ -564,13 +622,13 @@ public sealed class KvDirectory<T, TKey>
         }
 
         var identity = IdentityParts(_identity(value));
-        var result = new ReadOnlyMemory<byte>[selected.Count];
+        var result = new LexKey[selected.Count];
 
         for (var position = 0; position < selected.Count; position++)
         {
             var key = selected[position]
                 ?? throw new InvalidOperationException($"Index '{index.Name}' returned a null key.");
-            result[position] = LexKey.EncodeComposite(Combine(IndexPrefix(index, key), identity)).AsMemory();
+            result[position] = LexKey.EncodeComposite(Combine(IndexPrefix(index, key), identity));
         }
 
         return result;
@@ -646,16 +704,17 @@ public sealed class KvDirectory<T, TKey>
         ValidateLimit(limit, nameof(query));
         var prefix = IndexPrefix(index, query.Prefix);
         var rangeStart = LexKey.EncodeFirst(prefix).AsMemory();
-        var rangeEnd = LexKey.EncodeLast(prefix).AsMemory();
+        var rangeEnd = WholePartEnd(rangeStart.Span);
         var fingerprint = Fingerprint(route, index, query.IsDescending, query.Prefix, "query");
         var cursorKey = DecodeCursor(query.Cursor, fingerprint, nameof(query));
         ValidateCursorRange(cursorKey, rangeStart, rangeEnd, nameof(query));
-        // Reverse bounds are directional: StartKey is the inclusive upper bound and EndKey the
-        // exclusive lower bound. A cursor is the last key returned, so resume strictly below it.
+        // Reverse bounds are directional: StartKey is the upper bound and EndKey the exclusive lower
+        // bound. Neither the range end nor a cursor, which is the last key returned, may come back, so
+        // start strictly below them. The prefix without its separator is the key just below rangeStart.
         var scan = query.IsDescending
             ? new KvScanQuery(
-                cursorKey ?? rangeEnd, rangeStart, (uint)(limit + 1), Reverse: true,
-                StartExclusive: cursorKey is not null)
+                cursorKey ?? rangeEnd, LexKey.EncodeComposite(prefix).AsMemory(), (uint)(limit + 1), Reverse: true,
+                StartExclusive: true)
             : new KvScanQuery(cursorKey is null ? rangeStart : After(cursorKey.Value.Span), rangeEnd,
                 (uint)(limit + 1));
         return new QueryPlan(scan, fingerprint, limit);
@@ -737,11 +796,11 @@ public sealed class KvDirectory<T, TKey>
 
     string EncodeCursor(byte[] fingerprint, ReadOnlyMemory<byte> key)
     {
-        var payload = new byte[CursorVersion + FingerprintLength + sizeof(int) + key.Length];
+        var payload = new byte[CursorHeaderLength + key.Length];
         payload[0] = CursorVersion;
         fingerprint.CopyTo(payload, 1);
         BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(1 + FingerprintLength), key.Length);
-        key.Span.CopyTo(payload.AsSpan(1 + FingerprintLength + sizeof(int)));
+        key.Span.CopyTo(payload.AsSpan(CursorHeaderLength));
 
         if (payload.Length > _options.MaximumCursorBytes)
             throw new InvalidOperationException("The generated cursor exceeds MaximumCursorBytes.");
@@ -762,7 +821,7 @@ public sealed class KvDirectory<T, TKey>
             var payload = Convert.FromBase64String(cursor);
 
             if (payload.Length > _options.MaximumCursorBytes ||
-                payload.Length < CursorVersion + FingerprintLength + sizeof(int) ||
+                payload.Length < CursorHeaderLength ||
                 payload[0] != CursorVersion)
             {
                 throw InvalidCursor("The cursor has an invalid format or version.", paramName);
@@ -780,12 +839,11 @@ public sealed class KvDirectory<T, TKey>
             }
 
             var keyLength = BinaryPrimitives.ReadInt32BigEndian(payload.AsSpan(1 + FingerprintLength));
-            var keyOffset = 1 + FingerprintLength + sizeof(int);
 
-            if (keyLength <= 0 || keyLength != payload.Length - keyOffset)
+            if (keyLength <= 0 || keyLength != payload.Length - CursorHeaderLength)
                 throw InvalidCursor("The cursor key length is invalid.", paramName);
 
-            return payload.AsMemory(keyOffset, keyLength);
+            return payload.AsMemory(CursorHeaderLength, keyLength);
         }
         catch (FormatException error)
         {
@@ -812,6 +870,15 @@ public sealed class KvDirectory<T, TKey>
 
         if (key.Span.SequenceCompareTo(rangeStart.Span) < 0 || key.Span.SequenceCompareTo(rangeEnd.Span) >= 0)
             throw InvalidCursor("The cursor key falls outside the selected query range.", paramName);
+    }
+
+    // rangeStart ends with the separator that follows the last prefix part. A longer value has some other
+    // byte there, and no byte sorts below the separator, so the next byte value ends the range.
+    static ReadOnlyMemory<byte> WholePartEnd(ReadOnlySpan<byte> rangeStart)
+    {
+        var result = rangeStart.ToArray();
+        result[^1]++;
+        return result;
     }
 
     static byte[] After(ReadOnlySpan<byte> key)

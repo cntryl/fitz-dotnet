@@ -266,6 +266,12 @@ var page = await service.ListAsync(/* ... */);
 Assert.Contains(kv.Operations, operation => operation.Operation == KvTestOperation.Scan);
 ```
 
+Failures match the real client's: the same codes, error class and effect, so `Retryability.IsRetryable`
+gives the production answer, and they arrive on the returned task. `ExpireOpenTransactions` simulates
+the broker dropping idle transactions. `DisconnectOpenTransactions` simulates a lost connection, which
+also closes the handles your code holds. A `GetBatchAsync` call is recorded as one
+`KvTestOperation.GetBatch`, with its lookups in `BatchRequests`.
+
 Production and test transactions can use `ScanAllAsync` to own continuation safely in
 either direction. It rejects an empty page whose `HasMore` flag is set. Use `Cntryl.LexKey` to construct typed keys and range bounds, then pass
 `LexKey.AsMemory()` directly to Fitz without copying.
@@ -300,17 +306,29 @@ var primaryPage = await teams.QueryPrimaryAsync(transaction, limit: 50, cursor: 
 ```
 
 Record operations and queries accept a caller-owned `IKvTransaction`. The `(client, route)`
-read forms open a short read-only transaction. Cursors are bound to the route
-the query ran on, taken from `IKvTransaction.Route`, so a cursor from one route is rejected on
-another.
+query forms open a short read-only transaction. `GetAsync(client, route, id)` sends one batch
+read, or opens a short transaction if the broker does not support batch reads. Cursors are bound
+to the route the query ran on, taken from `IKvTransaction.Route`, so a cursor from one route is
+rejected on another.
+
+`WithPrefix` restricts a query to the rows whose index key begins with the given parts. Parts match
+as a whole: `byTenant.Query().WithPrefix(["acme"])` returns the rows of `acme` and not those of
+`acme2`. A string or byte-array part that contains a zero byte cannot be told apart from several
+parts, because a zero byte separates the parts of a stored key.
 
 Primary-key pages are ascending and bounded, and use their own route-bound opaque cursors.
 They read the primary rows already maintained by the directory, including historical rows, so
 they require no secondary index, backfill, migration marker, or request-path write.
 
+A cursor carries the last key of its page, so every primary key and index key must fit one. With the
+default `KvDirectoryOptions.MaximumCursorBytes` of 2,048, a key can be 2,027 bytes long. A write with a
+longer key fails before it sends anything; raise the option if your keys are longer.
+
 `UpsertAsync` reads the previous primary record so it can remove old index rows. Hot paths that
-already know the previous value use `ReplaceAsync(previous, current)` instead. To add an index
-generation, deploy a schema containing both generations (ordinary writes then dual-write), backfill
+already know the previous value use `ReplaceAsync(previous, current)` instead. Both write every
+current row and delete only the index rows whose key is gone.
+
+To add an index generation, deploy a schema containing both generations (ordinary writes then dual-write), backfill
 the new generation in bounded batches, switch application reads, deploy a schema that no longer
 writes the old generation, and finally delete the old range.
 
