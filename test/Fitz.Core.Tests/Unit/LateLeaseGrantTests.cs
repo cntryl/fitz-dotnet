@@ -45,6 +45,68 @@ public sealed class LateLeaseGrantTests
     }
 
     [Fact]
+    public async Task ShouldTimeOutGivenAcquireStartedBeforeConnectedWhenEverySlotIsTaken()
+    {
+        // Arrange
+        Exception? error = null;
+
+        // Act
+        for (var i = 0; i < 20 && error is null; i++)
+            error = await AcquireBehindOthersAsync();
+
+        // Assert
+        Assert.IsType<RequestTimeoutException>(error);
+        Assert.True(FitzRequestOutcome.WasNotSent(error));
+    }
+
+    [Fact]
+    public async Task ShouldReconnectGivenSilentBrokerWhenLateGrantsAreOverdue()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        var lifecycle = new LifecycleProbe();
+        var lost = lifecycle.WaitForAsync("connection_lost");
+        await using var transport = new TestQueuedTransport();
+        var sent = new SentFrameReader(transport);
+        await using var client = new FitzClient(new ClientConfig(transport.Url)
+        {
+            TransportFactory = _ => transport,
+            Timeout = RequestTimeout,
+            MaxInFlightRequests = 4,
+            Reconnect = new ReconnectOptions(false),
+            Observability = lifecycle.Observability,
+        }, time);
+        await client.ConnectAsync();
+        using var caller = new CancellationTokenSource();
+
+        for (var i = 0; i < 2; i++)
+        {
+            Forget(client.Lease.AcquireAsync($"{Route}{i}", Ttl, TimeSpan.FromSeconds(30), caller.Token));
+            await sent.NextAsync(MessageTypes.LeaseAcquire);
+        }
+
+        await caller.CancelAsync();
+
+        // Act
+        // The broker may hold both requests for 30 seconds, then has the timeout to answer: 60 in all.
+        var early = client.Lease.AcquireAsync(Route, Ttl);
+        time.Advance(TimeSpan.FromSeconds(40));
+        var earlyError = await Record.ExceptionAsync(() => early.WaitAsync(Deadline));
+        var late = client.Lease.AcquireAsync(Route, Ttl);
+        time.Advance(TimeSpan.FromSeconds(20));
+        var lostEarly = await Record.ExceptionAsync(() => lost.WaitAsync(TimeSpan.FromMilliseconds(100))) is null;
+        time.Advance(TimeSpan.FromSeconds(10));
+        var lateError = await Record.ExceptionAsync(() => late.WaitAsync(Deadline));
+        var reset = await Record.ExceptionAsync(() => lost.WaitAsync(Deadline));
+
+        // Assert
+        Assert.IsType<RequestTimeoutException>(earlyError);
+        Assert.False(lostEarly);
+        Assert.IsType<RequestTimeoutException>(lateError);
+        Assert.Null(reset);
+    }
+
+    [Fact]
     public async Task ShouldReleaseEveryLeaseGivenSeveralCanceledWaitsWhenGrantsArriveLate()
     {
         // Arrange
@@ -153,4 +215,42 @@ public sealed class LateLeaseGrantTests
         Assert.Equal(token, request.ReadU64());
         Assert.True(request.IsEof);
     }
+
+    // Null if the acquire got a slot after all: everyone who waits for the connection competes for one.
+    static async Task<Exception?> AcquireBehindOthersAsync()
+    {
+        var time = new ManualTimeProvider();
+        await using var transport = new TestQueuedTransport { AutoHello = false };
+        var sent = new SentFrameReader(transport);
+        await using var client = new FitzClient(new ClientConfig(transport.Url)
+        {
+            TransportFactory = _ => transport,
+            Timeout = RequestTimeout,
+            MaxInFlightRequests = 4,
+            Reconnect = new ReconnectOptions(false),
+        }, time);
+        var connecting = client.ConnectAsync();
+        await sent.NextAsync(MessageTypes.Connect);
+
+        for (var i = 0; i < 12; i++)
+            Forget(client.Notice.PublishWithAckAsync("notice://prod/app/busy", "busy"u8.ToArray()));
+
+        var acquiring = client.Lease.AcquireAsync(Route, Ttl);
+        transport.QueueIncomingFrame(ConnectionNegotiationTests.HelloFrame());
+        await connecting.WaitAsync(Deadline);
+        await sent.NextAsync(MessageTypes.NoticePublish);
+        await Task.Delay(TimeSpan.FromMilliseconds(100));
+
+        if (sent.Count(MessageTypes.LeaseAcquire) > 0)
+        {
+            Forget(acquiring);
+            return null;
+        }
+
+        time.Advance(RequestTimeout);
+        return await Record.ExceptionAsync(() => acquiring.WaitAsync(TimeSpan.FromSeconds(2)));
+    }
+
+    static void Forget(Task task) =>
+        _ = task.ContinueWith(static done => _ = done.Exception, TaskScheduler.Default);
 }

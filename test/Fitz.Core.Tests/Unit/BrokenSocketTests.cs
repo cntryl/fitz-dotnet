@@ -14,6 +14,8 @@ public sealed class BrokenSocketTests
         new IOException("Broken pipe"),
         new SocketException((int)SocketError.ConnectionReset),
         new WebSocketException(WebSocketError.ConnectionClosedPrematurely),
+        new TimeoutException("The write timed out."),
+        new ObjectDisposedException("socket"),
     ];
 
     [Theory]

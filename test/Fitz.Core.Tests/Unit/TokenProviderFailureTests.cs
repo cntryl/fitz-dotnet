@@ -5,8 +5,16 @@ public sealed class TokenProviderFailureTests
 {
     static readonly TimeSpan Deadline = TimeSpan.FromSeconds(10);
 
-    [Fact]
-    public async Task ShouldReconnectGivenProviderThrowsAuthenticationExceptionOnceWhenConnectionIsLost()
+    public static TheoryData<Exception> ProviderErrors =>
+    [
+        new AuthenticationException("The identity service is down."),
+        // As from another client the provider uses.
+        new ProtocolException("Wire version mismatch (50)", 50),
+    ];
+
+    [Theory]
+    [MemberData(nameof(ProviderErrors))]
+    public async Task ShouldReconnectGivenProviderFailsOnceWhenConnectionIsLost(Exception providerError)
     {
         // Arrange
         var lifecycle = new LifecycleProbe();
@@ -19,7 +27,7 @@ public sealed class TokenProviderFailureTests
         {
             TransportFactory = _ => transports.Dequeue(),
             TokenProvider = _ => Interlocked.Increment(ref tokens) == 2
-                ? ValueTask.FromException<string>(new AuthenticationException("The identity service is down."))
+                ? ValueTask.FromException<string>(providerError)
                 : ValueTask.FromResult("token"),
             Reconnect = new ReconnectOptions(Backoff: TimeSpan.Zero, MaxBackoff: TimeSpan.Zero),
             Observability = lifecycle.Observability,

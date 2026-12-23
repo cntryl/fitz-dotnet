@@ -4,6 +4,8 @@ namespace Cntryl.Fitz.Core.Tests.Unit;
 public sealed class CloseDuringConnectTests
 {
     static readonly TimeSpan Deadline = TimeSpan.FromSeconds(10);
+    // Shorter than the timeout that would end the wait in the end.
+    static readonly TimeSpan Prompt = TimeSpan.FromSeconds(5);
 
     [Fact]
     public async Task ShouldWaitForAttemptGivenFactoryStillRunningWhenClientIsClosed()
@@ -43,6 +45,122 @@ public sealed class CloseDuringConnectTests
         Assert.True(disposed);
         Assert.Equal(0, tokens);
         Assert.NotNull(error);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ShouldNotWaitForItselfGivenProviderClosesClientWhenAlreadyClosing(int closingAttempt)
+    {
+        // Arrange
+        FitzClient? client = null;
+        var tokens = 0;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var first = new TestQueuedTransport();
+        await using var second = new TestQueuedTransport();
+        var transports = new Queue<TestQueuedTransport>([first, second]);
+        client = new FitzClient(new ClientConfig(new Uri("ws://queued/ws"))
+        {
+            Timeout = Prompt * 2,
+            TransportFactory = _ => transports.Dequeue(),
+            Reconnect = new ReconnectOptions(Backoff: TimeSpan.Zero, MaxBackoff: TimeSpan.Zero),
+            TokenProvider = async ct =>
+            {
+                if (Interlocked.Increment(ref tokens) != closingAttempt)
+                    return "token";
+
+                entered.SetResult();
+                _ = await Record.ExceptionAsync(() => Task.Delay(Timeout.Infinite, ct));
+                await client!.CloseAsync(CancellationToken.None);
+                return "token";
+            },
+        });
+        var connecting = Record.ExceptionAsync(() => client.ConnectAsync()).AsTask();
+
+        if (closingAttempt == 2)
+        {
+            await connecting.WaitAsync(Deadline);
+            first.QueueClosed();
+        }
+
+        await entered.Task.WaitAsync(Deadline);
+
+        // Act
+        var error = await Record.ExceptionAsync(() => client.CloseAsync().WaitAsync(Prompt));
+
+        // Assert
+        await connecting.WaitAsync(Prompt * 4);
+        await client.DisposeAsync();
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public async Task ShouldStopWaitingGivenNoTimeoutAndStuckProviderWhenClientIsClosed()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        await using var transport = new TestQueuedTransport();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var token = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var client = new FitzClient(new ClientConfig(transport.Url)
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+            TransportFactory = _ => transport,
+            TokenProvider = _ =>
+            {
+                entered.SetResult();
+                return new ValueTask<string>(token.Task);
+            },
+        }, time);
+        var connecting = Record.ExceptionAsync(() => client.ConnectAsync()).AsTask();
+        await entered.Task.WaitAsync(Deadline);
+
+        // Act
+        var closing = client.CloseAsync();
+        var error = await Record.ExceptionAsync(async () =>
+        {
+            await time.WaitForTimerAsync(TimeSpan.FromSeconds(30)).WaitAsync(Prompt);
+            time.Advance(TimeSpan.FromSeconds(30));
+            await closing.WaitAsync(Prompt);
+        });
+
+        // Assert
+        token.SetResult("token");
+        await connecting.WaitAsync(Deadline);
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public async Task ShouldNotOpenTransportGivenProviderClosesClientWhenConnecting()
+    {
+        // Arrange
+        FitzClient? client = null;
+        var opened = 0;
+        await using var transport = new HoldableTransport
+        {
+            OnConnect = () =>
+            {
+                Interlocked.Increment(ref opened);
+                return Task.CompletedTask;
+            },
+        };
+        client = new FitzClient(new ClientConfig(transport.Url)
+        {
+            TransportFactory = _ => transport,
+            TokenProvider = async _ =>
+            {
+                await client!.CloseAsync(CancellationToken.None);
+                return "token";
+            },
+        });
+
+        // Act
+        var error = await Record.ExceptionAsync(() => client.ConnectAsync().WaitAsync(Deadline));
+
+        // Assert
+        Assert.NotNull(error);
+        Assert.Equal(0, opened);
+        await client.DisposeAsync();
     }
 
     [Theory]
