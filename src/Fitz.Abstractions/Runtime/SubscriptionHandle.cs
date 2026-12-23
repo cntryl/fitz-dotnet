@@ -60,8 +60,8 @@ public abstract class SubscriptionHandle : IAsyncDisposable
     public string Pattern { get; }
 
     /// <summary>
-    /// Completes after normal unsubscribe and faults if local notification
-    /// delivery terminates, including async-handler queue overflow.
+    /// Completes after normal unsubscribe or when the client closes, and faults if local
+    /// notification delivery terminates, such as when this handle's buffer overflows.
     /// </summary>
     public Task Completion { get; }
 
@@ -307,13 +307,14 @@ public sealed class SubscriptionBackpressureException : FitzException
 }
 
 /// <summary>
-/// Faults a subscription's <see cref="SubscriptionHandle.Completion"/> when the shared
-/// callback delivery queue overflows, and terminates the local registration.
+/// Ends a delivery that runs on the callback queue, such as a stream read that follows new
+/// records, when that queue overflows.
 /// </summary>
 /// <remarks>
 /// Distinct from <see cref="SubscriptionBackpressureException"/>, which is per-handle.
-/// This one indicates the client-wide callback queue, sized by
-/// <c>AsyncHandlerOptions.QueueCapacity</c>, could not absorb delivery.
+/// This one indicates the domain's callback queue, sized by
+/// <c>AsyncHandlerOptions.QueueCapacity</c>, could not absorb delivery. A subscription handle
+/// has its own buffer and does not use that queue.
 /// </remarks>
 public sealed class AsyncHandlerOverflowException : FitzException
 {

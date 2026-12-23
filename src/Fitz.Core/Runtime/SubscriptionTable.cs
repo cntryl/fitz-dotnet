@@ -185,6 +185,10 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     /// <param name="preDispatch">Optional receive-path hook; see <see cref="SubscribeAsync"/>.</param>
     /// <param name="ct">Cancellation token for the subscribe request.</param>
     /// <returns>The domain handle.</returns>
+    /// <remarks>
+    /// The handle reads its own buffer. It does not use the callback dispatcher, so other handles
+    /// and handlers in the domain cannot delay it or make it overflow.
+    /// </remarks>
     internal async Task<TSubscription> SubscribeBufferedAsync<TSubscription>(
         string pattern,
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
@@ -192,32 +196,19 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         CancellationToken ct
     )
     {
-        var buffer = new AsyncSubscriptionBuffer<TNotification>(pattern, BufferCapacity);
-        var binding = await SubscribeAsync(pattern, (notification, _) =>
-        {
-            buffer.Write(notification);
-            return ValueTask.CompletedTask;
-        }, preDispatch, ct).ConfigureAwait(false);
-        buffer.ObserveCompletion(binding.Completion);
-        return create(pattern, buffer.ReadAllAsync(CancellationToken.None), async token =>
-        {
-            await binding.Unsubscribe(token).ConfigureAwait(false);
-            buffer.Complete();
-        }, binding.Completion, _time);
+        var (binding, reader) = await SubscribeCoreAsync(pattern, handler: null, preDispatch, bestEffort: false, ct).ConfigureAwait(false);
+        return create(pattern, reader.ReadAllAsync(CancellationToken.None), binding.Unsubscribe, binding.Completion, _time);
     }
 
     /// <summary>The clock that bounds subscription cleanup, for handles built outside the table.</summary>
     internal TimeProvider Time => _time;
 
-    internal async Task<TSubscription> SubscribeReaderAsync<TSubscription>(
+    internal Task<TSubscription> SubscribeReaderAsync<TSubscription>(
         string pattern,
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
         CancellationToken ct
-    )
-    {
-        var (binding, reader) = await SubscribeCoreAsync(pattern, handler: null, preDispatch: null, false, ct).ConfigureAwait(false);
-        return create(pattern, reader.ReadAllAsync(CancellationToken.None), binding.Unsubscribe, binding.Completion, _time);
-    }
+    ) =>
+        SubscribeBufferedAsync(pattern, create, preDispatch: null, ct);
 
     /// <summary>Subscribes a callback to a pattern.</summary>
     /// <param name="pattern">A route or pattern the domain has already validated.</param>

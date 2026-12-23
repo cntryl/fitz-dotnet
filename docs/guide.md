@@ -173,11 +173,13 @@ await foreach (var message in subscription.WithCancellation(ct))
 }
 ```
 
-Delivery is bounded. Callbacks run on a dedicated pump rather than on the transport receive
-loop, so a slow consumer cannot stall the connection — but it can overflow its own buffer,
-which surfaces as `SubscriptionBackpressureException` or `AsyncHandlerOverflowException` and
-terminates that subscription rather than silently dropping records. Size the buffer and
-concurrency with `AsyncHandlerOptions`.
+Delivery is bounded. Each handle has its own buffer, so a slow consumer cannot stall the
+connection or other handles — but it can overflow its own buffer, which surfaces as
+`SubscriptionBackpressureException` and terminates that subscription rather than silently
+dropping records. Size the buffer with `AsyncHandlerOptions.SubscriptionBufferCapacity`.
+
+A stream read in `Follow` mode is notified on the callback queue that `MaxConcurrency` and
+`QueueCapacity` size. If that queue is full, the read ends with `AsyncHandlerOverflowException`.
 
 Notifications received while a subscription is being activated are buffered up to
 `SubscriptionBufferCapacity`; overflow faults that handle with
