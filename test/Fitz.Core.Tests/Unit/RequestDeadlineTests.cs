@@ -1,4 +1,5 @@
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Domains.Notice;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
@@ -100,6 +101,29 @@ public sealed class RequestDeadlineTests
 
         // Assert
         Assert.Equal([7], response.Payload.ToArray());
+    }
+
+    [Fact]
+    public async Task ShouldKeepSessionGivenSubscribeWaitingForSlotWhenTimeoutElapses()
+    {
+        // Arrange
+        await using var transport = new TestQueuedTransport();
+        await using var connection = await ConnectAsync(transport, maxInFlight: 1);
+        await using var notice = new NoticeClient(connection);
+        var session = connection.ConnectionClosedToken;
+        _ = connection.RequestInSessionAsync(MessageTypes.QueueReserve, ReadOnlyMemory<byte>.Empty, LongPoll).AsTask();
+        var subscribe = notice.SubscribeAsync("notice://prod/app/events");
+
+        // Act
+        await _time.WaitForTimerAsync(RequestTimeout);
+        _time.Advance(RequestTimeout);
+        var error = await Record.ExceptionAsync(() => subscribe.WaitAsync(Limit));
+
+        // Assert
+        Assert.IsType<RequestTimeoutException>(error);
+        Assert.False(WasSent(transport, MessageTypes.NoticeSubscribe));
+        Assert.Equal(session, connection.ConnectionClosedToken);
+        Assert.False(session.IsCancellationRequested);
     }
 
     [Theory]
