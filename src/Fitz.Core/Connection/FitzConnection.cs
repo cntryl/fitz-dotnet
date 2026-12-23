@@ -86,7 +86,8 @@ sealed class FitzConnection : IAsyncDisposable
             OnMultiplexerError,
             exception => ScheduleConnectionLoss(exception),
             timeProvider: time,
-            metrics: _requestMetrics);
+            metrics: _requestMetrics,
+            onAbandonedSendFailed: ScheduleConnectionLoss);
         _requestGate = CreateRequestGate();
         _connectionClosedCts = new CancellationTokenSource();
         _connectionClosedToken = _connectionClosedCts.Token;
@@ -550,12 +551,10 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
-            // Method group, not a lambda: the signatures match exactly, so this avoids a closure
-            // and an extra async state machine on every request.
             var response = await _multiplexer.RequestAsync(
                 messageType,
                 frame,
-                requestTransport.SendAsync,
+                requestTransport,
                 ResponseTimeout(extraResponseTime),
                 correlationId,
                 session,
@@ -661,37 +660,56 @@ sealed class FitzConnection : IAsyncDisposable
         var correlationId = correlate ? NextCorrelationId() : 0UL;
         var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlationId);
 
+        var send = SendFrameAsync(sendTransport, frame, onWriteAttempt, session, ct);
+
         try
         {
-            if (onWriteAttempt is not null && sendTransport is WebSocketTransport webSocket)
-            {
-                await webSocket.SendRpcRequestAsync(frame, onWriteAttempt, session, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                ct.ThrowIfCancellationRequested();
-                onWriteAttempt?.Invoke();
-                await sendTransport.SendAsync(frame, ct).ConfigureAwait(false);
-            }
-
+            // An RPC call reports whether its frame went out, so it waits for a started write.
+            await (onWriteAttempt is null ? send.WaitAsync(ct) : send).ConfigureAwait(false);
             return session;
-        }
-        catch (TransportSendCanceledException exception)
-        {
-            ScheduleConnectionLoss(exception, sendTransport);
-            throw;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            // The write may outlive this caller. SendFrameAsync reports its failure to the connection.
+            _ = send.ContinueWith(
+                static abandoned => _ = abandoned.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             throw;
         }
         catch (OperationCanceledException error) when (session.IsCancellationRequested)
         {
             throw new ConnectionException("The owning connection session has ended.", error);
         }
-        catch (Exception ex)
+    }
+
+    async Task SendFrameAsync(
+        ITransport transport,
+        byte[] frame,
+        Action? onWriteAttempt,
+        CancellationToken session,
+        CancellationToken ct
+    )
+    {
+        try
         {
-            ScheduleConnectionLoss(ex, sendTransport);
+            if (transport is ITrackedTransport tracked)
+            {
+                var observer = onWriteAttempt is null ? WriteObserver.None : new WriteObserver(onWriteAttempt);
+                await tracked.SendAsync(frame, observer, session, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                ct.ThrowIfCancellationRequested();
+                onWriteAttempt?.Invoke();
+                await transport.SendAsync(frame, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error) when (error is TransportSendCanceledException or not OperationCanceledException
+            || !(ct.IsCancellationRequested || session.IsCancellationRequested))
+        {
+            ScheduleConnectionLoss(error, transport);
             throw;
         }
     }

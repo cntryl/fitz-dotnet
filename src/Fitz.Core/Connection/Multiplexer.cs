@@ -41,6 +41,7 @@ sealed class Multiplexer : IDisposable
     readonly Dictionary<ushort, Action<ReadOnlyMemory<byte>, NotificationSession>[]> _notificationHandlerSnapshots = [];
     readonly Action<Exception, NotificationSession> _onDispatchError;
     readonly Action<Exception> _onSessionReset;
+    readonly Action<Exception, ITransport> _onAbandonedSendFailed;
     readonly Channel<NotificationDispatch> _notificationQueue;
     readonly Task _notificationPump;
     readonly TimeProvider _time;
@@ -60,12 +61,17 @@ sealed class Multiplexer : IDisposable
     /// <param name="maxCorrelationTombstones">Maximum canceled request identifiers retained before resetting the session.</param>
     /// <param name="timeProvider">The clock that times out requests; the system clock by default.</param>
     /// <param name="metrics">Receives subscription notification counts when configured.</param>
+    /// <param name="onAbandonedSendFailed">
+    /// Receives the transport failure of a send whose request has already ended, so no caller is
+    /// left to report it. Must not throw.
+    /// </param>
     public Multiplexer(
         Action<Exception, NotificationSession>? onDispatchError = null,
         Action<Exception>? onSessionReset = null,
         int maxCorrelationTombstones = DefaultMaxCorrelationTombstones,
         TimeProvider? timeProvider = null,
-        RequestMetrics? metrics = null
+        RequestMetrics? metrics = null,
+        Action<Exception, ITransport>? onAbandonedSendFailed = null
     )
     {
         _time = timeProvider ?? TimeProvider.System;
@@ -74,6 +80,7 @@ sealed class Multiplexer : IDisposable
         _maxCorrelationTombstones = maxCorrelationTombstones;
         _onDispatchError = onDispatchError ?? (static (_, _) => { });
         _onSessionReset = onSessionReset ?? (static _ => { });
+        _onAbandonedSendFailed = onAbandonedSendFailed ?? (static (_, _) => { });
         // Writers use TryWrite, so a full queue fails delivery instead of blocking the receive loop.
         _notificationQueue = Channel.CreateBounded<NotificationDispatch>(new BoundedChannelOptions(NotificationQueueCapacity)
         {
@@ -332,7 +339,9 @@ sealed class Multiplexer : IDisposable
     /// <summary>Sends a correlated request frame and awaits its response.</summary>
     /// <param name="messageType">Request message type, used in diagnostics.</param>
     /// <param name="frameData">The encoded frame, already carrying <paramref name="correlationId"/>.</param>
-    /// <param name="send">Writes the frame to the transport.</param>
+    /// <param name="send">
+    /// Writes the frame. An <see cref="OperationCanceledException"/> means that nothing was written.
+    /// </param>
     /// <param name="timeout">
     /// Deadline for the first response frame, or <see cref="Timeout.InfiniteTimeSpan"/>. Once a
     /// non-final frame arrives, only <paramref name="ct"/> and connection loss end the wait.
@@ -341,7 +350,7 @@ sealed class Multiplexer : IDisposable
     /// <param name="expectedSession">The transport session on which this request will be sent.</param>
     /// <param name="ct">Cancellation token for the request.</param>
     /// <returns>The response payload.</returns>
-    public async Task<byte[]> RequestAsync(
+    public Task<byte[]> RequestAsync(
         ushort messageType,
         byte[] frameData,
         Func<ReadOnlyMemory<byte>, CancellationToken, Task> send,
@@ -352,9 +361,39 @@ sealed class Multiplexer : IDisposable
     )
     {
         ArgumentNullException.ThrowIfNull(send);
-        ArgumentOutOfRangeException.ThrowIfZero(correlationId);
+        return RequestCoreAsync(new PendingRequest(this, messageType, correlationId, timeout, null, ct), frameData, send, expectedSession, ct);
+    }
 
-        var request = new PendingRequest(this, messageType, correlationId, timeout, ct);
+    /// <summary>Sends a correlated request frame on a transport and awaits its response.</summary>
+    /// <param name="messageType">Request message type, used in diagnostics.</param>
+    /// <param name="frameData">The encoded frame, already carrying <paramref name="correlationId"/>.</param>
+    /// <param name="transport">Carries the frame.</param>
+    /// <param name="timeout">Deadline for the first response frame, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <param name="correlationId">Non-zero identifier the broker echoes on the response.</param>
+    /// <param name="session">The session that owns <paramref name="transport"/>.</param>
+    /// <param name="ct">Cancellation token for the request.</param>
+    /// <returns>The response payload.</returns>
+    internal Task<byte[]> RequestAsync(
+        ushort messageType,
+        byte[] frameData,
+        ITransport transport,
+        TimeSpan timeout,
+        ulong correlationId,
+        CancellationToken session,
+        CancellationToken ct
+    ) =>
+        RequestCoreAsync(new PendingRequest(this, messageType, correlationId, timeout, transport, ct), frameData, null, session, ct);
+
+    async Task<byte[]> RequestCoreAsync(
+        PendingRequest request,
+        byte[] frameData,
+        Func<ReadOnlyMemory<byte>, CancellationToken, Task>? send,
+        CancellationToken? expectedSession,
+        CancellationToken ct
+    )
+    {
+        var correlationId = request.CorrelationId;
+        ArgumentOutOfRangeException.ThrowIfZero(correlationId);
         lock (_gate)
         {
             if (_disposed || _notificationSession is not { IsCurrent: true } session ||
@@ -370,24 +409,36 @@ sealed class Multiplexer : IDisposable
             }
         }
 
-        using var timeoutCts = timeout == Timeout.InfiniteTimeSpan ? null : new CancellationTokenSource(timeout, _time);
+        using var timeoutCts = request.ResponseTimeout == Timeout.InfiniteTimeSpan ? null : new CancellationTokenSource(request.ResponseTimeout, _time);
         using var cancellationRegistration = ct.CanBeCanceled
             ? ct.Register(static state => ((PendingRequest)state!).Cancel(), request)
             : default;
         using var timeoutRegistration = timeoutCts?.Token.Register(static state => ((PendingRequest)state!).Timeout(), request) ?? default;
 
+        // The request ends without waiting for its send, because a caller that gives up must not
+        // wait for a stalled write that others still need to finish.
+        _ = SendAsync(request, frameData, send, expectedSession.GetValueOrDefault(), ct);
+        return await request.Response.ConfigureAwait(false);
+    }
+
+    static async Task SendAsync(
+        PendingRequest request,
+        byte[] frameData,
+        Func<ReadOnlyMemory<byte>, CancellationToken, Task>? send,
+        CancellationToken session,
+        CancellationToken ct
+    )
+    {
         try
         {
             ct.ThrowIfCancellationRequested();
-            await send(frameData, ct).ConfigureAwait(false);
+            await (send is null ? request.WriteAsync(frameData, session, ct) : send(frameData, ct)).ConfigureAwait(false);
+            request.CompleteSend();
         }
-        catch
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
-            request.FailSend();
-            throw;
+            request.FailSend(error);
         }
-
-        return await request.Response.ConfigureAwait(false);
     }
 
     /// <summary>Fails every pending request and releases dispatch resources.</summary>
@@ -448,7 +499,9 @@ sealed class Multiplexer : IDisposable
         }
     }
 
-    void RemoveRequest(PendingRequest request)
+    // Called when the caller gives up and again when the send ends. Only both together decide
+    // whether the broker may still answer.
+    void ForgetRequest(PendingRequest request)
     {
         List<PendingRequest> reset;
         Dictionary<ushort, int>? dropped;
@@ -456,14 +509,14 @@ sealed class Multiplexer : IDisposable
         {
             // Only drop the entry if it is still this request's: a late duplicate response must
             // not evict a newer request that reused the identifier.
-            if (!_correlated.TryGetValue(request.CorrelationId, out var registered) || !ReferenceEquals(registered, request))
+            if (!request.HasEnded || !_correlated.TryGetValue(request.CorrelationId, out var registered) || !ReferenceEquals(registered, request))
             {
                 return;
             }
 
             _correlated.Remove(request.CorrelationId);
 
-            if (!request.RetainCorrelationTombstone)
+            if (!request.WasSent)
             {
                 return;
             }
@@ -555,7 +608,7 @@ sealed class Multiplexer : IDisposable
         }
     }
 
-    sealed class PendingRequest
+    sealed class PendingRequest : IWriteObserver
     {
         enum CompletionKind
         {
@@ -567,49 +620,95 @@ sealed class Multiplexer : IDisposable
             ConnectionFailed,
         }
 
+        enum SendPhase
+        {
+            Waiting,
+            Writing,
+            Sent,
+            Failed,
+        }
+
         readonly Lock _stateGate = new();
         readonly Multiplexer _owner;
         readonly ushort _messageType;
-        readonly TimeSpan _timeout;
+        readonly ITransport? _transport;
         readonly CancellationToken _cancellationToken;
         readonly TaskCompletionSource<byte[]> _promise = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CompletionKind _completionKind;
+        SendPhase _sendPhase;
         bool _acknowledged;
 
-        internal PendingRequest(Multiplexer owner, ushort messageType, ulong correlationId, TimeSpan timeout, CancellationToken ct)
+        internal PendingRequest(
+            Multiplexer owner,
+            ushort messageType,
+            ulong correlationId,
+            TimeSpan timeout,
+            ITransport? transport,
+            CancellationToken ct
+        )
         {
             _owner = owner;
             _messageType = messageType;
             CorrelationId = correlationId;
-            _timeout = timeout;
+            ResponseTimeout = timeout;
+            _transport = transport;
             _cancellationToken = ct;
         }
 
         internal ulong CorrelationId { get; }
 
+        internal TimeSpan ResponseTimeout { get; }
+
         internal Task<byte[]> Response => _promise.Task;
 
-        /// <summary>
-        /// The broker may still answer a request abandoned after it was sent, so its identifier
-        /// must be remembered.
-        /// </summary>
-        internal bool RetainCorrelationTombstone
+        /// <summary>Whether neither the caller nor the send needs the request any more.</summary>
+        internal bool HasEnded
         {
             get
             {
                 lock (_stateGate)
                 {
-                    return _completionKind is CompletionKind.Canceled or CompletionKind.TimedOut;
+                    return _completionKind != CompletionKind.Active && _sendPhase is SendPhase.Sent or SendPhase.Failed;
                 }
             }
+        }
+
+        /// <summary>
+        /// The broker may still answer a request abandoned after it was sent, so its identifier
+        /// must be remembered.
+        /// </summary>
+        internal bool WasSent
+        {
+            get
+            {
+                lock (_stateGate)
+                {
+                    return _sendPhase == SendPhase.Sent;
+                }
+            }
+        }
+
+        internal Task WriteAsync(byte[] frame, CancellationToken session, CancellationToken admission) =>
+            _transport is ITrackedTransport tracked
+                ? tracked.SendAsync(frame, this, session, admission)
+                : _transport!.SendAsync(frame, admission);
+
+        void IWriteObserver.WriteStarted() => SetSendPhase(SendPhase.Writing);
+
+        internal void CompleteSend()
+        {
+            SetSendPhase(SendPhase.Sent);
+
+            if (HasEnded)
+                _owner.ForgetRequest(this);
         }
 
         internal void Cancel()
         {
             if (TryComplete(CompletionKind.Canceled))
             {
+                _owner.ForgetRequest(this);
                 _promise.TrySetCanceled(_cancellationToken);
-                _owner.RemoveRequest(this);
             }
         }
 
@@ -632,9 +731,9 @@ sealed class Multiplexer : IDisposable
 
             if (TryComplete(CompletionKind.TimedOut))
             {
+                _owner.ForgetRequest(this);
                 _promise.TrySetException(new RequestTimeoutException(
-                    $"Request timeout for message type {_messageType} after {_timeout.TotalMilliseconds}ms"));
-                _owner.RemoveRequest(this);
+                    $"Request timeout for message type {_messageType} after {ResponseTimeout.TotalMilliseconds}ms"));
             }
         }
 
@@ -646,14 +745,16 @@ sealed class Multiplexer : IDisposable
             }
         }
 
-        internal void FailSend()
+        internal void FailSend(Exception error)
         {
-            TryComplete(CompletionKind.SendFailed);
-            _owner.RemoveRequest(this);
+            SetSendPhase(SendPhase.Failed);
+            var callerWaits = TryComplete(CompletionKind.SendFailed);
+            _owner.ForgetRequest(this);
 
-            // A timeout or cancellation can fault the promise while the send is still running.
-            // The caller sees the send failure instead, so observe the promise's own outcome here.
-            _ = _promise.Task.Exception;
+            if (callerWaits)
+                _promise.TrySetException(error);
+            else if (_transport is not null && error is TransportSendCanceledException or not OperationCanceledException)
+                _owner._onAbandonedSendFailed(error, _transport);
         }
 
         internal void FailConnection(ConnectionException failure)
@@ -661,6 +762,14 @@ sealed class Multiplexer : IDisposable
             if (TryComplete(CompletionKind.ConnectionFailed))
             {
                 _promise.TrySetException(failure);
+            }
+        }
+
+        void SetSendPhase(SendPhase phase)
+        {
+            lock (_stateGate)
+            {
+                _sendPhase = phase;
             }
         }
 
