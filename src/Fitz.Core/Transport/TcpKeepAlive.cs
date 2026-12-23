@@ -9,6 +9,10 @@ namespace Cntryl.Fitz;
 /// <param name="UserTimeoutMilliseconds">How long sent data may stay unacknowledged. Linux only.</param>
 readonly record struct TcpKeepAlive(int? IntervalSeconds, int? RetryCount, int? UserTimeoutMilliseconds)
 {
+    // The largest values Linux accepts; it rejects the whole option beyond them.
+    const int MaxIntervalSeconds = 32_767;
+    const int MaxRetryCount = 127;
+
     static readonly TimeSpan DefaultInterval = TimeSpan.FromSeconds(10);
     static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
@@ -16,9 +20,20 @@ readonly record struct TcpKeepAlive(int? IntervalSeconds, int? RetryCount, int? 
     {
         var interval = heartbeat.Interval ?? DefaultInterval;
         var timeout = heartbeat.Timeout ?? DefaultTimeout;
-        return new TcpKeepAlive(
-            Math.Max(1, checked((int)Math.Ceiling(interval.TotalSeconds))),
-            Math.Max(1, checked((int)Math.Ceiling(timeout.TotalSeconds / interval.TotalSeconds))),
-            null);
+
+        if (interval == Timeout.InfiniteTimeSpan)
+            return default;
+
+        var seconds = (int)Math.Clamp(Math.Ceiling(interval.TotalSeconds), 1, MaxIntervalSeconds);
+
+        // The platform's own retry count could drop a short interval sooner than the default would.
+        if (timeout == Timeout.InfiniteTimeSpan)
+            return new TcpKeepAlive(seconds, MaxRetryCount, null);
+
+        var retries = Math.Max(1, Math.Ceiling(timeout / interval));
+
+        // Unacknowledged data gets as long as an idle connection: one idle period, then the probes.
+        var silence = (1 + retries) * seconds * 1000;
+        return new TcpKeepAlive(seconds, (int)Math.Min(retries, MaxRetryCount), (int)Math.Min(silence, int.MaxValue));
     }
 }

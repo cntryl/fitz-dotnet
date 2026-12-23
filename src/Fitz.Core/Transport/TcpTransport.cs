@@ -10,6 +10,10 @@ namespace Cntryl.Fitz;
 /// </summary>
 public sealed class TcpTransport : ITransport, ITrackedTransport
 {
+    // Linux socket option numbers; SocketOptionName has no member for the user timeout.
+    const int IpProtocolTcp = 6;
+    const int TcpUserTimeout = 18;
+
     readonly Uri _uri;
     readonly TimeSpan _timeout;
     readonly int _maxFrameSize;
@@ -367,6 +371,13 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
             if (keepAlive.RetryCount is { } retries)
             {
                 socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, retries);
+            }
+
+            if (keepAlive.UserTimeoutMilliseconds is { } userTimeout && OperatingSystem.IsLinux())
+            {
+                // Linux sends no keepalive probes while data is unacknowledged. Without this limit a
+                // vanished peer goes unnoticed until retransmission gives up, about 15 minutes.
+                socket.SetRawSocketOption(IpProtocolTcp, TcpUserTimeout, BitConverter.GetBytes(userTimeout));
             }
         }
         catch (PlatformNotSupportedException)
