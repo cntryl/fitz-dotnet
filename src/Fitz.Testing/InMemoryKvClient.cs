@@ -359,6 +359,10 @@ public sealed class InMemoryKvClient : IKvClient
         }
     }
 
+    /// <summary>Simulates the client losing its connection to the broker.</summary>
+    /// <returns>The number of transactions the broker discarded.</returns>
+    public int DisconnectOpenTransactions() => ExpireOpenTransactions();
+
     /// <summary>
     /// Queues an exception for the next matching operation. The operation is recorded in
     /// <see cref="Operations"/> and then throws <paramref name="exception"/>, which counts as the
