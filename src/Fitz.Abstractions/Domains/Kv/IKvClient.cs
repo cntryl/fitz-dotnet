@@ -36,7 +36,8 @@ public interface IKvClient
     /// <returns>One found or missing result for each input item, in the same order.</returns>
     /// <remarks>
     /// <para>Fitz uses one broker snapshot when capability 3 is negotiated. Requests larger than 1,024
-    /// items are split, and a truncated response prefix is retried separately; each request has its own snapshot.</para>
+    /// items are split. After a truncated response the rest is requested in parts of about the size that fitted.
+    /// Each request has its own snapshot.</para>
     /// <para>Without capability 3, this default implementation reads each item in its own read-only transaction.
     /// That fallback does not provide a cross-resource snapshot. Check <see cref="IFitzClient.CapabilityIds"/>
     /// to choose behavior explicitly.</para>

@@ -16,6 +16,9 @@ sealed class KvClient : IKvClient, IAsyncDisposable
 {
     const uint GetBatchCapability = 3;
 
+    // The most keys the broker accepts in one GET_BATCH.
+    const int MaxBatchKeys = 1024;
+
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
@@ -217,49 +220,47 @@ sealed class KvClient : IKvClient, IAsyncDisposable
         }
 
         var results = new KvGetResult[requests.Count];
-        var start = 0;
+        var offset = 0;
+        var window = MaxBatchKeys;
 
-        while (start < requests.Count)
+        while (offset < requests.Count)
         {
-            var end = start + Math.Min(1024, requests.Count - start);
-            var offset = start;
+            var requested = Math.Min(window, requests.Count - offset);
+            var response = await ReadBatchPageAsync(requests, offset, requested, ct).ConfigureAwait(false);
+            var reader = KvWireHelpers.ReadSuccess(response, "GET_BATCH");
 
-            while (offset < end)
+            if (reader.RemainingBytes < 4)
+                throw KvWireHelpers.InvalidResponse("GET_BATCH", "response missing returned count");
+
+            var returned = reader.ReadU32();
+
+            if (returned == 0 || returned > requested)
+                throw KvWireHelpers.InvalidResponse("GET_BATCH", $"returned invalid item count {returned}");
+
+            for (var index = 0u; index < returned; index++)
             {
-                var response = await ReadBatchPageAsync(requests, offset, end - offset, ct).ConfigureAwait(false);
-                var reader = KvWireHelpers.ReadSuccess(response, "GET_BATCH");
+                if (reader.RemainingBytes < 5)
+                    throw KvWireHelpers.InvalidResponse("GET_BATCH", "response truncated before an item");
 
-                if (reader.RemainingBytes < 4)
-                    throw KvWireHelpers.InvalidResponse("GET_BATCH", "response missing returned count");
+                var found = reader.ReadU8();
+                var valueLength = reader.ReadU32();
 
-                var returned = reader.ReadU32();
+                if (found > 1 || valueLength > int.MaxValue || valueLength > reader.RemainingBytes || (found == 0 && valueLength != 0))
+                    throw KvWireHelpers.InvalidResponse("GET_BATCH", "response contains an invalid item");
 
-                if (returned == 0 || returned > end - offset)
-                    throw KvWireHelpers.InvalidResponse("GET_BATCH", $"returned invalid item count {returned}");
-
-                for (var index = 0u; index < returned; index++)
-                {
-                    if (reader.RemainingBytes < 5)
-                        throw KvWireHelpers.InvalidResponse("GET_BATCH", "response truncated before an item");
-
-                    var found = reader.ReadU8();
-                    var valueLength = reader.ReadU32();
-
-                    if (found > 1 || valueLength > int.MaxValue || valueLength > reader.RemainingBytes || (found == 0 && valueLength != 0))
-                        throw KvWireHelpers.InvalidResponse("GET_BATCH", "response contains an invalid item");
-
-                    results[offset + (int)index] = found == 0
-                        ? KvNotFound.Instance
-                        : new KvFound(reader.ReadBytes((int)valueLength));
-                }
-
-                if (!reader.IsEof)
-                    throw KvWireHelpers.InvalidResponse("GET_BATCH", "response has trailing bytes");
-
-                offset += (int)returned;
+                results[offset + (int)index] = found == 0
+                    ? KvNotFound.Instance
+                    : new KvFound(reader.ReadBytes((int)valueLength));
             }
 
-            start = end;
+            if (!reader.IsEof)
+                throw KvWireHelpers.InvalidResponse("GET_BATCH", "response has trailing bytes");
+
+            offset += (int)returned;
+
+            // The broker returns only what fits in one reply. Ask for about that much next, so that
+            // the keys behind it are not sent again and again, and grow while replies are complete.
+            window = returned < requested ? (int)returned : Math.Min(MaxBatchKeys, window * 2);
         }
 
         return Array.AsReadOnly(results);
