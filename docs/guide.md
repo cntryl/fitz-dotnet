@@ -217,8 +217,9 @@ client.IsConnected  // true only in Authenticated
 Fitz has no application-level heartbeat frame. Silent transport loss is detected by TCP
 keepalive and WebSocket PING/PONG, configured through `HeartbeatOptions`.
 
-Canceling an attempted TCP frame write closes that transport: a partial frame cannot be
-followed safely by another frame. Cancellation while waiting to send does not close it.
+Canceling a request does not close the connection. A frame that has started to write still goes
+out, so the broker may act on it. A write that does not finish within `ClientConfig.Timeout`
+closes the connection: a partial frame cannot be followed safely by another frame.
 Canceled and timed-out correlated requests retain only bounded late-response identifiers.
 If 1,024 unanswered cancellations accumulate, the connection resets rather than forgetting
 identifiers that a late broker response may still use.
