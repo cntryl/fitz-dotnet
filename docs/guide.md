@@ -219,6 +219,10 @@ Canceled and timed-out correlated requests retain only bounded late-response ide
 If 1,024 unanswered cancellations accumulate, the connection resets rather than forgetting
 identifiers that a late broker response may still use.
 
+Canceling or timing out `BeginAsync` ends only your wait. If the broker still opens the KV
+transaction or Stream session, the client rolls it back on that session as soon as the reply
+arrives. A begin that was canceled before it was sent is never sent.
+
 Overlapping RPC worker patterns use available matching handler capacity. When broker and
 local capacity become available in different orders, admitted calls wait locally within a
 bounded queue; their cancellation and remaining budget still apply during that wait.

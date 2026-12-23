@@ -149,16 +149,25 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
 
         using var session = new SessionRequestContext(_connection, _request, _registerOnDisconnect);
-        var response = await session.RequestAsync(MessageTypes.StreamBegin, writer.WrittenMemory, ct).ConfigureAwait(false);
+        var response = await session.RequestHandleAsync(MessageTypes.StreamBegin, writer.WrittenMemory, ReleaseLateBeginAsync, ct).ConfigureAwait(false);
+        return OpenSession(session, writer.WrittenMemory, response);
+    }
+
+    // The caller left before the broker opened this session, so nobody else can end it.
+    async Task ReleaseLateBeginAsync(SessionRequestContext session, ReadOnlyMemory<byte> request, ReadOnlyMemory<byte> response) =>
+        await OpenSession(session, request, response).DisposeAsync().ConfigureAwait(false);
+
+    StreamSession OpenSession(SessionRequestContext session, ReadOnlyMemory<byte> request, ReadOnlyMemory<byte> response)
+    {
         var sessionId = StreamWireHelpers.ReadBeginSessionId(response);
         session.EnsureValid();
 
         if (!_handleContext.NeedsRoute)
             return new StreamSession(session.BoundRequest, sessionId, session.RegisterOnDisconnect, _handleContext);
 
-        // Read back from the request: using the parameter here would keep it alive across the wait
-        // above, which costs memory for clients that do not need it.
-        var requestedRoute = new BinaryBufferReader(writer.WrittenMemory).ReadString();
+        // Read back from the request: passing the parameter here would keep it alive across the wait
+        // for the reply, which costs memory for clients that do not need it.
+        var requestedRoute = new BinaryBufferReader(request).ReadString();
         return new RoutedStreamSession(
             session.BoundRequest, sessionId, session.RegisterOnDisconnect, _handleContext, requestedRoute);
     }

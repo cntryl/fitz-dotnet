@@ -143,7 +143,19 @@ sealed class KvClient : IKvClient, IAsyncDisposable
         writer.WriteU8((byte)mode);
 
         using var session = new SessionRequestContext(_connection, _request, _registerOnDisconnect);
-        var response = await session.RequestAsync(MessageTypes.KvBegin, writer.WrittenMemory, ct).ConfigureAwait(false);
+        var response = await session.RequestHandleAsync(MessageTypes.KvBegin, writer.WrittenMemory, ReleaseLateBeginAsync, ct).ConfigureAwait(false);
+        return OpenTransaction(session, route, response);
+    }
+
+    // The caller left before the broker opened this transaction, so nobody else can end it.
+    async Task ReleaseLateBeginAsync(SessionRequestContext session, ReadOnlyMemory<byte> request, ReadOnlyMemory<byte> response)
+    {
+        var route = new BinaryBufferReader(request).ReadString();
+        await OpenTransaction(session, route, response).DisposeAsync().ConfigureAwait(false);
+    }
+
+    KvTransaction OpenTransaction(SessionRequestContext session, string route, ReadOnlyMemory<byte> response)
+    {
         var reader = KvWireHelpers.ReadSuccess(response, "BEGIN");
 
         if (reader.IsEof || reader.RemainingBytes < 8)
