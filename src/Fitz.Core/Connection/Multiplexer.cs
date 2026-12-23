@@ -42,6 +42,8 @@ sealed class Multiplexer : IDisposable
     // Registration is rare and dispatch is per frame, so the fan-out array is rebuilt on
     // registration changes rather than on every notification.
     readonly Dictionary<ushort, Action<ReadOnlyMemory<byte>, NotificationSession>[]> _notificationHandlerSnapshots = [];
+    // Types whose handlers run on the receive loop instead of the notification queue. Guarded by _gate.
+    readonly HashSet<ushort> _receiveTypes = [];
     readonly Action<Exception, NotificationSession> _onDispatchError;
     readonly Action<Exception> _onSessionReset;
     readonly Action<Exception, ITransport> _onAbandonedSendFailed;
@@ -184,6 +186,23 @@ sealed class Multiplexer : IDisposable
     {
         ArgumentNullException.ThrowIfNull(handler);
         return RegisterSessionNotificationHandler(messageType, (payload, _) => handler(payload));
+    }
+
+    /// <summary>
+    /// Registers a handler that runs on the receive loop, before the next frame is read. It sees every
+    /// frame that arrived before the connection closed, and holds up all other frames while it runs.
+    /// </summary>
+    /// <param name="messageType">Message type to receive.</param>
+    /// <param name="handler">Receives each payload. It must not block, nor keep the memory, which is not a copy.</param>
+    /// <returns>A registration that stops delivery when disposed.</returns>
+    internal IDisposable RegisterReceiveHandler(ushort messageType, Action<ReadOnlyMemory<byte>> handler)
+    {
+        lock (_gate)
+        {
+            _receiveTypes.Add(messageType);
+        }
+
+        return RegisterNotificationHandler(messageType, handler);
     }
 
     internal IDisposable RegisterSessionNotificationHandler(ushort messageType, Action<ReadOnlyMemory<byte>, NotificationSession> handler)
@@ -377,46 +396,76 @@ sealed class Multiplexer : IDisposable
     string? EnqueueNotification(ushort messageType, ReadOnlyMemory<byte> payload, ActivityContext traceContext, CancellationToken ct)
     {
         NotificationSession session;
+        Action<ReadOnlyMemory<byte>, NotificationSession>[]? handlers;
+        bool onReceive;
         lock (_gate)
         {
             if (_notificationSession is not { } current || current.ReceiveLoop != ct || !current.IsCurrent)
                 return "session_ended";
 
-            if (!_notificationHandlerSnapshots.TryGetValue(messageType, out var handlers))
+            if (!_notificationHandlerSnapshots.TryGetValue(messageType, out handlers))
                 return "no_handler";
 
             session = current;
-            var restore = _notificationRestore;
+            onReceive = _receiveTypes.Contains(messageType);
 
-            if (restore?.Failure is not null)
-                return "restore_overflow";
+            if (!onReceive && TryEnqueueUnsafe(messageType, handlers, payload, traceContext, session, out var dropReason))
+                return dropReason;
+        }
 
-            // Stage restore notifications in the same FIFO that delivers ordinary frames. The
-            // pump waits for the attempt's outcome, so a failed restore publishes no prefix.
+        if (onReceive)
+        {
+            foreach (var handler in handlers)
+                Deliver(handler, messageType, payload, session, traceContext);
 
-            if (restore is null || restore.Count < NotificationQueueCapacity)
-            {
-                var dispatch = new NotificationDispatch(messageType, handlers, payload.IsEmpty ? [] : payload.ToArray(), session, restore, traceContext);
-
-                if (_notificationQueue.Writer.TryWrite(dispatch))
-                {
-                    if (restore is not null)
-                        restore.Count++;
-
-                    return null;
-                }
-            }
-
-            if (restore is not null)
-            {
-                restore.Failure = new SubscriptionBackpressureException("The reconnect notification buffer is full.");
-                return "restore_overflow";
-            }
+            return null;
         }
 
         _onDispatchError(new SubscriptionBackpressureException(
             "The multiplexer notification dispatch queue is full."), session);
         return "dispatch_overflow";
+    }
+
+    // False when the queue is full outside a restore, which the caller reports outside the lock.
+    bool TryEnqueueUnsafe(
+        ushort messageType,
+        Action<ReadOnlyMemory<byte>, NotificationSession>[] handlers,
+        ReadOnlyMemory<byte> payload,
+        ActivityContext traceContext,
+        NotificationSession session,
+        out string? dropReason
+    )
+    {
+        dropReason = null;
+        var restore = _notificationRestore;
+
+        if (restore?.Failure is not null)
+        {
+            dropReason = "restore_overflow";
+            return true;
+        }
+
+        // Stage restore notifications in the same FIFO that delivers ordinary frames. The
+        // pump waits for the attempt's outcome, so a failed restore publishes no prefix.
+        if (restore is null || restore.Count < NotificationQueueCapacity)
+        {
+            var dispatch = new NotificationDispatch(messageType, handlers, payload.IsEmpty ? [] : payload.ToArray(), session, restore, traceContext);
+
+            if (_notificationQueue.Writer.TryWrite(dispatch))
+            {
+                if (restore is not null)
+                    restore.Count++;
+
+                return true;
+            }
+        }
+
+        if (restore is null)
+            return false;
+
+        restore.Failure = new SubscriptionBackpressureException("The reconnect notification buffer is full.");
+        dropReason = "restore_overflow";
+        return true;
     }
 
     /// <summary>Sends a correlated request frame and awaits its response.</summary>
@@ -599,23 +648,34 @@ sealed class Multiplexer : IDisposable
                     break;
                 }
 
-                try
-                {
-                    CurrentDelivery = notification.TraceContext;
-                    handler(notification.Payload, notification.Session);
-                }
-                catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
-                {
-                    // Isolation boundary: one failing subscriber must not stop delivery to the
-                    // others, nor end the pump for every later frame.
-                    _metrics?.NotificationDropped(notification.MessageType, "handler_error");
-                    _onDispatchError(error, notification.Session);
-                }
-                finally
-                {
-                    CurrentDelivery = default;
-                }
+                Deliver(handler, notification.MessageType, notification.Payload, notification.Session, notification.TraceContext);
             }
+        }
+    }
+
+    void Deliver(
+        Action<ReadOnlyMemory<byte>, NotificationSession> handler,
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        NotificationSession session,
+        ActivityContext traceContext
+    )
+    {
+        try
+        {
+            CurrentDelivery = traceContext;
+            handler(payload, session);
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            // Isolation boundary: one failing subscriber must not stop delivery to the
+            // others, nor end delivery of every later frame.
+            _metrics?.NotificationDropped(messageType, "handler_error");
+            _onDispatchError(error, session);
+        }
+        finally
+        {
+            CurrentDelivery = default;
         }
     }
 

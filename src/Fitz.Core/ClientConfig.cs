@@ -26,7 +26,8 @@ public sealed record ClientConfig(Uri Url)
 
     /// <summary>Supplies a bearer token per connection attempt. Invoked again on every reconnect, so it
     /// can return a freshly minted token. Called before the transport opens, so the broker's time limit
-    /// for authentication does not cover it.</summary>
+    /// for authentication does not cover it. An exception from it, of any type, fails only that attempt:
+    /// reconnect tries again, and <c>ConnectAsync</c> reports it and can be called again.</summary>
     public Func<CancellationToken, ValueTask<string>>? TokenProvider { get; init; }
 
     /// <summary>Automatic reconnection behavior. Enabled by default.</summary>

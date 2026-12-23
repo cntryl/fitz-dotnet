@@ -28,7 +28,11 @@ readonly record struct SubscriptionSession(FitzConnection? Connection, Cancellat
 {
     static readonly TimeSpan WithdrawalRetryDelay = TimeSpan.FromMilliseconds(250);
 
+    /// <summary>Whether the caller can send requests on the session now.</summary>
     internal bool IsCurrent => Connection?.IsRequestSessionCurrent(Closed) ?? true;
+
+    /// <summary>Whether the session has not ended, even if it cannot take the caller's requests yet.</summary>
+    bool IsOpen => Connection?.IsSessionOpen(Closed) ?? true;
 
     internal ValueTask<ReadOnlyMemory<byte>> RequestAsync(
         Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> request,
@@ -43,7 +47,7 @@ readonly record struct SubscriptionSession(FitzConnection? Connection, Cancellat
     /// <summary>
     /// Withdraws something the broker still holds and nobody uses any more. Ends the session if the
     /// broker does not confirm. A request that could not even be sent is tried again instead: the
-    /// connection is only busy, and everyone else who shares it still needs it.
+    /// connection is only busy or still being restored, and everyone else who shares it still needs it.
     /// </summary>
     /// <param name="request">Sends the withdrawal on the session it receives.</param>
     /// <param name="budget">How long one attempt may take.</param>
@@ -57,7 +61,7 @@ readonly record struct SubscriptionSession(FitzConnection? Connection, Cancellat
         CancellationToken closing
     )
     {
-        while (IsCurrent && !closing.IsCancellationRequested)
+        while (IsOpen && !closing.IsCancellationRequested)
         {
             var sent = Connection is null;
 
@@ -775,15 +779,12 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         {
             using var slot = await _withdrawGate.AcquireAsync(_closingToken).ConfigureAwait(false);
 
-            // The broker keeps the subscription after it refuses to end it, and a session that is
-            // still being restored cannot take the request. Both end with the session, and
-            // resetting one that has already ended does nothing.
+            // The broker keeps the subscription after it refuses to end it, so only the end of the
+            // session does. Resetting one that has already ended does nothing.
             if (group.WithdrawalFailure is { } failure)
                 session.Connection?.InvalidateSubscriptionSession(failure, session.Closed);
-            else if (session.IsCurrent)
-                await WithdrawAbandonedAsync(pattern, group.SubscriptionId.GetValueOrDefault(), session).ConfigureAwait(false);
             else
-                session.Connection?.InvalidateSubscriptionSession(new ConnectionException("The connection was not ready."), session.Closed);
+                await WithdrawAbandonedAsync(pattern, group.SubscriptionId.GetValueOrDefault(), session).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_closingToken.IsCancellationRequested)
         {

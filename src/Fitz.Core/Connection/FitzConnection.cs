@@ -32,6 +32,9 @@ sealed class FitzConnection : IAsyncDisposable
     readonly ListenerRegistry<Action> _disconnectListeners = new();
     readonly Dictionary<string, AsyncHandlerDispatcher> _asyncHandlerDispatchers = [with(StringComparer.Ordinal)];
     readonly AsyncLocal<int> _restoreRequestDepth = new();
+    // The connect attempt or reconnect loop this code runs inside, so a callback that closes the client
+    // does not wait for itself.
+    readonly AsyncLocal<CancellationTokenSource?> _insideAttempt = new();
     internal event Action<Exception, CancellationToken>? NotificationDeliveryFailed;
     CancellationTokenSource _connectionClosedCts;
     CancellationToken _connectionClosedToken;
@@ -397,7 +400,7 @@ sealed class FitzConnection : IAsyncDisposable
             Task? connectTask;
             TaskCompletionSource? claimed = null;
             var isReconnect = false;
-            CancellationToken attemptToken = default;
+            CancellationTokenSource? attemptCts = null;
             lock (_gate)
             {
                 if (_closeRequested || State == ConnectionState.Closed)
@@ -418,8 +421,7 @@ sealed class FitzConnection : IAsyncDisposable
                 {
                     claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     connectTask = _connectTask = claimed.Task;
-                    _connectCts = new CancellationTokenSource();
-                    attemptToken = _connectCts.Token;
+                    attemptCts = _connectCts = new CancellationTokenSource();
                     isReconnect = _hasEstablishedSession;
                     SetState(isReconnect ? ConnectionState.Reconnecting : ConnectionState.Connecting);
                 }
@@ -427,9 +429,9 @@ sealed class FitzConnection : IAsyncDisposable
 
             // Outside the lock, because an attempt runs caller callbacks. Every other caller already
             // shares the claimed attempt.
-            if (claimed is not null)
+            if (claimed is not null && attemptCts is not null)
             {
-                _ = RunConnectAttemptAsync(claimed, isReconnect, attemptToken);
+                _ = RunConnectAttemptAsync(claimed, isReconnect, attemptCts);
             }
 
             if (connectTask is not null)
@@ -895,6 +897,9 @@ sealed class FitzConnection : IAsyncDisposable
     internal IDisposable RegisterNotificationHandler(ushort messageType, Action<ReadOnlyMemory<byte>> handler) =>
         _multiplexer.RegisterNotificationHandler(messageType, handler);
 
+    internal IDisposable RegisterReceiveHandler(ushort messageType, Action<ReadOnlyMemory<byte>> handler) =>
+        _multiplexer.RegisterReceiveHandler(messageType, handler);
+
     internal IDisposable RegisterSessionNotificationHandler(ushort messageType, Action<ReadOnlyMemory<byte>, NotificationSession> handler) =>
         _multiplexer.RegisterSessionNotificationHandler(messageType, handler);
 
@@ -914,12 +919,14 @@ sealed class FitzConnection : IAsyncDisposable
     public async Task CloseAsync(CancellationToken ct = default)
     {
         _closeRequested = true;
+        Task? connectTask;
         Task? reconnectTask;
         Task? connectionLossTask;
         CancellationTokenSource? reconnectCts;
         CancellationTokenSource? connectCts;
         lock (_gate)
         {
+            connectTask = _connectTask;
             reconnectTask = _reconnectTask;
             connectionLossTask = _connectionLossTask;
             reconnectCts = _reconnectCts;
@@ -974,7 +981,18 @@ sealed class FitzConnection : IAsyncDisposable
             _receiveLoop = null;
         }
 
-        if (reconnectTask is not null && reconnectTask.Id != Task.CurrentId)
+        if (connectTask is not null && _insideAttempt.Value != connectCts)
+        {
+            try
+            {
+                await connectTask.WaitAsync(Timeout, Time, ct).ConfigureAwait(false);
+            }
+            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+            {
+            }
+        }
+
+        if (reconnectTask is not null && _insideAttempt.Value != reconnectCts)
         {
             try
             {
@@ -996,7 +1014,7 @@ sealed class FitzConnection : IAsyncDisposable
             }
         }
 
-        // Read after the loss handler and the reconnect loop ended, because both retire transports.
+        // Read after every connect attempt and the loss handler ended, because all of them retire transports.
         Task transportCleanup;
         lock (_gate)
         {
@@ -1063,13 +1081,14 @@ sealed class FitzConnection : IAsyncDisposable
         _multiplexer.Dispose();
     }
 
-    async Task RunConnectAttemptAsync(TaskCompletionSource attempt, bool isReconnect, CancellationToken ct)
+    async Task RunConnectAttemptAsync(TaskCompletionSource attempt, bool isReconnect, CancellationTokenSource attemptCts)
     {
+        _insideAttempt.Value = attemptCts;
         Exception? failure = null;
 
         try
         {
-            await OpenAndAuthenticateAsync(isReconnect, ct).ConfigureAwait(false);
+            await OpenAndAuthenticateAsync(isReconnect, attemptCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ExceptionPolicy.IsRecoverable(ex))
         {
@@ -1154,6 +1173,9 @@ sealed class FitzConnection : IAsyncDisposable
             ConnectionTelemetry.SetEndpointTags(activity, transport);
             customSpan = _telemetry.StartSpan(isReconnect ? "fitz.reconnect" : "fitz.connect", transport);
 
+            // The client may have been closed while the factory ran.
+            ct.ThrowIfCancellationRequested();
+
             // Before the transport opens, because the broker closes a connection that takes too
             // long to send CONNECT.
             var tokenProvider = _config.TokenProvider;
@@ -1232,14 +1254,18 @@ sealed class FitzConnection : IAsyncDisposable
             _requestGate.Close();
             _multiplexer.SetDisconnected();
 
-            if (failure is AuthenticationException)
+            // Only the broker's answer is final. A TokenProvider can fail with the same type, and may
+            // well succeed on the next attempt.
+            var rejected = authentication.Task.Exception?.InnerException is AuthenticationException;
+
+            if (rejected)
             {
                 _authRejected = true;
             }
 
             PublishSessionEnd();
 
-            if (failure is AuthenticationException)
+            if (rejected)
             {
                 _telemetry.LifecycleEvent("auth_rejected", failure);
             }
@@ -1590,8 +1616,9 @@ sealed class FitzConnection : IAsyncDisposable
         EnsureReconnectLoop(handled);
     }
 
-    async Task ReconnectLoopAsync(CancellationToken ct)
+    async Task ReconnectLoopAsync(CancellationTokenSource loopCts, CancellationToken ct)
     {
+        _insideAttempt.Value = loopCts;
         var reconnect = _config.ResolvedReconnect;
         var backoff = new ExponentialBackoff(reconnect.Backoff ?? DefaultReconnectBackoff, reconnect.MaxBackoff ?? DefaultReconnectMaxBackoff);
         var attempts = 0;
@@ -1668,10 +1695,10 @@ sealed class FitzConnection : IAsyncDisposable
 
 
             _reconnectCts?.Dispose();
-            _reconnectCts = new CancellationTokenSource();
-            var ct = _reconnectCts.Token;
+            var loopCts = _reconnectCts = new CancellationTokenSource();
+            var ct = loopCts.Token;
             // Queued, not started here: the loop runs caller callbacks, which must not run under _gate.
-            _reconnectTask = BackgroundLoop.Run(() => ReconnectLoopAsync(ct));
+            _reconnectTask = BackgroundLoop.Run(() => ReconnectLoopAsync(loopCts, ct));
         }
     }
 
@@ -1801,6 +1828,15 @@ sealed class FitzConnection : IAsyncDisposable
 
     bool IsRequestSessionReady => !_closeRequested && (State == ConnectionState.Authenticated ||
         (_restoreRequestDepth.Value > 0 && State == ConnectionState.Reconnecting));
+
+    // Also true while the session is being restored, when only the restore itself may send requests.
+    internal bool IsSessionOpen(CancellationToken session)
+    {
+        lock (_gate)
+        {
+            return !_closeRequested && _connectionClosedToken == session && !session.IsCancellationRequested;
+        }
+    }
 
     internal bool IsRequestSessionCurrent(CancellationToken session)
     {

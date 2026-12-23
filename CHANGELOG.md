@@ -136,7 +136,12 @@ KV, Stream and Queue
 - A cancelled or timed-out `RegisterWorkerAsync` is withdrawn from the broker, and a call that
   matches no local worker gets `RpcRouteNotRegistered` instead of no reply. (#123)
 - An RPC call whose final frame arrived before the connection closed completes normally instead of
-  throwing `ConnectionException`. (#142)
+  throwing `ConnectionException`. (#142, #167)
+- A `TokenProvider` that throws `AuthenticationException` fails only that connection attempt. It used
+  to close the client for good, as if the broker had rejected the token. (#168)
+- `CloseAsync` waits, for up to `Timeout`, for a `ConnectAsync` attempt that is still running, and
+  `TokenProvider` is not called once the client is closing. A connection callback that closes the
+  client during a reconnect no longer waits for itself. (#170)
 - Closing the client no longer faults a subscription with `AsyncHandlerOverflowException`, and
   `Completion` always completes when a subscription ends. (#146)
 - Stream gap reports are no longer lost when a restarted broker reuses subscription ids. (#154)

@@ -44,7 +44,10 @@ sealed class RpcClient : IRpcClient, IDisposable
         : this(
             connection.RequestAsync,
             connection.SendAsync,
-            connection.RegisterNotificationHandler,
+            // Responses must reach their call before the client sees the connection close behind them.
+            (type, handler) => type == MessageTypes.RpcResponse
+                ? connection.RegisterReceiveHandler(type, handler)
+                : connection.RegisterNotificationHandler(type, handler),
             connection.OnReconnect,
             () => connection.ConnectionClosedToken,
             // Each worker's own limit bounds its handlers, so the shared dispatcher adds none by default.
@@ -500,15 +503,12 @@ sealed class RpcClient : IRpcClient, IDisposable
                 return;
             }
 
-            if (!streamEnd || responseBody.Length > 0)
-            {
-                call.Channel.PostNotification(new RpcResponseFrame(responseBody.AsMemory(), sequence));
-            }
+            var frame = new RpcResponseFrame(responseBody.AsMemory(), sequence);
 
-            if (streamEnd)
-            {
-                CompleteRpcCall(correlationId, call);
-            }
+            if (!streamEnd)
+                call.Channel.PostNotification(frame);
+            else if (EndRpcCall(correlationId, call))
+                FinishRpcCall(call, responseBody.Length > 0 ? frame : null);
         }
         catch (FitzException exception) when (RpcWire.PeekCorrelationId(payload) is { } failedId)
         {
@@ -535,20 +535,38 @@ sealed class RpcClient : IRpcClient, IDisposable
     void EnsureRpcLifecycleHandlerInitializedLocked() =>
         _rpcLifecycleRegistration ??= _registerNotificationHandler!(MessageTypes.RpcLifecycle, HandleRpcLifecycle);
 
-    void CompleteRpcCall(Guid correlationId, RpcCallState call, Exception? exception = null)
+    void CompleteRpcCall(Guid correlationId, RpcCallState call, Exception exception)
+    {
+        if (!EndRpcCall(correlationId, call))
+            return;
+
+        call.Channel.Complete(exception);
+        call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
+    }
+
+    // The last frame and the end of the call are one step for the caller, so a connection that closes
+    // in between cannot turn a complete response into a failure.
+    static void FinishRpcCall(RpcCallState call, RpcResponseFrame? lastFrame)
+    {
+        if (lastFrame is { } frame)
+            call.Channel.PostNotification(frame, isLast: true);
+        else
+            call.Channel.Complete();
+
+        call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
+    }
+
+    // Before the caller can see the end: a caller that has read everything must not cancel the call.
+    bool EndRpcCall(Guid correlationId, RpcCallState call)
     {
         lock (_responseSync)
         {
             if (!_calls.TryGetValue(correlationId, out var registeredCall) || !ReferenceEquals(registeredCall, call))
-            {
-                return;
-            }
+                return false;
 
             call.MarkTerminal();
-            _calls.Remove(correlationId);
+            return _calls.Remove(correlationId);
         }
-        call.Channel.Complete(exception);
-        call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
     }
 
     async Task RequestCancellationAsync(
