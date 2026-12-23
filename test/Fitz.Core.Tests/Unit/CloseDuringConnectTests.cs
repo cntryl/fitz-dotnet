@@ -8,6 +8,57 @@ public sealed class CloseDuringConnectTests
     static readonly TimeSpan Prompt = TimeSpan.FromSeconds(5);
 
     [Fact]
+    public async Task ShouldNotLeaveFailureUnobservedGivenCallerHasLeftWhenAttemptFails()
+    {
+        // Arrange
+        var message = $"provider {Guid.NewGuid()}";
+        var unobserved = 0;
+        EventHandler<UnobservedTaskExceptionEventArgs> count = (_, args) =>
+        {
+            if (args.Exception.ToString().Contains(message, StringComparison.Ordinal))
+                Interlocked.Increment(ref unobserved);
+        };
+        TaskScheduler.UnobservedTaskException += count;
+
+        // Act
+        for (var i = 0; i < 20; i++)
+            await FailAfterCallerLeftAsync(message);
+
+        for (var i = 0; i < 3; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        TaskScheduler.UnobservedTaskException -= count;
+
+        // Assert
+        Assert.Equal(0, unobserved);
+    }
+
+    static async Task FailAfterCallerLeftAsync(string message)
+    {
+        await using var transport = new TestQueuedTransport();
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var client = new FitzClient(new ClientConfig(transport.Url)
+        {
+            TransportFactory = _ => transport,
+            TokenProvider = async ct =>
+            {
+                asked.SetResult();
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                throw new InvalidOperationException(message);
+            },
+            Reconnect = new ReconnectOptions(false),
+        });
+        using var caller = new CancellationTokenSource();
+        var connecting = client.ConnectAsync(caller.Token);
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
+    }
+
+    [Fact]
     public async Task ShouldWaitForAttemptGivenFactoryStillRunningWhenClientIsClosed()
     {
         // Arrange
