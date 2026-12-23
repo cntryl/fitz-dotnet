@@ -1,5 +1,133 @@
 # Changelog
 
+## Unreleased
+
+### Behavior changes
+
+Leases
+
+- Every lease acquisition is its own owner, so callers that share a client exclude each other. A
+  client can no longer take back a lease it failed to release; it waits for the lease to expire.
+  `LeaseInfo.Owner` and `LeaseListItem.OwnerId` now change with every acquisition. (#121)
+- `WithLeaseAsync` releases the lease when the caller cancels during a renewal, which can delay its
+  return by up to five seconds. It cancels the callback at once when the process was suspended for a
+  whole TTL. (#150)
+- A reconnect no longer waits for lease observers to list their inventory, and an observer's
+  `IsReady` becomes false as soon as the connection is lost. The client can be connected while an
+  observer is not ready yet. (#126, #149)
+
+Connection
+
+- A connection that closes before HELLO fails with `ConnectionException` instead of
+  `AuthenticationException`, and the client can connect again. `TokenProvider` is called before the
+  transport opens. (#124)
+- A token rejected during a reconnect ends reconnection and closes the client, as documented. The
+  client used to keep retrying. (#125)
+- Cancelling a request no longer closes the connection it shares. A frame that has started to write
+  still goes out, so the broker may act on it. (#134)
+- Closing a transport takes at most two seconds, even when the peer does not answer or a write has
+  stalled. Sends still queued when a transport is disposed fail at once as not sent. (#136)
+- On Linux, a TCP connection notices a peer that vanishes while a request is in flight, after about
+  `Heartbeat.Interval` plus `Heartbeat.Timeout`. Infinite or very large heartbeat values no longer
+  throw or give the strictest keepalive. (#137)
+- Each `fitz.reconnect` span starts its own trace, and background loops no longer inherit the
+  caller's `Activity` or other `AsyncLocal` values. (#139)
+
+RPC
+
+- A worker handler that runs out of time, or returns without a final frame, fails the call with
+  `RpcTimeout` or `RpcBackendError` instead of leaving the caller waiting. (#122)
+- RPC handlers are limited by each worker's `MaxConcurrency` by default, not by the processor count.
+  Set `AsyncHandlerOptions.MaxConcurrency` to keep a limit per client. (#144)
+- `AsyncHandlerOptions.SubscriptionBufferCapacity` also sizes the response buffer of each RPC
+  call. (#145)
+
+Subscriptions and workers
+
+- Disposing a subscription or an RPC worker registration, or a delivery failure on a subscription,
+  always ends it. A reconnect no longer restores it, and a worker's pattern can be registered again.
+  If the broker refuses an unsubscribe or does not confirm that a worker is gone, the client resets
+  the connection, which also ends its leases and open transactions. (#141)
+- `INoticeClient.UnsubscribeAllAsync` resets the connection when it is canceled or times out after
+  its request was sent, so that open handles are restored instead of going silent. (#143)
+- Each subscription handle holds exactly `SubscriptionBufferCapacity` notifications; a burst could
+  briefly hold about twice that. A slow callback or a small `QueueCapacity` no longer faults
+  subscription handles. (#147)
+
+KV, Stream and Queue
+
+- Canceling or timing out a KV or Stream `BeginAsync` no longer leaves a transaction or session open
+  on the broker: a late success is rolled back. (#120)
+- Messages handed to a `ReserveAsync` call that was canceled or timed out are returned with NACK
+  instead of staying hidden until their lease expires. Each has used one delivery attempt. (#152)
+- Queue TTL and `GetBatchAsync` wait for a ready session before they decide whether the broker
+  supports the feature. (#151)
+- A stream replay continues after a reconnect with a newer snapshot from the last yielded offset. It
+  used to send a cursor that the new broker process does not accept. (#153)
+
+`KvDirectory` and `InMemoryKvClient`
+
+- `KvDirectoryQuery.WithPrefix` matches whole key parts: a prefix of `acme` no longer returns rows of
+  `acme2`. A cursor from an earlier version that stopped on such a row is rejected as
+  `InvalidCursor`. (#127)
+- Directory writes and backfills reject a primary or index key that is too long for a page cursor
+  (2,027 bytes by default; raise `KvDirectoryOptions.MaximumCursorBytes`). (#156)
+- `InMemoryKvClient` fails like the real client: broker errors carry their class and effect, so
+  conflicts are retryable; failures arrive on the returned task; `Completion` faults on overflow and
+  ends on `Reset`; and routes follow the shared grammar. (#164)
+
+Analyzers
+
+- FITZ003, an error by default, reports discarded subscriptions in every domain, and discarded
+  handles when the call ends in `.ConfigureAwait(...)`. Code that drops these handles stops building
+  until it keeps them. To phase it in, set `dotnet_diagnostic.FITZ003.severity = warning`. (#162)
+- Invalid constant addresses passed to `ILeaseClient.SubscribeAsync` (FITZ002) and
+  `INoticeClient.PublishWithAckAsync` (FITZ001) fail the build. The client already rejected them at
+  run time. (#161)
+
+### Additions
+
+- `InMemoryKvClient.DisconnectOpenTransactions()`, `KvTestOperation.GetBatch` and
+  `KvTestOperationRecord.BatchRequests`, to test connection loss and batch reads. (#164)
+- An `RpcWorkerRegistration` constructor that takes a release callback. (#141)
+
+### Fixes
+
+- `WithLeaseAsync` renews a lease that the broker reports as already held before it runs the
+  callback. (#119)
+- Lease observers no longer lose changes that arrive during a LIST, or whose LIST fails, until the
+  next reconciliation. They accept any positive `ReconciliationInterval`. (#149, #150)
+- `ConnectAsync` can recover after a failed manual attempt or a throwing `TransportFactory`, and a
+  late failure no longer closes a newer session. (#130)
+- `ConnectWhenReadyAsync` retries after a HELLO timeout within its own deadline, and an infinite
+  `MaxBackoff` means no cap. (#135)
+- The client connects to brokers that allow messages over 1 MiB. Its own maximum stays 1 MiB. (#138)
+- A cancelled or timed-out `RegisterWorkerAsync` is withdrawn from the broker, and a call that
+  matches no local worker gets `RpcRouteNotRegistered` instead of no reply. (#123)
+- An RPC call whose final frame arrived before the connection closed completes normally instead of
+  throwing `ConnectionException`. (#142)
+- Closing the client no longer faults a subscription with `AsyncHandlerOverflowException`, and
+  `Completion` always completes when a subscription ends. (#146)
+- Stream gap reports are no longer lost when a restarted broker reuses subscription ids. (#154)
+- `KvDirectory.UpsertAsync` and `ReplaceAsync` work with `byte[]` identities, and a backfill no longer
+  commits a page and then fails to return its cursor. (#156)
+- FITZ001 no longer rejects area and realm selectors passed to `IStreamClient.MetadataAsync`; an
+  invalid one is reported as FITZ002. (#161)
+- The FITZ003 code fix no longer rewrites the statement around an expression-bodied lambda, compiles
+  in switch sections and next to nested scopes that use the same name, and handles
+  `_ = await x;`. (#163)
+
+### Performance
+
+- Successful RPC calls no longer throw and catch an exception while decoding the final frame. (#128)
+- A reconnect no longer waits for the lost transport to finish closing, and restores subscriptions
+  and RPC workers in parallel. (#136, #148)
+- Stream replay and follow read one batch ahead while the current one is processed. (#157)
+- `KvDirectory` replaces and upserts delete only index rows whose key is gone, and
+  `GetAsync(client, route, id)` takes one request when the broker supports batch reads. (#155)
+- A partial KV batch read no longer sends all remaining keys again, a schedule selector stops listing
+  once no later schedule can match, and lease observers list 500 leases per page. (#150, #160)
+
 ## 4.7.0
 
 - Emit a span and a duration metric for every KV, stream, lease, RPC, schedule, queue and notice
