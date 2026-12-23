@@ -7,6 +7,9 @@ sealed class MeterRecorder : IFitzMeter
 {
     readonly ConcurrentQueue<Measurement> _measurements = new();
 
+    /// <summary>Runs after a gauge has been recorded.</summary>
+    internal Action<string, double>? OnGauge { get; init; }
+
     internal IReadOnlyList<Measurement> Named(string name) => [.. _measurements.Where(measurement => measurement.Name == name)];
 
     internal IReadOnlyList<string?> Attribute(string name, string attribute) =>
@@ -18,8 +21,11 @@ sealed class MeterRecorder : IFitzMeter
     public void Histogram(string name, double value, IReadOnlyDictionary<string, object?>? attributes = null) =>
         _measurements.Enqueue(new Measurement(name, value, attributes));
 
-    public void Gauge(string name, double value, IReadOnlyDictionary<string, object?>? attributes = null) =>
+    public void Gauge(string name, double value, IReadOnlyDictionary<string, object?>? attributes = null)
+    {
         _measurements.Enqueue(new Measurement(name, value, attributes));
+        OnGauge?.Invoke(name, value);
+    }
 
     internal sealed record Measurement(string Name, double Value, IReadOnlyDictionary<string, object?>? Attributes);
 }
