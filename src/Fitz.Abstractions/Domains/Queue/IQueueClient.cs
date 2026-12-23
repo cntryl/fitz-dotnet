@@ -60,6 +60,12 @@ public interface IQueueClient
     /// do not complete. If any item carries an invalid route the whole response fails;
     /// partial reservations are never returned.
     /// </returns>
+    /// <remarks>
+    /// Cancellation and the request timeout end only your wait: the broker cannot take back a
+    /// RESERVE it has received. The client returns messages that arrive afterwards with NACK, so
+    /// another consumer can reserve them at once. Each returned message has still used one delivery
+    /// attempt. A broker without NACK (capability 2) keeps them hidden until their lease expires.
+    /// </remarks>
     Task<IQueueReservedItem[]> ReserveAsync(
         string route,
         TimeSpan lease,

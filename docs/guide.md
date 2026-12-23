@@ -336,6 +336,12 @@ foreach (var item in items)
 A reserved item not completed within its lease returns to the queue. Call `ExtendAsync` if
 processing legitimately runs long.
 
+Canceling a waiting `ReserveAsync` ends only your wait. The broker still holds that request until
+it has a message or the wait runs out, and it counts against `MaxInFlightRequests` until then.
+The client returns any message that arrives afterwards with NACK, so another consumer can reserve
+it at once. It has still used one delivery attempt. If the broker did not negotiate NACK, the
+message stays hidden until its lease expires.
+
 The queue wire carries no delivery-attempt count, so the client does not expose one. Do not
 build redelivery logic that depends on counting attempts.
 
