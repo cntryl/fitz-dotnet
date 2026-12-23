@@ -164,7 +164,12 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
 
         try
         {
-            response = await session.RequestAsync(MessageTypes.LeaseAcquire, writer.WrittenMemory, acquisition?.Token ?? ct).ConfigureAwait(false);
+            response = await session.RequestHandleAsync(
+                MessageTypes.LeaseAcquire,
+                writer.WrittenMemory,
+                ReleaseLateGrantAsync,
+                acquisition?.Token ?? ct,
+                TimeSpan.FromSeconds(waitSeconds)).ConfigureAwait(false);
         }
         catch (OperationCanceledException exception) when (waitGuard is { IsCancellationRequested: true } && !ct.IsCancellationRequested)
         {
@@ -172,7 +177,20 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
                 $"Queued lease acquisition received no final response within its {waitSeconds}-second wait", exception);
         }
 
+        return ReadGrant(session, route, ownerId, response);
+    }
 
+    // The caller left before the broker granted the lease, so nobody else will release it. Everyone
+    // would wait for it to expire, one abandoned grant after another.
+    async Task ReleaseLateGrantAsync(SessionRequestContext session, ReadOnlyMemory<byte> request, ReadOnlyMemory<byte> response)
+    {
+        var acquire = new BinaryBufferReader(request);
+        var lease = ReadGrant(session, acquire.ReadString(), acquire.ReadString(), response);
+        await lease.DisposeAsync().ConfigureAwait(false);
+    }
+
+    LeaseHandle ReadGrant(SessionRequestContext session, string route, string ownerId, ReadOnlyMemory<byte> response)
+    {
         var reader = LeaseWireHelpers.ReadSuccess(response, "ACQUIRE");
 
         if (reader.RemainingBytes < 9)
