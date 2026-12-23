@@ -108,7 +108,7 @@ public sealed class RpcWorkerTerminalResponseTests
         var pending = Task.CompletedTask;
         await using var worker = await harness.Client.RegisterWorkerAsync(RpcWorkerHarness.Route, (_, writer, _) =>
         {
-            pending = writer.SendAsync("partial"u8.ToArray()).AsTask();
+            pending = writer.SendAsync("partial"u8.ToArray(), ct: CancellationToken.None).AsTask();
             return ValueTask.CompletedTask;
         });
         harness.Deliver(1);

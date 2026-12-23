@@ -287,7 +287,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     )
     {
         ulong? previousNext = null;
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task<(StreamReadPage Page, CancellationToken Session)>? readAhead = null;
 
         try
@@ -347,15 +347,16 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         {
             // The consumer may have stopped, or the session ended, before it needed the page read ahead.
             await lifetime.CancelAsync().ConfigureAwait(false);
-
-            if (readAhead is not null)
-                _ = DiscardAsync(readAhead);
+            _ = DiscardAsync(readAhead ?? Task.CompletedTask, lifetime);
         }
     }
 
-    // Not awaited by the reader, so a transport that is slow to cancel cannot hold it up.
-    static async Task DiscardAsync(Task page)
+    // Not awaited by the reader, so a transport that is slow to cancel cannot hold it up. The
+    // lifetime must outlast the page that uses it.
+    static async Task DiscardAsync(Task page, CancellationTokenSource lifetime)
     {
+        using var ended = lifetime;
+
         try
         {
             await page.ConfigureAwait(false);

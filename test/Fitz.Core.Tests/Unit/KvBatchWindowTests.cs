@@ -40,7 +40,7 @@ public sealed class KvBatchWindowTests
 
         // Assert
         AssertInOrder(results, 1500);
-        Assert.Equal(new[] { 1024, 476 }, broker.RequestedCounts);
+        Assert.Equal([1024, 476], broker.RequestedCounts);
     }
 
     static KvGetBatchRequest[] Keys(int count) =>

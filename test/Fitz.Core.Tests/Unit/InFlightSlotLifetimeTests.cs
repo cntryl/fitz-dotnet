@@ -174,7 +174,7 @@ public sealed class InFlightSlotLifetimeTests
         await using var transport = new HeldSendTransport(messageType) { Turn = HeldSendTransport.Signal() };
         await using var connection = await ConnectAsync(transport, maxInFlight: 1);
         using var cancellation = new CancellationTokenSource();
-        var canceled = messageType == MessageTypes.RpcRequest
+        Task canceled = messageType == MessageTypes.RpcRequest
             ? StartCallAsync(connection, Guid.NewGuid(), cancellation.Token)
             : connection.RequestAsync(messageType, ReadOnlyMemory<byte>.Empty, cancellation.Token).AsTask();
         await transport.Reached.Task.WaitAsync(Limit);
@@ -232,12 +232,12 @@ public sealed class InFlightSlotLifetimeTests
     }
 
     // Completes once the call is written, as the RPC client's own send does.
-    static Task StartCallAsync(FitzConnection connection, Guid call, CancellationToken ct = default) =>
+    static Task<CancellationToken> StartCallAsync(FitzConnection connection, Guid call, CancellationToken ct = default) =>
         connection.SendInSessionAsync(
             MessageTypes.RpcRequest, Payload(writer => writer.WriteBytes(call.ToByteArray(bigEndian: true))),
             correlate: true, ct, onWriteAttempt: static () => { }).AsTask();
 
-    static Task CancelCallAsync(FitzConnection connection, Guid call) =>
+    static Task<CancellationToken> CancelCallAsync(FitzConnection connection, Guid call) =>
         connection.SendInSessionAsync(
             MessageTypes.RpcCancel,
             Payload(writer =>

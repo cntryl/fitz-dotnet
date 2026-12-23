@@ -38,9 +38,9 @@ public sealed class StreamReplaySessionTests
             batches.Add(replay.Current);
 
         // Assert
-        Assert.Equal(new ulong[] { 0, 41, 51 }, batches.Select(batch => batch.FromOffset));
-        Assert.Equal(new ulong[] { 41, 51, 61 }, batches.Select(batch => batch.NextOffset));
-        Assert.Equal(new[] { false, false, true }, batches.Select(batch => batch.CaughtUp));
+        Assert.Equal([0UL, 41UL, 51UL], batches.Select(batch => batch.FromOffset));
+        Assert.Equal([41UL, 51UL, 61UL], batches.Select(batch => batch.NextOffset));
+        Assert.Equal([false, false, true], batches.Select(batch => batch.CaughtUp));
         Assert.Equal(new ReadRequest[] { new(41, null, null), new(51, 68, Watermark) }, Reads(second));
     }
 

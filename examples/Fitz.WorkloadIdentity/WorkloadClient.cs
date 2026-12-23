@@ -21,7 +21,7 @@ static class WorkloadClient
             var client = new FitzClient(config);
             await using var clientLifetime = client.ConfigureAwait(false);
             await client.ConnectAsync(shutdown.Token).ConfigureAwait(false);
-            Console.WriteLine("Connected to Fitz. Press Ctrl+C to close.");
+            await Console.Out.WriteLineAsync("Connected to Fitz. Press Ctrl+C to close.").ConfigureAwait(false);
             await Task.Delay(Timeout.InfiniteTimeSpan, shutdown.Token).ConfigureAwait(false);
             return 0;
         }

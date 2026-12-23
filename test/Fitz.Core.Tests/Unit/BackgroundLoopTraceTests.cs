@@ -52,7 +52,8 @@ public sealed class BackgroundLoopTraceTests
         await using var broker = new ScriptedBroker();
         broker.Replies[MessageTypes.RpcSubscribeWorker] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU32(0); });
         var seen = new TaskCompletionSource<Activity?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var creator = new Activity("creator").Start();
+        using var creator = new Activity("creator");
+        creator.Start();
         await using var client = new FitzClient(new ClientConfig(broker.Url)
         {
             TransportFactory = _ => broker,

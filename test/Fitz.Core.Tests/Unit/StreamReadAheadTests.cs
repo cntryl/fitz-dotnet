@@ -48,8 +48,8 @@ public sealed class StreamReadAheadTests
         }
 
         // Assert
-        Assert.Equal(new[] { 2, 3, 4, 4 }, sentWhileHolding);
-        Assert.Equal(new ulong[] { 11, 21, 31, 41 }, nextOffsets);
+        Assert.Equal([2, 3, 4, 4], sentWhileHolding);
+        Assert.Equal([11UL, 21UL, 31UL, 41UL], nextOffsets);
     }
 
     [Theory]

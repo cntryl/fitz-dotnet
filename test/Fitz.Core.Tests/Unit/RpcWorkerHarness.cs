@@ -19,8 +19,8 @@ sealed class RpcWorkerHarness : IDisposable
     internal RpcWorkerHarness(
         TimeProvider? time = null,
         AsyncHandlerDispatch? dispatch = null,
-        CancellationToken connectionClosed = default,
-        Func<ushort, Task>? beforeSend = null
+        Func<ushort, Task>? beforeSend = null,
+        CancellationToken connectionClosed = default
     )
     {
         Client = new RpcClient(

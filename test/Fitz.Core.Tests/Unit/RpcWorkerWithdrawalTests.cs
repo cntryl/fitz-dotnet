@@ -16,7 +16,7 @@ public sealed class RpcWorkerWithdrawalTests
         using var rpc = broker.CreateClient();
         broker.HoldNext(MessageTypes.RpcSubscribeWorker);
         using var cancellation = new CancellationTokenSource();
-        var registering = RegisterAsync(rpc, cancellation.Token);
+        var registering = rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, Ignore, ct: cancellation.Token);
         await broker.NextAsync(MessageTypes.RpcSubscribeWorker);
 
         // Act
@@ -37,12 +37,12 @@ public sealed class RpcWorkerWithdrawalTests
         broker.HoldNext(MessageTypes.RpcSubscribeWorker);
         var withdrawal = broker.HoldNext(MessageTypes.RpcUnsubscribeWorker);
         using var cancellation = new CancellationTokenSource();
-        var abandoned = RegisterAsync(rpc, cancellation.Token);
+        var abandoned = rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, Ignore, ct: cancellation.Token);
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
 
         // Act
-        var registering = RegisterAsync(rpc);
+        var registering = rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, Ignore);
         withdrawal.SetResult();
         await using var worker = await registering.WaitAsync(RpcWorkerHarness.Patience);
 
@@ -61,8 +61,8 @@ public sealed class RpcWorkerWithdrawalTests
         broker.RejectNext(MessageTypes.RpcSubscribeWorker, FitzErrorCodes.RpcSubscriptionLimit);
 
         // Act
-        await Assert.ThrowsAsync<RpcException>(() => RegisterAsync(rpc));
-        await using var worker = await RegisterAsync(rpc).WaitAsync(RpcWorkerHarness.Patience);
+        await Assert.ThrowsAsync<RpcException>(() => rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, Ignore));
+        await using var worker = await rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, Ignore).WaitAsync(RpcWorkerHarness.Patience);
 
         // Assert
         Assert.Equal(new[] { MessageTypes.RpcSubscribeWorker, MessageTypes.RpcSubscribeWorker }, broker.Sent);
@@ -85,7 +85,7 @@ public sealed class RpcWorkerWithdrawalTests
         using var rpc = new RpcClient(connection);
         await connection.ConnectAsync();
         using var cancellation = new CancellationTokenSource();
-        var registering = RegisterAsync(rpc, cancellation.Token);
+        var registering = rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, Ignore, ct: cancellation.Token);
         await registerSent.Task.WaitAsync(RpcWorkerHarness.Patience);
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => registering);
@@ -119,8 +119,7 @@ public sealed class RpcWorkerWithdrawalTests
         Assert.Equal((byte)0, frames[0].Error?.ErrorEffect);
     }
 
-    static Task<RpcWorkerRegistration> RegisterAsync(RpcClient rpc, CancellationToken ct = default) =>
-        rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, static (_, _, _) => ValueTask.CompletedTask, ct: ct);
+    static ValueTask Ignore(RpcRequest request, IRpcResponseWriter writer, CancellationToken ct) => ValueTask.CompletedTask;
 
     static byte[]? Silence(TaskCompletionSource sent)
     {

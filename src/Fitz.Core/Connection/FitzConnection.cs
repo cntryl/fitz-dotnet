@@ -647,8 +647,8 @@ sealed class FitzConnection : IAsyncDisposable
                 admission.Slot,
                 new RequestDeadline(ResponseTimeout(extraResponseTime), admission.Waited, BrokerHold(messageType, extraResponseTime), caller),
                 correlationId,
-                session,
                 onWriteAttempt,
+                session,
                 ct).ConfigureAwait(false);
 
             return new SessionResponse(response, session);
@@ -750,21 +750,8 @@ sealed class FitzConnection : IAsyncDisposable
         var slot = correlate
             ? (await AcquireRequestSlotAsync(messageType, SlotTimeout(TimeSpan.Zero), ct).ConfigureAwait(false)).Slot
             : default;
-        CancellationToken session;
-        Task send;
-
-        try
-        {
-            (var sendTransport, session) = CaptureTransportSession(expectedSession);
-            var frame = EncodeRequestFrame(messageType, payload.Span, 0, correlate ? NextCorrelationId() : 0UL);
-            RpcSlot? rpc = correlate ? RpcSlot.TakenBy(messageType, payload.Span) : null;
-            send = SendFrameAsync(sendTransport, frame, rpc, slot, onWriteAttempt, session, ct);
-        }
-        catch
-        {
-            slot.Dispose();
-            throw;
-        }
+        var (transport, session, frame, rpc) = PrepareSend(messageType, payload.Span, correlate, expectedSession, slot);
+        var send = SendFrameAsync(transport, frame, rpc, slot, onWriteAttempt, session, ct);
 
         try
         {
@@ -785,6 +772,28 @@ sealed class FitzConnection : IAsyncDisposable
         catch (OperationCanceledException error) when (session.IsCancellationRequested)
         {
             throw new ConnectionException("The owning connection session has ended.", error);
+        }
+    }
+
+    // Gives the slot back if there is nothing to send.
+    (ITransport Transport, CancellationToken Session, byte[] Frame, RpcSlot? Rpc) PrepareSend(
+        ushort messageType,
+        ReadOnlySpan<byte> payload,
+        bool correlate,
+        CancellationToken? expectedSession,
+        RequestGate.Releaser slot
+    )
+    {
+        try
+        {
+            var (transport, session) = CaptureTransportSession(expectedSession);
+            var frame = EncodeRequestFrame(messageType, payload, 0, correlate ? NextCorrelationId() : 0UL);
+            return (transport, session, frame, correlate ? RpcSlot.TakenBy(messageType, payload) : null);
+        }
+        catch
+        {
+            slot.Dispose();
+            throw;
         }
     }
 

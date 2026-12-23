@@ -462,8 +462,8 @@ sealed class Multiplexer : IDisposable
     /// that has started.
     /// </param>
     /// <param name="correlationId">Non-zero identifier the broker echoes on the response.</param>
-    /// <param name="session">The session that owns <paramref name="transport"/>.</param>
     /// <param name="onWriteStarted">Runs when the frame starts to write, on any thread. Must not throw.</param>
+    /// <param name="session">The session that owns <paramref name="transport"/>.</param>
     /// <param name="ct">Cancellation token for the request.</param>
     /// <returns>The response payload.</returns>
     internal Task<byte[]> RequestAsync(
@@ -473,8 +473,8 @@ sealed class Multiplexer : IDisposable
         RequestGate.Releaser slot,
         RequestDeadline deadline,
         ulong correlationId,
-        CancellationToken session,
         Action? onWriteStarted,
+        CancellationToken session,
         CancellationToken ct
     ) =>
         RequestCoreAsync(
@@ -508,7 +508,7 @@ sealed class Multiplexer : IDisposable
 
         // The request ends without waiting for its send, because a caller that gives up must not
         // wait for a stalled write that others still need to finish.
-        _ = SendAsync(request, frameData, send, expectedSession.GetValueOrDefault(), timer?.Token ?? ct);
+        _ = SendAsync(request, frameData, send, expectedSession ?? CancellationToken.None, timer?.Token ?? ct);
         return await request.Response.ConfigureAwait(false);
     }
 
