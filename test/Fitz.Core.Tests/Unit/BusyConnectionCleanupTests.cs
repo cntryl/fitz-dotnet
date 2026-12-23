@@ -11,6 +11,7 @@ public sealed class BusyConnectionCleanupTests
     const string Pattern = "notice://prod/app/first";
     const string Other = "notice://prod/app/other";
     const string Worker = "rpc://prod/app/worker";
+    static readonly byte[] WorkerReply = [0, 0, 0, 0, 0];
     static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(250);
     static readonly TimeSpan Deadline = TimeSpan.FromSeconds(10);
 
@@ -54,8 +55,8 @@ public sealed class BusyConnectionCleanupTests
         var busy = await FillAsync(client, sent, count: 3);
         using var caller = new CancellationTokenSource();
         var abandoned = client.Rpc.RegisterWorkerAsync(Worker, static (_, _, _) => ValueTask.CompletedTask, ct: caller.Token);
-        transport.QueueResponse(MessageTypes.RpcUnsubscribeWorker, [0]);
-        transport.QueueResponse(MessageTypes.RpcSubscribeWorker, [0]);
+        transport.QueueResponse(MessageTypes.RpcUnsubscribeWorker, WorkerReply);
+        transport.QueueResponse(MessageTypes.RpcSubscribeWorker, WorkerReply);
 
         // Act
         await caller.CancelAsync();

@@ -78,6 +78,85 @@ public sealed class RpcWorkerTerminalResponseTests
         Assert.Equal((byte)0, terminal.Error?.ErrorEffect);
     }
 
+    [Theory]
+    [InlineData(FitzErrorCodes.RpcTimeout, FitzErrorCodes.RpcTimeout, 7)]
+    [InlineData(FitzErrorCodes.RpcBackendError, FitzErrorCodes.RpcBackendError, 6)]
+    public async Task ShouldPassOnTimeoutGivenDownstreamCallFailsWhenHandlerThrowsItsError(uint downstream, uint expected, byte errorClass)
+    {
+        // Arrange
+        using var harness = new RpcWorkerHarness();
+        await using var worker = await harness.Client.RegisterWorkerAsync(
+            RpcWorkerHarness.Route, (_, _, _) => throw new RpcException("Downstream call failed", "FAILED", domainCode: downstream));
+
+        // Act
+        harness.Deliver(1);
+        var frames = await harness.FramesUntilCleanupAsync();
+
+        // Assert
+        var terminal = Assert.Single(frames, frame => frame.IsTerminalResponse);
+        Assert.Equal(expected, terminal.Error?.DomainCode);
+        Assert.Equal(errorClass, terminal.Error?.ErrorClass);
+        Assert.Equal((byte)1, terminal.Error?.ErrorEffect);
+    }
+
+    [Fact]
+    public async Task ShouldEndResponseWithTimeoutGivenCallDeadlineWhenHandlerFailsAfterwards()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        using var harness = new RpcWorkerHarness(time);
+        var started = Signal();
+        await using var worker = await harness.Client.RegisterWorkerAsync(RpcWorkerHarness.Route, async (_, _, ct) =>
+        {
+            try
+            {
+                await RunUntilCancelledAsync(started, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw new InvalidOperationException("Could not finish the work");
+            }
+        });
+        harness.Deliver(1, Limit);
+        await started.Task.WaitAsync(RpcWorkerHarness.Patience);
+
+        // Act
+        time.Advance(Limit);
+        var frames = await harness.FramesUntilCleanupAsync();
+
+        // Assert
+        var terminal = Assert.Single(frames, frame => frame.IsTerminalResponse);
+        Assert.Equal(FitzErrorCodes.RpcTimeout, terminal.Error?.DomainCode);
+        Assert.Equal((byte)1, terminal.Error?.ErrorEffect);
+    }
+
+    [Fact]
+    public async Task ShouldEndResponseWithTimeoutGivenDownstreamDeadlineEndsFirstWhenHandlerThrowsCancellation()
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        using var harness = new RpcWorkerHarness(time);
+        var started = Signal();
+        var downstreamEnded = Signal();
+        await using var worker = await harness.Client.RegisterWorkerAsync(RpcWorkerHarness.Route, async (_, _, _) =>
+        {
+            started.TrySetResult();
+            await downstreamEnded.Task;
+            throw new OperationCanceledException();
+        });
+        harness.Deliver(1, Limit);
+        await started.Task.WaitAsync(RpcWorkerHarness.Patience);
+
+        // Act
+        time.Advance(Limit - TimeSpan.FromMilliseconds(1));
+        downstreamEnded.SetResult();
+        var frames = await harness.FramesUntilCleanupAsync();
+
+        // Assert
+        var terminal = Assert.Single(frames, frame => frame.IsTerminalResponse);
+        Assert.Equal(FitzErrorCodes.RpcTimeout, terminal.Error?.DomainCode);
+    }
+
     [Fact]
     public async Task ShouldEndResponseWithErrorGivenHandlerReturnsWhenResponseIsUnfinished()
     {
