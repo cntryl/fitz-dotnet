@@ -432,6 +432,8 @@ await using var worker = await client.Rpc.RegisterWorkerAsync(
 ```
 
 A response is a stream: send as many frames as you like, and mark the last with `isEnd: true`.
+The caller buffers `AsyncHandlerOptions.SubscriptionBufferCapacity` frames per call, 256 by
+default. If it falls further behind, the call fails with `SubscriptionBackpressureException`.
 If the handler finishes without marking one, the SDK ends the call with an error: `RpcTimeout`
 (6007) when the call's budget or `AsyncHandlerOptions.Timeout` ran out, `RpcBackendError` (6006)
 otherwise. A call the broker cancelled needs no final frame.

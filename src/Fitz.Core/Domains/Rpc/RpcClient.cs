@@ -29,6 +29,7 @@ sealed class RpcClient : IRpcClient, IDisposable
     static readonly TimeSpan CancellationConfirmationWindow = TimeSpan.FromSeconds(5);
 
     readonly TimeSpan _responseTimeout;
+    readonly int _responseBufferCapacity;
     readonly TimeProvider _time;
     readonly FitzObservabilityOptions? _observability;
     readonly Lock _responseSync = new();
@@ -53,6 +54,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             timeProvider: connection.Time,
             observability: connection.Observability,
             connection: connection,
+            responseBufferCapacity: connection.SubscriptionBufferCapacity,
             sendOnSession: async (type, payload, session, ct) =>
             {
                 var correlate = RpcWire.UsesRequestCorrelation(type, payload.Span);
@@ -113,7 +115,8 @@ sealed class RpcClient : IRpcClient, IDisposable
         TimeProvider? timeProvider = null,
         RpcSessionSend? sendOnSession = null,
         FitzObservabilityOptions? observability = null,
-        FitzConnection? connection = null
+        FitzConnection? connection = null,
+        int responseBufferCapacity = SubscriptionRegistration<RpcResponseFrame>.DefaultCapacity
     )
     {
         _observability = observability;
@@ -124,6 +127,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         _registerNotificationHandler = registerNotificationHandler;
         _getConnectionClosedToken = getConnectionClosedToken;
         _responseTimeout = connectionTimeout ?? DefaultResponseTimeout;
+        _responseBufferCapacity = responseBufferCapacity;
         _workers = registerNotificationHandler is null
             ? null
             : new RpcWorkerHost(
@@ -258,7 +262,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         var frameTimeout = timeout is null ? _responseTimeout : Timeout.InfiniteTimeSpan;
         var correlationId = Guid.NewGuid();
         var correlationBytes = RpcWire.GuidToNetworkBytes(correlationId);
-        var channel = new SubscriptionChannel<RpcResponseFrame>();
+        var channel = new SubscriptionChannel<RpcResponseFrame>(_responseBufferCapacity);
         var call = new RpcCallState(channel, cancellation);
         Task<CancellationToken>? canceledSend = null;
         var connectionClosedToken = CancellationToken.None;

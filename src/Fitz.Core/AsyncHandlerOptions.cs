@@ -16,8 +16,9 @@ namespace Cntryl.Fitz;
 /// <c>Completion</c> with <c>AsyncHandlerOverflowException</c> and ends its registration.
 /// </param>
 /// <param name="SubscriptionBufferCapacity">
-/// Per-subscription notification buffer depth. Overflow terminates that handle with
-/// <c>SubscriptionBackpressureException</c> without affecting sibling handles.
+/// Notification buffer depth per subscription, and response frame buffer depth per RPC call.
+/// Overflow terminates that handle or call with <c>SubscriptionBackpressureException</c>
+/// without affecting others.
 /// </param>
 /// <remarks>
 /// Dispatch is bounded per domain rather than client-wide: each lazily created domain
