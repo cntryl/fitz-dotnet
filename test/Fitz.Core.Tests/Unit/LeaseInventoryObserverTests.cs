@@ -290,7 +290,7 @@ public sealed class LeaseInventoryObserverTests
         var listCallsBeforeReconnect = broker.Calls.Count(call => call == "LIST");
 
         await leaseClient.SimulateReconnectAsync();
-        await WaitUntilAsync(() => observer.View.ContainsKey("lease://acme/renderers/c"));
+        await WaitUntilAsync(() => observer.IsReady && observer.View.ContainsKey("lease://acme/renderers/c"));
 
         // Assert: RestoreSubscriptionsAsync already re-subscribes the wire-level route, so the
         // observer's own bootstrap must not tear down and re-establish it a second time - exactly
@@ -362,9 +362,9 @@ public sealed class LeaseInventoryObserverTests
         var secondReconnect = leaseClient.SimulateReconnectAsync().AsTask();
         listGate.SetResult();
         await Task.WhenAll(firstReconnect, secondReconnect);
+        await WaitUntilAsync(() => observer.IsReady);
 
         // Assert
-        Assert.True(observer.IsReady);
         Assert.True(observer.View.ContainsKey("lease://acme/renderers/recovered"));
         Assert.False(observer.View.ContainsKey("lease://acme/renderers/stale"));
     }

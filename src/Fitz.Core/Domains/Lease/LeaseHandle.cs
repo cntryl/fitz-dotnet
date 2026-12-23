@@ -18,6 +18,7 @@ sealed class LeaseHandle : ILease
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly SessionLatch _session;
     readonly HandleContext _context;
+    readonly string _ownerId;
     bool _disposed;
     readonly SemaphoreSlim _operationGate = new(1, 1);
     readonly CancellationTokenSource _closing = new();
@@ -30,11 +31,15 @@ sealed class LeaseHandle : ILease
         string route,
         ulong token,
         Func<Action, IDisposable>? registerOnDisconnect = null,
-        HandleContext? context = null
+        HandleContext? context = null,
+        string ownerId = "",
+        bool termIsUnknown = false
     )
     {
         _request = request;
         _context = context ?? HandleContext.Default;
+        _ownerId = ownerId;
+        TermIsUnknown = termIsUnknown;
         _closingToken = _closing.Token;
         Route = route;
         FencingToken = token;
@@ -46,6 +51,12 @@ sealed class LeaseHandle : ILease
 
     /// <inheritdoc />
     public ulong FencingToken { get; private set; }
+
+    /// <summary>
+    /// Whether the broker answered the acquisition with a lease it already held, whose remaining
+    /// term it neither extends nor reports.
+    /// </summary>
+    internal bool TermIsUnknown { get; }
 
     internal Task ConnectionLost => _connectionLost.Task;
 
@@ -156,7 +167,7 @@ sealed class LeaseHandle : ILease
         ThrowIfClosed();
         using var writer = new BinaryBufferWriter();
         writer.WriteString(Route);
-        writer.WriteString(string.Empty);
+        writer.WriteString(_ownerId);
         writer.WriteU64(FencingToken);
         var response = await _request(MessageTypes.LeaseRelease, writer.WrittenMemory, ct).ConfigureAwait(false);
         var reader = LeaseWireHelpers.ReadSuccess(response, "RELEASE");
@@ -176,7 +187,7 @@ sealed class LeaseHandle : ILease
 
         using var writer = new BinaryBufferWriter();
         writer.WriteString(Route);
-        writer.WriteString(string.Empty);
+        writer.WriteString(_ownerId);
         writer.WriteU64(FencingToken);
         writer.WriteU64(ttlSecs);
         var response = await _request(messageType, writer.WrittenMemory, ct).ConfigureAwait(false);

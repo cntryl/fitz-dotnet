@@ -37,8 +37,9 @@ static class LeaseScope
         var schedule = LeaseRenewalSchedule.For(ttl);
 
         // Fitz starts the term at the broker before the acknowledgement reaches this process.
-        // If the first renewal is already due, confirm ownership before exposing the authority.
-        if (time.GetElapsedTime(requestedAt) >= schedule.Interval)
+        // If the first renewal is already due, or the broker did not start a term at all because the
+        // lease was already held, confirm ownership before exposing the authority.
+        if (lease.TermIsUnknown || time.GetElapsedTime(requestedAt) >= schedule.Interval)
         {
             requestedAt = await ConfirmGrantAsync(lease, ttl, schedule, requestedAt, time, ct).ConfigureAwait(false);
         }
@@ -63,12 +64,12 @@ static class LeaseScope
 
             try
             {
-                await RenewAsync(lease, ttl, schedule.Budget, time, ct).ConfigureAwait(false);
-                return attempt;
+                await RenewAsync(lease, ttl, schedule.Budget, time).ConfigureAwait(false);
             }
             catch (RequestQueueFullException) when (schedule.CanRetry(time.GetElapsedTime(grantRequestedAt)))
             {
                 await Task.Delay(schedule.Interval, time, ct).ConfigureAwait(false);
+                continue;
             }
             catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
@@ -76,6 +77,10 @@ static class LeaseScope
                 ct.ThrowIfCancellationRequested();
                 throw LeaseLost(error);
             }
+
+            // Confirmed, so leaving now still releases the lease.
+            ct.ThrowIfCancellationRequested();
+            return attempt;
         }
     }
 
@@ -173,12 +178,19 @@ static class LeaseScope
             if (ct.IsCancellationRequested || stop.IsCancellationRequested || lease.ConnectionLost.IsCompleted)
                 return default;
 
+            // A suspended process wakes up here. Another owner may hold the lease by now, so stop the
+            // callback first instead of asking the broker.
+            if (time.GetElapsedTime(lastRenewal) >= ttl)
+            {
+                var elapsed = new LeaseException("The lease term ended before the lease was renewed", "LEASE_TERM_ELAPSED");
+                return await LoseAsync(lease, lifecycle, elapsed).ConfigureAwait(false);
+            }
 
             lastAttempt = time.GetTimestamp();
 
             try
             {
-                await RenewAsync(lease, ttl, schedule.Budget, time, lifecycle.Token).ConfigureAwait(false);
+                await RenewAsync(lease, ttl, schedule.Budget, time).ConfigureAwait(false);
                 lastRenewal = lastAttempt;
             }
             catch (Exception error) when (IsDefiniteRenewalRejection(error) &&
@@ -197,11 +209,12 @@ static class LeaseScope
         return default;
     }
 
-    static async Task RenewAsync(LeaseHandle lease, TimeSpan ttl, TimeSpan budget, TimeProvider time, CancellationToken ct)
+    // Only the budget ends a renewal early. Abandoning one because the caller cancelled would leave
+    // ownership in doubt, and a lease in doubt is not released.
+    static async Task RenewAsync(LeaseHandle lease, TimeSpan ttl, TimeSpan budget, TimeProvider time)
     {
         using var deadline = new CancellationTokenSource(budget, time);
-        using var renewal = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
-        await lease.ExtendAsync(ttl, renewal.Token).ConfigureAwait(false);
+        await lease.ExtendAsync(ttl, deadline.Token).ConfigureAwait(false);
 
         if (lease.FencingTokenChanged.IsCompleted)
             throw new LeaseException("Lease renewal changed the callback's fencing authority token", "FENCING_TOKEN_CHANGED");

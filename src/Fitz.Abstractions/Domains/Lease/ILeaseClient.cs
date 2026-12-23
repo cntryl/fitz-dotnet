@@ -7,6 +7,11 @@ namespace Cntryl.Fitz;
 /// Prefer the <c>WithLeaseAsync</c> overloads: they own acquisition, renewal, callback
 /// cancellation, and release, and they cancel the callback token the moment ownership is
 /// lost. <see cref="AcquireAsync"/> returns a low-level handle whose lifecycle you manage.
+/// <para>
+/// Every acquisition is its own owner, so callers sharing one client exclude each other exactly as
+/// separate clients do. It also means a client cannot take back a lease it failed to release, or
+/// one whose handle it dropped: that lease stays held until its TTL expires.
+/// </para>
 /// </remarks>
 public interface ILeaseClient
 {
@@ -24,6 +29,12 @@ public interface ILeaseClient
     /// locally; if the broker grants it afterwards, the lease is held until its TTL expires.
     /// </param>
     /// <returns>A handle holding the lease.</returns>
+    /// <remarks>
+    /// The lease normally has the full <paramref name="ttl"/> ahead of it. If the broker answers that
+    /// this acquisition already holds the lease, it does not extend it, and less may be left. The
+    /// handle is returned as is, without a renewal; call <see cref="ILease.ExtendAsync"/> before
+    /// relying on the term. The <c>WithLeaseAsync</c> overloads do that before running the callback.
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="wait"/> exceeds 30 seconds.</exception>
     Task<ILease> AcquireAsync(string route, TimeSpan ttl, TimeSpan wait = default, CancellationToken ct = default);
 

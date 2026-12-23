@@ -502,6 +502,19 @@ The callback token is cancelled the moment the client observes a disconnect or a
 of lease ownership — honour it promptly. `authority.FencingToken` is the monotonic token from
 the successful acquire; pass it to any downstream system that needs to reject a stale holder.
 
+If the process was suspended for a whole TTL, the callback is cancelled as soon as it resumes,
+without asking the broker. Cancelling your own token cancels the callback at once, then releases
+the lease. If a renewal is in flight, `WithLeaseAsync` first waits for its answer, for at most five
+seconds, because only a lease that is known to be held is released.
+
+Each acquisition is its own owner. Two callers that share one client therefore exclude each other
+just as two processes do: the second fails with `FitzErrorCodes.LeaseHeld`, or takes its own place
+in the broker's queue if it waits. The cost is that a client cannot take back a lease it failed to
+release. After a failed release, an `ILease` that was dropped without one, or a cancelled wait that
+the broker granted anyway, the same client waits for the old lease to expire, like any other
+client. The owner values that `QueryAsync` and `ListAsync` report name one acquisition, not a client
+or a process.
+
 Lease acquire, renew, and release take priority over other operations waiting on the same
 connection. The SDK reserves one active slot and one waiting slot when the respective limit
 is greater than one. A single-slot configuration can prioritize queued lease operations when
