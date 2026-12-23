@@ -1165,6 +1165,9 @@ sealed class FitzConnection : IAsyncDisposable
         else
         {
             attempt.SetException(failure);
+
+            // Reading it marks it as observed: every caller may have stopped waiting for this attempt.
+            _ = attempt.Task.Exception;
         }
     }
 
