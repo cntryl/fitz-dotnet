@@ -8,8 +8,8 @@
   <ItemGroup>
     <!-- The .NET 11.0.100 SDK ships Roslyn 5.12. -->
     <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.13.0" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.13.0" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.13.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.12.0" />
     <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="11.0.101" />
     <PackageVersion Include="Cntryl.LexKey" Version="0.1.2" />
     <PackageVersion Include="Cntryl.Conventions.Analyzers" Version="1.0.6" />
