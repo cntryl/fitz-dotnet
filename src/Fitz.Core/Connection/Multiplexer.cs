@@ -398,6 +398,7 @@ sealed class Multiplexer : IDisposable
         NotificationSession session;
         Action<ReadOnlyMemory<byte>, NotificationSession>[]? handlers;
         bool onReceive;
+        NotificationRestore? restore;
         lock (_gate)
         {
             if (_notificationSession is not { } current || current.ReceiveLoop != ct || !current.IsCurrent)
@@ -408,9 +409,11 @@ sealed class Multiplexer : IDisposable
 
             session = current;
             onReceive = _receiveTypes.Contains(messageType);
+            restore = _notificationRestore;
 
-            if (!onReceive && TryEnqueueUnsafe(messageType, handlers, payload, traceContext, session, out var dropReason))
-                return dropReason;
+            // Record an overflow before a concurrent commit can publish the buffered prefix.
+            if (!onReceive && restore is { IsFull: true })
+                return restore.Overflow();
         }
 
         if (onReceive)
@@ -419,6 +422,22 @@ sealed class Multiplexer : IDisposable
                 Deliver(handler, messageType, payload, session, traceContext);
 
             return null;
+        }
+
+        // The receive loop owns the frame until this method returns. Copy it without
+        // making request admission and correlated responses wait for the payload.
+        var owned = payload.IsEmpty ? [] : payload.ToArray();
+        lock (_gate)
+        {
+            if (!session.IsCurrent)
+                return "session_ended";
+
+            // A failed restore must not publish a frame that was being copied when it ended.
+            if (restore is not null && restore != _notificationRestore && !restore.Completion.Task.Result)
+                return "restore_failed";
+
+            if (TryEnqueueUnsafe(messageType, handlers, owned, traceContext, session, out var dropReason))
+                return dropReason;
         }
 
         _onDispatchError(new SubscriptionBackpressureException(
@@ -430,7 +449,7 @@ sealed class Multiplexer : IDisposable
     bool TryEnqueueUnsafe(
         ushort messageType,
         Action<ReadOnlyMemory<byte>, NotificationSession>[] handlers,
-        ReadOnlyMemory<byte> payload,
+        byte[] payload,
         ActivityContext traceContext,
         NotificationSession session,
         out string? dropReason
@@ -439,17 +458,11 @@ sealed class Multiplexer : IDisposable
         dropReason = null;
         var restore = _notificationRestore;
 
-        if (restore?.Failure is not null)
-        {
-            dropReason = "restore_overflow";
-            return true;
-        }
-
         // Stage restore notifications in the same FIFO that delivers ordinary frames. The
         // pump waits for the attempt's outcome, so a failed restore publishes no prefix.
-        if (restore is null || restore.Count < NotificationQueueCapacity)
+        if (restore is null || !restore.IsFull)
         {
-            var dispatch = new NotificationDispatch(messageType, handlers, payload.IsEmpty ? [] : payload.ToArray(), session, restore, traceContext);
+            var dispatch = new NotificationDispatch(messageType, handlers, payload, session, restore, traceContext);
 
             if (_notificationQueue.Writer.TryWrite(dispatch))
             {
@@ -463,8 +476,7 @@ sealed class Multiplexer : IDisposable
         if (restore is null)
             return false;
 
-        restore.Failure = new SubscriptionBackpressureException("The reconnect notification buffer is full.");
-        dropReason = "restore_overflow";
+        dropReason = restore.Overflow();
         return true;
     }
 
@@ -1069,7 +1081,14 @@ sealed class Multiplexer : IDisposable
     {
         internal TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Count { get; set; }
-        internal SubscriptionBackpressureException? Failure { get; set; }
+        internal SubscriptionBackpressureException? Failure { get; private set; }
+        internal bool IsFull => Failure is not null || Count >= NotificationQueueCapacity;
+
+        internal string Overflow()
+        {
+            Failure ??= new SubscriptionBackpressureException("The reconnect notification buffer is full.");
+            return "restore_overflow";
+        }
     }
 
     sealed class NotificationRegistration(Multiplexer owner, ushort messageType, long handlerId) : IDisposable

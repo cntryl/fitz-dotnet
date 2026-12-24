@@ -10,6 +10,8 @@ namespace Cntryl.Fitz;
 /// </summary>
 public sealed class TcpTransport : ITransport, ITrackedTransport
 {
+    internal const int PrefixSize = 4;
+
     // Linux socket option numbers; SocketOptionName has no member for the user timeout.
     const int IpProtocolTcp = 6;
     const int TcpUserTimeout = 18;
@@ -19,10 +21,9 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
     readonly int _maxFrameSize;
     readonly HeartbeatOptions _heartbeat;
     readonly TimeProvider _time;
-    readonly byte[] _receiveHeaderBuffer = new byte[4];
-    readonly TransportSendLock _sendLock = new();
+    readonly TcpSendQueue _sends;
     TcpClient? _client;
-    NetworkStream? _stream;
+    TcpFrameReader? _reader;
     bool _disposed;
 
     /// <summary>Creates a TCP transport.</summary>
@@ -68,7 +69,11 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
         _maxFrameSize = maxFrameSize;
         _heartbeat = heartbeat ?? new HeartbeatOptions();
         _time = timeProvider;
+        _sends = new TcpSendQueue(WriteQueuedAsync);
     }
+
+    internal TcpTransport(Stream stream, Uri url, TimeSpan timeout, int maxFrameSize)
+        : this(url, timeout, maxFrameSize) => _reader = new TcpFrameReader(stream, maxFrameSize);
 
     /// <inheritdoc />
     public string TransportName => nameof(TcpTransport);
@@ -95,10 +100,10 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
             await pending.ConnectAsync(_uri.Host, _uri.Port, deadline.Token).ConfigureAwait(false);
             ConfigureKeepAlive(pending.Client, _heartbeat);
 
-            var stream = pending.GetStream();
+            var reader = new TcpFrameReader(pending.GetStream(), _maxFrameSize);
             var previousClient = Interlocked.Exchange(ref _client, pending);
             pending = null;
-            var previousStream = Interlocked.Exchange(ref _stream, stream);
+            var previousStream = Interlocked.Exchange(ref _reader, reader)?.Stream;
 
             if (previousStream is not null)
             {
@@ -146,49 +151,112 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
         }
 
 
-        await _sendLock.EnterAsync(session, admission).ConfigureAwait(false);
-        byte[]? frame = null;
+        if (_sends.Enter(data, observer, session, admission) is { } queued)
+        {
+            await queued.ConfigureAwait(false);
+            return;
+        }
+
+        byte[]? buffer = null;
+        var wireLength = 0;
 
         try
         {
             admission.ThrowIfCancellationRequested();
             session.ThrowIfCancellationRequested();
-            var stream = EnsureStream(beforeSend: true);
-            frame = ArrayPool<byte>.Shared.Rent(checked(frameLength + 4));
-            BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)frameLength);
-            data.Span.CopyTo(frame.AsSpan(4, frameLength));
+            var stream = EnsureReader(beforeSend: true).Stream;
+            wireLength = checked(PrefixSize + frameLength);
+            buffer = ArrayPool<byte>.Shared.Rent(wireLength);
+            CopyFrame(data.Span, buffer);
 
             using var deadline = new TransportDeadline(_timeout, _time, session);
-
-            // The sender may have given up since it was granted the lock. Nothing is written yet,
-            // so that must not cost the connection every other caller shares.
             admission.ThrowIfCancellationRequested();
             session.ThrowIfCancellationRequested();
             observer?.WriteStarted();
-
-            try
-            {
-                await stream.WriteAsync(frame.AsMemory(0, frameLength + 4), deadline.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException exception) when (session.IsCancellationRequested)
-            {
-                AbortFrameWrite();
-                throw new TransportSendCanceledException(exception, session);
-            }
-            catch (OperationCanceledException exception)
-            {
-                AbortFrameWrite();
-                throw new TimeoutException($"TCP send exceeded {_timeout}.", exception);
-            }
+            await WriteAsync(stream, buffer.AsMemory(0, wireLength), session, deadline.Token).ConfigureAwait(false);
         }
         finally
         {
-            if (frame is not null)
+            if (buffer is not null)
+                ReturnCleared(buffer, wireLength);
+
+            _sends.Exit();
+        }
+    }
+
+    async Task WriteQueuedAsync(List<TcpSendQueue.QueuedSend> sends)
+    {
+        var stream = EnsureReader(beforeSend: true).Stream;
+        var session = sends[0].Session;
+        var capacity = 0;
+
+        foreach (var send in sends)
+            capacity = checked(capacity + send.WireLength);
+
+        var buffer = ArrayPool<byte>.Shared.Rent(capacity);
+        var length = 0;
+
+        try
+        {
+            using var deadline = new TransportDeadline(_timeout, _time, session);
+
+            foreach (var send in sends)
             {
-                ReturnCleared(frame, frameLength + 4);
+                if (send.TryCopy(buffer.AsSpan(length)))
+                    length += send.WireLength;
             }
 
-            _sendLock.Exit();
+            // Admit each frame immediately before writing. If it was withdrawn after
+            // copying, close the gap without changing the order of the later frames.
+            var offset = 0;
+            var written = 0;
+
+            foreach (var send in sends)
+            {
+                if (!send.Prepared)
+                    continue;
+
+                if (send.TryStart())
+                {
+                    if (offset != written)
+                        buffer.AsSpan(offset, send.WireLength).CopyTo(buffer.AsSpan(written));
+
+                    written += send.WireLength;
+                }
+
+                offset += send.WireLength;
+            }
+
+            if (written > 0)
+                await WriteAsync(stream, buffer.AsMemory(0, written), session, deadline.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReturnCleared(buffer, length);
+        }
+    }
+
+    internal static void CopyFrame(ReadOnlySpan<byte> data, Span<byte> destination)
+    {
+        BinaryPrimitives.WriteUInt32BigEndian(destination, (uint)data.Length);
+        data.CopyTo(destination[PrefixSize..]);
+    }
+
+    async Task WriteAsync(Stream stream, ReadOnlyMemory<byte> frames, CancellationToken session, CancellationToken deadline)
+    {
+        try
+        {
+            await stream.WriteAsync(frames, deadline).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception) when (session.IsCancellationRequested)
+        {
+            AbortFrameWrite();
+            throw new TransportSendCanceledException(exception, session);
+        }
+        catch (OperationCanceledException exception)
+        {
+            AbortFrameWrite();
+            throw new TimeoutException($"TCP send exceeded {_timeout}.", exception);
         }
     }
 
@@ -196,7 +264,7 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
     {
         // A canceled write may already have sent a prefix and part of its frame.
         // Reusing that byte stream would append the next frame to the partial body.
-        var stream = Interlocked.Exchange(ref _stream, null);
+        var stream = Interlocked.Exchange(ref _reader, null)?.Stream;
         var client = Interlocked.Exchange(ref _client, null);
 
         try
@@ -210,64 +278,8 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
     }
 
     /// <inheritdoc />
-    public async ValueTask<PooledFrame> ReceiveAsync(CancellationToken ct = default)
-    {
-        var stream = EnsureStream();
-
-        var headerRead = await ReadExactOrClosedAsync(stream, _receiveHeaderBuffer.AsMemory(), ct).ConfigureAwait(false);
-
-        if (headerRead == 0)
-        {
-            return PooledFrame.Closed;
-        }
-
-
-        var encodedFrameLength = BinaryPrimitives.ReadUInt32BigEndian(_receiveHeaderBuffer);
-
-        if (encodedFrameLength > int.MaxValue)
-        {
-            throw new ProtocolException($"TCP frame length {encodedFrameLength} cannot be represented by this client.");
-        }
-
-
-        var frameLength = (int)encodedFrameLength;
-
-        if (frameLength == 0)
-        {
-            return PooledFrame.Empty;
-        }
-
-
-        if (frameLength > _maxFrameSize)
-        {
-            throw new ProtocolException($"TCP frame length {frameLength} exceeds max frame size {_maxFrameSize}.");
-        }
-
-        var payload = ArrayPool<byte>.Shared.Rent(frameLength);
-        var ownsPayload = true;
-
-        try
-        {
-            var payloadRead = await ReadExactOrClosedAsync(stream, payload.AsMemory(0, frameLength), ct).ConfigureAwait(false);
-
-            if (payloadRead == 0)
-            {
-                return PooledFrame.Closed;
-            }
-
-
-            var frame = PooledFrame.FromRentedBuffer(payload, frameLength);
-            ownsPayload = false;
-            return frame;
-        }
-        finally
-        {
-            if (ownsPayload)
-            {
-                ReturnCleared(payload, frameLength);
-            }
-        }
-    }
+    public async ValueTask<PooledFrame> ReceiveAsync(CancellationToken ct = default) =>
+        await EnsureReader().ReadAsync(ct).ConfigureAwait(false);
 
     /// <summary>
     /// Returns a rented buffer after zeroing only the bytes that were written, so the cost tracks
@@ -287,7 +299,7 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
 
         try
         {
-            await _sendLock.EnterForCloseAsync(deadline.Token).ConfigureAwait(false);
+            await _sends.EnterForCloseAsync(deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -298,7 +310,7 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
 
         try
         {
-            var stream = Interlocked.Exchange(ref _stream, null);
+            var stream = Interlocked.Exchange(ref _reader, null)?.Stream;
             var client = Interlocked.Exchange(ref _client, null);
 
             if (stream is not null)
@@ -310,7 +322,7 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
         }
         finally
         {
-            _sendLock.Exit();
+            _sends.Exit();
         }
     }
 
@@ -323,50 +335,23 @@ public sealed class TcpTransport : ITransport, ITrackedTransport
             return;
         }
 
-        await _sendLock.FailQueuedAsync().ConfigureAwait(false);
+        _sends.FailQueued();
         await CloseAsync().ConfigureAwait(false);
-        await _sendLock.DisposeAsync().ConfigureAwait(false);
     }
 
-    static async Task<int> ReadExactOrClosedAsync(NetworkStream stream, Memory<byte> buffer, CancellationToken ct)
+    TcpFrameReader EnsureReader(bool beforeSend = false)
     {
-        var totalRead = 0;
-
-        while (totalRead < buffer.Length)
-        {
-            var bytesRead = await stream.ReadAsync(buffer[totalRead..], ct).ConfigureAwait(false);
-
-            if (bytesRead == 0)
-            {
-                if (totalRead > 0)
-                {
-                    throw new EndOfStreamException("Connection closed in the middle of a frame.");
-                }
-
-                return 0;
-            }
-
-
-            totalRead += bytesRead;
-        }
-
-
-        return totalRead;
-    }
-
-    NetworkStream EnsureStream(bool beforeSend = false)
-    {
-        var stream = Volatile.Read(ref _stream);
         var client = Volatile.Read(ref _client);
+        var reader = Volatile.Read(ref _reader);
 
-        if (stream is null || client is null || !client.Connected)
+        if (reader is null || client is { Connected: false })
         {
             const string message = "Transport is not connected.";
             throw beforeSend ? ConnectionException.BeforeSend(message) : new ConnectionException(message);
         }
 
 
-        return stream;
+        return reader;
     }
 
     internal static void ConfigureKeepAlive(Socket socket, HeartbeatOptions heartbeat)

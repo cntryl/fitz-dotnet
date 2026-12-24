@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- TCP reads can supply several frames at once. When a write finishes, the transport combines
+  waiting frames from the same session into one write of up to 64 KiB. (#129)
+- KV reads and queue reservations reuse private response buffers for single values and large
+  items. A small item from a multi-item response keeps only its own bytes. (#158)
+- Uncontended transaction operations can enter the semaphore without linking cancellation
+  tokens. (#159)
+- RPC workers calculate pattern specificity once at registration. Worker selection and trace
+  templates match route segments without allocating strings. Queued notifications copy their
+  payload outside the lock shared with requests. (#160)
+
 ## 4.7.1
 
 ### Breaking changes

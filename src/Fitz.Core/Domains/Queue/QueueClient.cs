@@ -322,7 +322,15 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
             throw new QueueException("RESERVE response item count exceeds the remaining payload", "RESERVE_INVALID_RESPONSE");
         }
 
+        if (count == 0 && reader.IsEof)
+        {
+            session.EnsureValid();
+            return [];
+        }
+
         var items = new IQueueReservedItem[count];
+        var request = session.BoundRequest;
+        var registerOnDisconnect = session.RegisterOnDisconnect;
 
         for (var i = 0; i < count; i++)
         {
@@ -336,15 +344,15 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
             var itemId = reader.ReadU64();
             var itemToken = reader.ReadU64();
             var bodyLength = reader.ReadU32();
-            var body = reader.ReadBytes(bodyLength);
+            var body = _connection is not null ? reader.ReadPageItem(bodyLength, count) : reader.ReadBytes(bodyLength);
 
             items[i] = new QueueReservedItem(
                 itemRoute,
                 body,
                 itemId,
                 itemToken,
-                session.BoundRequest,
-                session.RegisterOnDisconnect,
+                request,
+                registerOnDisconnect,
                 _handleContext);
         }
 

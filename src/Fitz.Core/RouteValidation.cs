@@ -32,54 +32,48 @@ static class RouteValidation
             return false;
         }
 
-        var routeSegments = RouteGrammar.Segments(route);
-        var patternSegments = RouteGrammar.Segments(pattern);
+        var path = route.AsSpan(routeMarker + 3);
+        var template = pattern.AsSpan(patternMarker + 3);
+        var segments = path.Split('/');
+        var expected = template.Split('/');
+        var hasPattern = expected.MoveNext();
+        var wildcard = expected;
+        var retryFrom = segments;
+        var canRetry = false;
 
-        if (routeSegments.Length == 0 || patternSegments.Length == 0)
+        while (segments.MoveNext())
         {
-            return false;
-        }
+            var actual = path[segments.Current];
 
-
-        var routeIndex = 0;
-        var patternIndex = 0;
-        var lastDoubleWildcard = -1;
-        var lastDoubleMatch = 0;
-
-        while (routeIndex < routeSegments.Length)
-        {
-            var segment = patternIndex < patternSegments.Length ? patternSegments[patternIndex] : null;
-
-            if (segment == "*" || string.Equals(segment, routeSegments[routeIndex], StringComparison.Ordinal))
+            while (hasPattern && template[expected.Current] is "**" && actual is not "**")
             {
-                routeIndex++;
-                patternIndex++;
+                // Try matching zero segments first. On a mismatch, let the last **
+                // absorb one more segment and retry the suffix.
+                wildcard = expected;
+                retryFrom = segments;
+                canRetry = true;
+                hasPattern = expected.MoveNext();
+            }
+
+            if (hasPattern && (template[expected.Current] is "*" || template[expected.Current].SequenceEqual(actual)))
+            {
+                hasPattern = expected.MoveNext();
                 continue;
             }
 
-            if (segment == "**")
-            {
-                lastDoubleWildcard = patternIndex++;
-                lastDoubleMatch = routeIndex;
-                continue;
-            }
-
-            if (lastDoubleWildcard < 0)
-            {
+            if (!canRetry)
                 return false;
-            }
 
-            routeIndex = ++lastDoubleMatch;
-            patternIndex = lastDoubleWildcard + 1;
+            segments = retryFrom;
+            retryFrom.MoveNext();
+            expected = wildcard;
+            hasPattern = expected.MoveNext();
         }
 
+        while (hasPattern && template[expected.Current] is "**")
+            hasPattern = expected.MoveNext();
 
-        while (patternIndex < patternSegments.Length && patternSegments[patternIndex] == "**")
-        {
-            patternIndex++;
-        }
-
-        return patternIndex == patternSegments.Length;
+        return !hasPattern;
     }
 
     internal static bool TryValidateConcreteRoute(string route, string scheme, out RouteValidationFailure failure) => RouteGrammar.TryValidateConcreteRoute(route, scheme, out failure);

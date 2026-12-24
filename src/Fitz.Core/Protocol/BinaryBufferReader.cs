@@ -111,6 +111,11 @@ sealed class BinaryBufferReader
     /// <returns>A view over the underlying buffer.</returns>
     public ReadOnlyMemory<byte> ReadMemory(uint length) => ReadMemory(ReadLength(length));
 
+    // Only use this for a private response. A single item owns its page. On a shared
+    // page only a value covering at least half the page may keep the whole array alive.
+    internal ReadOnlyMemory<byte> ReadPageItem(uint length, uint count) =>
+        count == 1 || length * 2L >= _data.Length ? ReadMemory(length) : ReadBytes(length);
+
     /// <summary>Reads bytes as a span without copying.</summary>
     /// <param name="length">Number of bytes to read.</param>
     /// <returns>A span over the underlying buffer.</returns>

@@ -19,6 +19,7 @@ sealed class KvTransaction : IKvTransaction
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
     readonly Func<bool> _supportsExclusiveScan;
+    readonly bool _ownsResponses;
     readonly HandleContext _context;
     readonly string _route;
     readonly ulong _txId;
@@ -36,7 +37,8 @@ sealed class KvTransaction : IKvTransaction
         Func<Action, IDisposable>? registerOnDisconnect = null,
         Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? retryRequest = null,
         Func<bool>? supportsExclusiveScan = null,
-        HandleContext? context = null
+        HandleContext? context = null,
+        bool ownsResponses = false
     )
     {
         _request = request;
@@ -45,6 +47,7 @@ sealed class KvTransaction : IKvTransaction
         _route = route;
         _txId = txId;
         _retryRequest = retryRequest;
+        _ownsResponses = ownsResponses;
         _supportsExclusiveScan = supportsExclusiveScan ?? (() => true);
         _session = new SessionLatch(registerOnDisconnect);
     }
@@ -116,7 +119,9 @@ sealed class KvTransaction : IKvTransaction
         }
 
 
-        var value = reader.ReadBytes(valueLength);
+        // A connection hands us a private copy of the payload. A request delegate can
+        // reuse its buffer, so its results still need a copy.
+        var value = _ownsResponses ? reader.ReadMemory(valueLength) : reader.ReadBytes(valueLength);
 
         if (!reader.IsEof)
         {

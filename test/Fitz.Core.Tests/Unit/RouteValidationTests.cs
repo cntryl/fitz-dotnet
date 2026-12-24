@@ -69,6 +69,13 @@ public sealed class RouteValidationTests
     [InlineData("rpc://acme/orders/v1/create", "rpc://*/orders/**", true)]
     [InlineData("rpc://acme/orders/create", "rpc://acme/**/**", true)]
     [InlineData("rpc://acme/create", "rpc://acme/**/orders", false)]
+    [InlineData("rpc://acme/orders/create", "rpc://**/orders/**/create", true)]
+    [InlineData("rpc://prod/app/v1/work", "rpc://*/app/**/work", true)]
+    [InlineData("rpc://acme/orders/v1/orders/v2/create", "rpc://**/orders/*/create", true)]
+    [InlineData("rpc://acme/orders/v1/orders/v2/create", "rpc://**/orders/*/delete", false)]
+    [InlineData("rpc://acme/orders", "rpc://acme/**/orders/**", true)]
+    [InlineData("rpc://acme/orders", "rpc://acme/**/orders/*", false)]
+    [InlineData("rpc://acme/orders", "rpc://acme/orders/", false)]
     [InlineData("queue://acme/app/jobs", "stream://**", false)]
     public void ShouldMatchSharedRegistrationPatternsWithoutCrossingSchemesGivenRouteInputWhenValidating(
         string route,
