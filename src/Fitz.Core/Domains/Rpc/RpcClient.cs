@@ -479,6 +479,8 @@ sealed class RpcClient : IRpcClient, IDisposable
             }
 
 
+            // The receive handler runs directly on the pooled frame. Copy the body
+            // before the receive loop returns that frame to the pool.
             var responseBody = reader.ReadLengthPrefixed();
 
             if (!reader.IsEof)

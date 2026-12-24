@@ -96,7 +96,7 @@ sealed class RpcWorkerHost : IDisposable
     )
     {
         ct.ThrowIfCancellationRequested();
-        var worker = new LocalWorker(handler, maxConcurrency);
+        var worker = new LocalWorker(pattern, handler, maxConcurrency);
         await AddAsync(pattern, worker, ct).ConfigureAwait(false);
         SubscriptionSession? session = null;
         var sent = false;
@@ -610,7 +610,7 @@ sealed class RpcWorkerHost : IDisposable
             if ((requireCapacity && worker.Gate.CurrentCount == 0) || !RouteValidation.MatchesPattern(route, pattern))
                 continue;
 
-            var specificity = GetPatternSpecificity(pattern);
+            var specificity = worker.Specificity;
 
             if (bestPattern is null || specificity.CompareTo(bestSpecificity) > 0 ||
                 (specificity == bestSpecificity && string.CompareOrdinal(pattern, bestPattern) < 0))
@@ -628,20 +628,23 @@ sealed class RpcWorkerHost : IDisposable
     static (int LiteralSegments, int SingleWildcards, int SegmentCount) GetPatternSpecificity(string pattern)
     {
         var pathStart = pattern.IndexOf("://", StringComparison.Ordinal) + 3;
-        var segments = pattern[pathStart..].Split('/');
+        var path = pattern.AsSpan(pathStart);
+        var segmentCount = 0;
         var literals = 0;
         var singleWildcards = 0;
 
-        foreach (var segment in segments)
+        foreach (var range in path.Split('/'))
         {
-            if (segment == "*")
+            segmentCount++;
+            var segment = path[range];
+
+            if (segment is "*")
                 singleWildcards++;
-            else if (segment != "**")
+            else if (segment is not "**")
                 literals++;
         }
 
-
-        return (literals, singleWildcards, segments.Length);
+        return (literals, singleWildcards, segmentCount);
     }
 
     void NotifyAvailabilityLocked()
@@ -903,8 +906,10 @@ sealed class RpcWorkerHost : IDisposable
     }
 
     /// <summary>A registered worker and its concurrency limit.</summary>
-    sealed class LocalWorker(Func<RpcRequest, IRpcResponseWriter, CancellationToken, ValueTask> handler, uint maxConcurrency)
+    sealed class LocalWorker(string pattern, Func<RpcRequest, IRpcResponseWriter, CancellationToken, ValueTask> handler, uint maxConcurrency)
     {
+        internal (int LiteralSegments, int SingleWildcards, int SegmentCount) Specificity { get; } = GetPatternSpecificity(pattern);
+
         internal Func<RpcRequest, IRpcResponseWriter, CancellationToken, ValueTask> Handler { get; } = handler;
 
         internal uint MaxConcurrency { get; } = maxConcurrency;

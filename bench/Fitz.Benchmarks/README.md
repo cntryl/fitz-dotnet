@@ -48,6 +48,19 @@ so they cannot show what writing and reading one frame at a time costs.
 per frame, so `Concurrency = 1` is the latency of one round trip and must not get worse when the
 transport is tuned for the higher levels.
 
+### KvGetBenchmarks
+
+One `GetAsync` on an open KV transaction with default client options and a real loopback TCP
+socket. Compare the allocated bytes for a 64-byte value, a 100,000-byte value and the largest
+value that fits in a response frame. The small case exposes per-request overhead. The two
+large cases measure whether the decoder makes another value-sized copy.
+
+### RouteMatchingBenchmarks
+
+Dispatches an inbound RPC request to a local worker and records a span with a route template.
+Each case matches the last of 1 or 64 patterns. Compare allocation as the number of patterns
+grows to detect repeated splitting of routes and patterns.
+
 ### HotPathComponentBenchmarks
 
 Per-component costs used to attribute the end-to-end totals: request encode, single-frame
@@ -72,6 +85,13 @@ invokes the handlers.
 Do not wait on a delivery count in a benchmark here. The pump queue is bounded and written with
 `TryWrite`, so a burst larger than the queue discards the overflow instead of applying
 backpressure, and waiting for every notification deadlocks.
+
+### NotificationContentionBenchmarks
+
+Measures the cost per request and notification pair when the two compete for the multiplexer
+lock. Each invocation dispatches 64 notifications of 128 or 100,000 bytes alongside 64
+correlated requests. It drains the batch before starting the next one to keep the queue below
+capacity.
 
 ### FrameCodecBenchmarks
 

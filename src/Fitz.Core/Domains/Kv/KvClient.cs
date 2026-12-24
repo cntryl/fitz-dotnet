@@ -184,7 +184,8 @@ sealed class KvClient : IKvClient, IAsyncDisposable
             session.RegisterOnDisconnect,
             session.BindRetry(_retryRequest),
             _supportsExclusiveScan,
-            _handleContext);
+            _handleContext,
+            ownsResponses: _connection is not null);
     }
 
     /// <inheritdoc />
@@ -250,7 +251,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
 
                 results[offset + (int)index] = found == 0
                     ? KvNotFound.Instance
-                    : new KvFound(reader.ReadBytes((int)valueLength));
+                    : new KvFound(reader.ReadPageItem(valueLength, returned));
             }
 
             if (!reader.IsEof)

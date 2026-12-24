@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Domains.Kv;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
@@ -12,6 +13,89 @@ namespace Cntryl.Fitz.Core.Tests.Unit;
 /// </summary>
 public sealed class HotPathRegressionTests
 {
+    [Fact]
+    public async Task ShouldKeepValueGivenPooledRepliesWhenReadingAnotherKey()
+    {
+        // Arrange
+        await using var broker = new ScriptedBroker();
+        await using var client = new FitzClient(new ClientConfig(broker.Url) { TransportFactory = _ => broker });
+        broker.Replies[MessageTypes.KvBegin] = () => ScriptedBroker.Bytes(writer =>
+        {
+            writer.WriteU8(0);
+            writer.WriteU64(1);
+        });
+        var value = new byte[100_000];
+        value.AsSpan().Fill(42);
+        broker.Replies[MessageTypes.KvGet] = () => ScriptedBroker.Bytes(writer =>
+        {
+            writer.WriteU8(0);
+            writer.WriteU8(1);
+            writer.WriteLengthPrefixed(value);
+        });
+        await client.ConnectAsync();
+        await using var transaction = await client.Kv.BeginAsync("kv://prod/app/data", KvMode.ReadOnly);
+
+        // Act
+        var first = await transaction.GetAsync("first"u8.ToArray());
+        value.AsSpan().Clear();
+        var second = await transaction.GetAsync("second"u8.ToArray());
+
+        // Assert
+        Assert.Equal(-1, Assert.IsType<KvFound>(first.Value).Value.Span.IndexOfAnyExcept((byte)42));
+        Assert.Equal(-1, Assert.IsType<KvFound>(second.Value).Value.Span.IndexOfAnyExcept((byte)0));
+    }
+
+    [Fact]
+    public async Task ShouldCopyValueGivenReusableDelegateBufferWhenGettingValue()
+    {
+        // Arrange
+        byte[] reply = [0, 1, 0, 0, 0, 1, 42];
+        await using var transaction = new KvTransaction(
+            (_, _, _) => ValueTask.FromResult<ReadOnlyMemory<byte>>(reply), "kv://prod/app/data", 1);
+
+        // Act
+        var result = await transaction.GetAsync("key"u8.ToArray());
+        reply[^1] = 0;
+
+        // Assert
+        Assert.Equal([42], Assert.IsType<KvFound>(result.Value).Value.ToArray());
+    }
+
+    [Fact]
+    public void ShouldCopySmallItemGivenLargePageWhenReadingTwoValues()
+    {
+        // Arrange
+        var page = new byte[100_000];
+        var reader = new BinaryBufferReader(page);
+
+        // Act
+        var small = reader.ReadPageItem(1, 2);
+        var large = reader.ReadPageItem(99_999, 2);
+
+        // Assert
+        Assert.True(MemoryMarshal.TryGetArray(small, out var smallSegment));
+        Assert.NotSame(page, smallSegment.Array);
+        Assert.True(MemoryMarshal.TryGetArray(large, out var largeSegment));
+        Assert.Same(page, largeSegment.Array);
+        Assert.True(reader.IsEof);
+    }
+
+    [Fact]
+    public async Task ShouldLeavePermitAvailableGivenCanceledCallerWhenGateIsFree()
+    {
+        // Arrange
+        using var gate = new SemaphoreSlim(1, 1);
+        using var caller = new CancellationTokenSource();
+        await caller.CancelAsync();
+
+        // Act
+        var enter = () => gate.TryEnterAsync(CancellationToken.None, caller.Token).AsTask();
+
+        // Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(enter);
+        Assert.Equal(1, gate.CurrentCount);
+    }
+
     [Fact]
     public void ShouldClearWrittenRegionGivenPooledFrameWhenDisposed()
     {

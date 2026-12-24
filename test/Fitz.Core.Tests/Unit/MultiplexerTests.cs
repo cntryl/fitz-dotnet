@@ -1,3 +1,4 @@
+using System.Buffers;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Protocol;
 
@@ -76,6 +77,48 @@ public sealed class MultiplexerTests
         mux.CompleteNotificationRestore();
 
         Assert.Equal([0xAB], await received.Task.WaitAsync(TimeSpan.FromSeconds(1)));
+    }
+
+    [Fact]
+    public async Task ShouldDropNotificationGivenRestoreAbortedWhenCopyingPayload()
+    {
+        // Arrange
+        using var mux = new Multiplexer();
+        var delivered = false;
+        using var registration = mux.RegisterNotificationHandler(90, _ => delivered = true);
+        mux.BeginNotificationRestore();
+        mux.SetConnected();
+        using var payload = new InterruptiblePayload(mux.AbortNotificationRestore);
+
+        // Act
+        mux.DispatchNotification(90, payload.Bytes);
+        await mux.CompleteNotificationDispatchAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        // Assert
+        Assert.False(delivered);
+    }
+
+    // Dispatch checks the payload for an RPC acknowledgement before copying it.
+    sealed class InterruptiblePayload(Action onCopy) : MemoryManager<byte>
+    {
+        readonly byte[] _data = [1];
+        int _reads;
+
+        internal ReadOnlyMemory<byte> Bytes => CreateMemory(_data.Length);
+
+        public override Span<byte> GetSpan()
+        {
+            if (++_reads == 2)
+                onCopy();
+
+            return _data;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin() { }
+
+        protected override void Dispose(bool disposing) { }
     }
 
     [Fact]

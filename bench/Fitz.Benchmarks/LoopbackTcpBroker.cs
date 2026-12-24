@@ -17,18 +17,29 @@ sealed class LoopbackTcpBroker : IAsyncDisposable
 
     readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     readonly CancellationTokenSource _stopping = new();
-    readonly byte[] _responsePayload;
+    readonly Func<ushort, byte[]> _responsePayload;
     readonly Task _serving;
 
     internal LoopbackTcpBroker(int responsePayloadSize = 64)
+        : this(FixedPayload(responsePayloadSize))
     {
-        _responsePayload = new byte[responsePayloadSize];
+    }
+
+    internal LoopbackTcpBroker(Func<ushort, byte[]> responsePayload)
+    {
+        _responsePayload = responsePayload;
         _listener.Start();
         Url = new Uri($"tcp://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}");
         _serving = ServeAsync(_stopping.Token);
     }
 
     internal Uri Url { get; }
+
+    static Func<ushort, byte[]> FixedPayload(int size)
+    {
+        var payload = new byte[size];
+        return _ => payload;
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -123,11 +134,12 @@ sealed class LoopbackTcpBroker : IAsyncDisposable
 
     void WriteResponse(ArrayBufferWriter<byte> output, ushort messageType, ulong correlationId)
     {
-        var frameLength = FrameCodec.MaxEncodedSize(_responsePayload.Length);
+        var payload = _responsePayload(messageType);
+        var frameLength = FrameCodec.MaxEncodedSize(payload.Length);
         var destination = output.GetSpan(LengthPrefixSize + frameLength);
         BinaryPrimitives.WriteUInt32BigEndian(destination, (uint)frameLength);
         FrameCodec.EncodeInto(
-            messageType, _responsePayload, destination[LengthPrefixSize..], FrameCodec.ResponseFinalFlag, correlationId);
+            messageType, payload, destination[LengthPrefixSize..], FrameCodec.ResponseFinalFlag, correlationId);
         output.Advance(LengthPrefixSize + frameLength);
     }
 }

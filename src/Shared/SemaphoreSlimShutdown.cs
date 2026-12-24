@@ -41,11 +41,15 @@ static class SemaphoreSlimShutdown
         if (closing.IsCancellationRequested)
             return false;
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(closing, ct);
-
         try
         {
-            await gate.WaitAsync(linked.Token).ConfigureAwait(false);
+            // An immediate entry needs no cancellation registration. The owner drains any
+            // permit taken here before it disposes the gate.
+            if (gate.Wait(0, ct))
+                return true;
+
+            using var linked = ct.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(closing, ct) : null;
+            await gate.WaitAsync(linked?.Token ?? closing).ConfigureAwait(false);
             return true;
         }
         catch (OperationCanceledException) when (closing.IsCancellationRequested && !ct.IsCancellationRequested)
