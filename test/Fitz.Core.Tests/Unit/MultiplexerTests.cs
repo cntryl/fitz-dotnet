@@ -1,4 +1,3 @@
-using System.Buffers;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Protocol;
 
@@ -96,29 +95,6 @@ public sealed class MultiplexerTests
 
         // Assert
         Assert.False(delivered);
-    }
-
-    // Dispatch checks the payload for an RPC acknowledgement before copying it.
-    sealed class InterruptiblePayload(Action onCopy) : MemoryManager<byte>
-    {
-        readonly byte[] _data = [1];
-        int _reads;
-
-        internal ReadOnlyMemory<byte> Bytes => CreateMemory(_data.Length);
-
-        public override Span<byte> GetSpan()
-        {
-            if (++_reads == 2)
-                onCopy();
-
-            return _data;
-        }
-
-        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
-
-        public override void Unpin() { }
-
-        protected override void Dispose(bool disposing) { }
     }
 
     [Fact]
@@ -403,11 +379,14 @@ public sealed class MultiplexerTests
         Assert.Equal(0, writes);
     }
 
-    [Fact]
-    public async Task ShouldDiscardEntireRestoreGivenQueueOverflowWhenPublishingReplacementSession()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldDiscardEntireRestoreGivenQueueOverflowWhenPublishingReplacementSession(bool commitDuringCopy)
     {
         // Arrange
-        using var mux = new Multiplexer();
+        Exception? dispatchError = null;
+        using var mux = new Multiplexer((error, _) => dispatchError = error);
         using var release = new ManualResetEventSlim();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var registration = mux.RegisterNotificationHandler(90, unused =>
@@ -424,14 +403,27 @@ public sealed class MultiplexerTests
         mux.SetDisconnected();
         mux.BeginNotificationRestore();
         mux.SetConnected();
+        Exception? commitError = null;
+        var committed = false;
+
+        void Commit()
+        {
+            committed = true;
+            commitError = Record.Exception(() => mux.CompleteNotificationRestore());
+        }
 
         // Act
         try
         {
-            for (var i = 0; i <= Multiplexer.NotificationQueueCapacity; i++)
+            for (var i = 0; i < Multiplexer.NotificationQueueCapacity; i++)
                 mux.DispatchNotification(91, new byte[] { 2 });
 
-            Assert.Throws<SubscriptionBackpressureException>(() => mux.CompleteNotificationRestore());
+            // A restore that is already full must fail even if a commit races the copy.
+            using var overflow = new InterruptiblePayload(Commit);
+            mux.DispatchNotification(91, commitDuringCopy ? overflow.Bytes : new byte[] { 2 });
+
+            if (!committed)
+                Commit();
         }
         finally
         {
@@ -440,6 +432,8 @@ public sealed class MultiplexerTests
 
         // Assert
         await mux.CompleteNotificationDispatchAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+        Assert.IsType<SubscriptionBackpressureException>(commitError);
+        Assert.Null(dispatchError);
         Assert.Equal(0, delivered);
     }
 

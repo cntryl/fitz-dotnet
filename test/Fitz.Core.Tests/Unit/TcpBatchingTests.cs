@@ -73,6 +73,44 @@ public sealed class TcpBatchingTests
         Assert.Equal(1, stream.Reads);
     }
 
+    [Fact]
+    public async Task ShouldCompleteFirstSendGivenQueuedFrameWhenNextPayloadCopyBlocks()
+    {
+        // Arrange
+        var stream = new CountingStream();
+        await using var transport = new TcpTransport(stream, Url, Limit, 1024);
+        var copying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var payload = new InterruptiblePayload(() =>
+        {
+            copying.SetResult();
+            release.Wait(Limit);
+        }, trigger: 1);
+        var first = transport.SendAsync("a"u8.ToArray());
+        var second = transport.SendAsync(payload.Bytes);
+
+        // Act
+        stream.Release.SetResult();
+        Exception? firstError;
+
+        try
+        {
+            await copying.Task.WaitAsync(Limit);
+            firstError = await Record.ExceptionAsync(() => first.WaitAsync(TimeSpan.FromSeconds(1)));
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await Task.WhenAll(first, second).WaitAsync(Limit);
+
+        // Assert
+        Assert.Null(firstError);
+        Assert.Equal(2, stream.Writes);
+        Assert.Equal("\0\0\0\u0001a\0\0\0\u0001\u0001"u8.ToArray(), stream.ToArray());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

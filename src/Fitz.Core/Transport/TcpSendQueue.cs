@@ -1,4 +1,5 @@
 using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz;
 
@@ -73,10 +74,9 @@ sealed class TcpSendQueue(Func<List<TcpSendQueue.QueuedSend>, Task> write)
             }
         }
 
-        // Start the next write immediately. The drain owns the stream until it is empty
-        // or hands it to a closer. Synchronous writes can finish here, but a stalled write
-        // never holds up completion of the original sender.
-        _ = DrainAsync();
+        // Keep ownership of the stream while handing it off. Even a synchronous copy of
+        // the next caller's buffer must not hold up completion of the previous send.
+        _ = BackgroundLoop.Run(DrainAsync);
     }
 
     internal void FailQueued()
