@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Numerics;
 
 namespace Cntryl.Fitz.Protocol;
 
@@ -10,10 +11,33 @@ sealed record ServerCapabilities(
     uint MaxInFlightRequests,
     ulong SessionId)
 {
+    internal const uint StreamReadFilterReference = 7;
+
     internal uint CapabilityMask { get; init; }
     internal ServerLimits? ServerLimits { get; init; }
-    internal bool SupportsCapability(uint id) => id is >= 1 and <= 5 && (CapabilityMask & (1u << (int)id)) != 0;
+    internal static bool IsClientCapability(uint id) => id is (>= 1 and <= 5) or StreamReadFilterReference;
+    internal bool SupportsCapability(uint id) => IsClientCapability(id) && (CapabilityMask & (1u << (int)id)) != 0;
     public static ServerCapabilities None { get; } = new(0, 0, 1024 * 1024, 256, 0);
+
+    internal IReadOnlyList<uint> GetCapabilityIds()
+    {
+        var mask = CapabilityMask;
+
+        if (mask == 0)
+        {
+            return Array.Empty<uint>();
+        }
+
+        var ids = new uint[BitOperations.PopCount(mask)];
+
+        for (var i = 0; i < ids.Length; i++)
+        {
+            ids[i] = (uint)BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+        }
+
+        return Array.AsReadOnly(ids);
+    }
 
     /// <summary>Parses the frozen HELLO core; optional values belong in registered extensions.</summary>
     /// <remarks>

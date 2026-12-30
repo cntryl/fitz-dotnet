@@ -22,6 +22,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     readonly Func<RetryOperation, ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _retryRequest;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
     readonly FitzConnection? _connection;
+    readonly StreamReadFilterCache? _readFilters;
     readonly FitzObservabilityOptions? _observability;
     readonly TimeProvider _time;
     readonly HandleContext _handleContext;
@@ -46,6 +47,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             connection.Time)
     {
         _connection = connection;
+
+        if (connection.MaxStreamReadFilterCacheEntries > 0)
+        {
+            _readFilters = new StreamReadFilterCache(connection);
+        }
+
+
         _observability = connection.Observability;
         _handleContext = new HandleContext(_time, _observability);
         _connectionBinding = _subscriptions.AttachTo(connection);
@@ -288,6 +296,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     {
         ulong? previousNext = null;
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationTokenRegistration sessionClosed = default;
         Task<(StreamReadPage Page, CancellationToken Session)>? readAhead = null;
 
         try
@@ -304,9 +313,14 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
                     (page, answeredOn) = await readAhead.ConfigureAwait(false);
                 }
                 catch (Exception error) when (session is { IsCancellationRequested: true } &&
-                    error is OperationCanceledException or ConnectionException or IOException)
+                    error is OperationCanceledException or ConnectionException or IOException or RequestTimeoutException)
                 {
                     yield break;
+                }
+
+                if (session is null && page.Cursor.HasMore)
+                {
+                    sessionClosed = answeredOn.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), lifetime);
                 }
 
                 session = answeredOn;
@@ -346,6 +360,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         finally
         {
             // The consumer may have stopped, or the session ended, before it needed the page read ahead.
+            await sessionClosed.DisposeAsync().ConfigureAwait(false);
             await lifetime.CancelAsync().ConfigureAwait(false);
             _ = DiscardAsync(readAhead ?? Task.CompletedTask, lifetime);
         }
@@ -395,43 +410,191 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     )
     {
         ThrowIfDisposed();
-        using var writer = new BinaryBufferWriter();
-        writer.WriteString(route);
-        writer.WriteU64(startOffset);
-        writer.WriteU64(options.BatchSize);
-        var maxBytes = options.MaxBytes;
-        writer.WriteU8((byte)(maxBytes.HasValue ? 1 : 0));
+        var request = new PageRequest(route, startOffset, options, cursorFingerprint, capturedWatermark);
 
-        if (maxBytes.HasValue)
+        if (_connection is { } connection && _readFilters is { } cache && options.Filter is { Clauses.Count: > 0 } filter)
         {
-            writer.WriteU64(maxBytes.Value);
+            return await ReadFilteredPageAsync(connection, cache, request, filter, session, ct).ConfigureAwait(false);
         }
 
 
-        var filterBytes = StreamWireHelpers.EncodeStreamFilterSet(options.Filter);
-        writer.WriteU8((byte)(filterBytes.Length > 0 ? 1 : 0));
-
-        if (filterBytes.Length > 0)
-        {
-            writer.WriteLengthPrefixed(filterBytes);
-        }
-
-
-        writer.WriteU8((byte)(cursorFingerprint.HasValue ? 1 : 0));
-
-        if (cursorFingerprint.HasValue)
-            writer.WriteU64(cursorFingerprint.Value);
-
-        writer.WriteU8((byte)(capturedWatermark.HasValue ? 1 : 0));
-
-        if (capturedWatermark.HasValue)
-            writer.WriteU64(capturedWatermark.Value);
-
-
+        var frameLimit = _connection?.EffectiveFrameLimit ?? FrameCodec.MaxTransportFrameSize;
+        var filterBytes = StreamWireHelpers.EncodeStreamFilterSet(options.Filter, frameLimit - FrameCodec.MaxHeaderSize);
+        using var writer = EncodePageRequest(request, filterBytes, reference: null, frameLimit);
         var response = await RequestPageAsync(writer.WrittenMemory, session, ct).ConfigureAwait(false);
-        var page = StreamWireHelpers.ReadReadPage(StreamWireHelpers.ReadOptionalPayload(response.Payload, "READ"), "READ", route);
-        return (page, response.Closed);
+        return (DecodePage(response.Payload, route), response.Closed);
     }
+
+    static StreamReadPage DecodePage(ReadOnlyMemory<byte> response, string route) =>
+        StreamWireHelpers.ReadReadPage(StreamWireHelpers.ReadOptionalPayload(response, "READ"), "READ", route);
+
+    static ValueTask<(StreamReadPage Page, CancellationToken Session)> ReadFilteredPageAsync(
+        FitzConnection connection,
+        StreamReadFilterCache cache,
+        PageRequest request,
+        StreamFilterSet filter,
+        CancellationToken? session,
+        CancellationToken ct
+    )
+    {
+        StreamReadFilterEncoding? encoding = null;
+        byte[]? legacyEncoding = null;
+        CancellationToken? inlineOn = null;
+        var repaired = false;
+        return connection.ExecuteWithRetryAsync<(StreamReadPage, CancellationToken)>(RetryOperations.StreamRead, async token =>
+        {
+            session?.ThrowIfCancellationRequested();
+            var bound = session ?? await connection.WaitUntilReadyAsync(connection.Timeout, token).ConfigureAwait(false);
+
+            if (!connection.IsRequestSessionCurrent(bound))
+            {
+                throw ConnectionException.BeforeSend("The Stream READ session ended.");
+            }
+
+
+            var frameLimit = connection.EffectiveFrameLimit;
+            var supportsReferences = connection.Capabilities.SupportsCapability(ServerCapabilities.StreamReadFilterReference);
+
+            if (encoding is null && legacyEncoding is null)
+            {
+                if (supportsReferences)
+                {
+                    encoding = cache.FindEncoding(filter, bound)
+                        ?? StreamReadFilterEncoding.Create(filter, frameLimit - FrameCodec.MaxHeaderSize);
+                }
+                else
+                {
+                    // An older broker needs only the inline bytes, not the cache's comparison data.
+                    legacyEncoding = StreamWireHelpers.EncodeStreamFilterSet(filter, frameLimit - FrameCodec.MaxHeaderSize);
+                }
+            }
+
+
+            if (encoding is not null && inlineOn != bound && supportsReferences &&
+                encoding.Registration.Length <= frameLimit - FrameCodec.MaxHeaderSize)
+            {
+                while (true)
+                {
+                    var borrow = await cache.BorrowAsync(encoding, filter, bound, token).ConfigureAwait(false);
+
+                    if (borrow is null)
+                    {
+                        break;
+                    }
+
+
+                    try
+                    {
+                        return await ReadWithFilterAsync(connection, request, borrow, frameLimit, bound, token, ct).ConfigureAwait(false);
+                    }
+                    catch (StreamException error) when (error is
+                    { DomainCode: FitzErrorCodes.StreamFilterReferenceInvalid, ErrorClass: 9, ErrorEffect: 0 })
+                    {
+                        borrow.Invalidate();
+
+                        if (repaired)
+                        {
+                            throw;
+                        }
+
+
+                        repaired = true;
+                        token.ThrowIfCancellationRequested();
+                    }
+                }
+            }
+
+            inlineOn = bound;
+            using var writer = EncodePageRequest(request, encoding is null ? legacyEncoding : encoding.Filter, reference: null, frameLimit);
+            var response = await connection.RequestOnSessionAsync(MessageTypes.StreamRead, writer.WrittenMemory, bound, token, callerToken: ct).ConfigureAwait(false);
+            return (DecodePage(response, request.Route), bound);
+        }, requireDeadline: true, ct);
+    }
+
+    static async ValueTask<(StreamReadPage Page, CancellationToken Session)> ReadWithFilterAsync(
+        FitzConnection connection,
+        PageRequest request,
+        StreamReadFilterCache.Borrow borrow,
+        int frameLimit,
+        CancellationToken session,
+        CancellationToken ct,
+        CancellationToken callerToken
+    )
+    {
+        var handedOff = false;
+
+        try
+        {
+            using var writer = EncodePageRequest(request, [], borrow.Handle, frameLimit);
+            var settlement = new RequestSettlement(_ => borrow.Dispose());
+            handedOff = true;
+            var response = await connection.RequestOnSessionTrackedAsync(MessageTypes.StreamReadWithFilter,
+                writer.WrittenMemory, settlement, session, ct, callerToken).ConfigureAwait(false);
+
+            return (DecodePage(response, request.Route), session);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                borrow.Dispose();
+            }
+        }
+    }
+
+    static BinaryBufferWriter EncodePageRequest(
+        PageRequest request,
+        ReadOnlySpan<byte> filter,
+        StreamReadFilterHandle? reference,
+        int frameLimit
+    )
+    {
+        var writer = new BinaryBufferWriter(frameLimit - FrameCodec.MaxHeaderSize);
+
+        try
+        {
+            writer.WriteString(request.Route);
+            writer.WriteU64(request.Offset);
+            writer.WriteU64(request.Options.BatchSize);
+            WriteOptionalU64(ref writer, request.Options.MaxBytes);
+
+            if (reference is { } handle)
+            {
+                handle.Write(ref writer);
+            }
+            else
+            {
+                writer.WriteU8(filter.IsEmpty ? (byte)0 : (byte)1);
+
+                if (!filter.IsEmpty)
+                {
+                    writer.WriteLengthPrefixed(filter);
+                }
+            }
+
+
+            WriteOptionalU64(ref writer, request.Fingerprint);
+            WriteOptionalU64(ref writer, request.Watermark);
+            return writer;
+        }
+        catch
+        {
+            writer.Dispose();
+            throw;
+        }
+    }
+
+    static void WriteOptionalU64(ref BinaryBufferWriter writer, ulong? value)
+    {
+        writer.WriteU8(value.HasValue ? (byte)1 : (byte)0);
+
+        if (value is { } number)
+        {
+            writer.WriteU64(number);
+        }
+    }
+
+    readonly record struct PageRequest(string Route, ulong Offset, StreamReadOptions Options, ulong? Fingerprint, ulong? Watermark);
 
     // Without a session, a retry may move the read to a new one. That is safe only without a cursor.
     async ValueTask<SessionResponse> RequestPageAsync(ReadOnlyMemory<byte> payload, CancellationToken? session, CancellationToken ct)
@@ -935,6 +1098,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             return;
         }
 
+        _readFilters?.Dispose();
         _connectionBinding?.Dispose();
         await _subscriptions.DisposeAsync().ConfigureAwait(false);
     }

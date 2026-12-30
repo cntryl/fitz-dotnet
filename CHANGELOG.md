@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Reuse negotiated Stream READ filter registrations across replay and follow. The client bounds each session cache and uses inline filters when registration is unavailable. (#175)
+
 ## 4.7.2
 
 ### Performance
