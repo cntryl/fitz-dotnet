@@ -1,4 +1,8 @@
+#if FITZ_ABSTRACTIONS
+namespace Cntryl.Fitz.Abstractions;
+#else
 namespace Cntryl.Fitz;
+#endif
 
 /// <summary>
 /// Decides which exceptions an isolation boundary may absorb.

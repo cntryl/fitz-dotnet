@@ -43,6 +43,45 @@ public sealed class NoticeClientTests
         Assert.DoesNotContain(MessageTypes.NoticeUnsubscribe, sent);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShouldPreserveAcceptedPrefixGivenExplicitUnsubscribeAndDiscardItOnDisposal(bool dispose)
+    {
+        // Arrange
+        Action<ReadOnlyMemory<byte>>? notify = null;
+        await using var notice = new NoticeClient(
+            (_, _, _) => ValueTask.CompletedTask,
+            (type, _, _) => ValueTask.FromResult<ReadOnlyMemory<byte>>(type == MessageTypes.NoticeSubscribe
+                ? new byte[] { 0, 1, 0, 0, 0, 0, 0, 0, 0, 55 } : new byte[] { 0 }),
+            (_, handler) =>
+            {
+                notify = handler;
+                return new TestRegistration();
+            });
+        await using var subscription = await notice.SubscribeAsync("notice://prod/app/*");
+        await using var reader = subscription.GetAsyncEnumerator();
+        notify!(NoticeNotification(55, "first"));
+        notify(NoticeNotification(55, "second"));
+        Assert.True(await reader.MoveNextAsync());
+
+        // Act
+        if (dispose)
+        {
+            await subscription.DisposeAsync();
+        }
+        else
+        {
+            await subscription.UnsubscribeAsync();
+        }
+
+        var hasRemaining = await reader.MoveNextAsync();
+
+        // Assert
+        Assert.Equal(!dispose, hasRemaining);
+        Assert.False(await reader.MoveNextAsync());
+    }
+
     [Fact]
     public async Task ShouldRejectSubscriptionGivenDisposedClientWhenBeforeHandlerRegistration()
     {

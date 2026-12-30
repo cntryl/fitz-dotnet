@@ -273,7 +273,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         var correlationId = Guid.NewGuid();
         var correlationBytes = RpcWire.GuidToNetworkBytes(correlationId);
         var channel = new SubscriptionChannel<RpcResponseFrame>(_responseBufferCapacity, _connection?.ReceiveBudget);
-        var call = new RpcCallState(channel, cancellation);
+        var call = new RpcCallState(channel, cancellation, deadline);
         Task<CancellationToken>? canceledSend = null;
         var connectionClosedToken = CancellationToken.None;
         byte cancellationReason = 1;
@@ -289,16 +289,18 @@ sealed class RpcClient : IRpcClient, IDisposable
 
             if (callToken.CanBeCanceled)
             {
-                call.AttachRegistration(callToken.UnsafeRegister((_, _) =>
+                var consumer = new WeakReference<RpcCallState>(call);
+                deadline.Attach(callToken.UnsafeRegister((_, _) =>
                 {
-                    if (Detach(correlationId, call, terminal: false))
-                    {
-                        call.Channel.Dispose();
+                    if (!consumer.TryGetTarget(out var canceled))
+                        return;
 
-                        if (call.WasSent)
-                        {
-                            _ = FinishCallAsync(correlationId, correlationBytes, call, deadline.CancellationReason, call.Session);
-                        }
+                    var wasRouted = Detach(correlationId, canceled, terminal: false);
+                    canceled.Channel.Dispose();
+
+                    if (wasRouted && canceled.WasSent)
+                    {
+                        _ = FinishCallAsync(correlationId, correlationBytes, canceled, canceled.CancellationReason, canceled.Session);
                     }
                 }, null));
             }
@@ -427,7 +429,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         if (session.CanBeCanceled)
         {
-            call.AttachRegistration(session.UnsafeRegister((_, _) =>
+            call.AttachSessionRegistration(session.UnsafeRegister((_, _) =>
             {
                 if (Detach(id, call, terminal: false))
                 {
@@ -438,7 +440,7 @@ sealed class RpcClient : IRpcClient, IDisposable
                         call.Cancellation.TrySetResult(RpcCancellationOutcome.ConnectionClosed);
                     }
                 }
-            }, null), session: true);
+            }, null));
         }
     }
 
@@ -679,7 +681,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             _calls.Remove(id);
         }
 
-        call.ReleaseRegistrations();
+        call.ReleaseSessionRegistration();
         return true;
     }
 
@@ -869,7 +871,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         foreach (var call in calls)
         {
-            call.ReleaseRegistrations();
+            call.ReleaseSessionRegistration();
             call.Channel.Complete(new ObjectDisposedException(nameof(RpcClient)));
             // A send still in progress settles its own outcome when the write returns.
             if (call.WasSent)
@@ -888,31 +890,60 @@ sealed class RpcClient : IRpcClient, IDisposable
 
     readonly struct CallDeadline : IDisposable
     {
-        readonly CancellationTokenSource? _timeout;
-        readonly CancellationTokenSource? _linked;
+        readonly CancellationScope? _scope;
 
         internal CallDeadline(TimeSpan? timeout, TimeProvider time, CancellationToken caller)
         {
-            _timeout = timeout is { } duration ? new CancellationTokenSource(duration, time) : null;
-            _linked = _timeout is not null
-                ? CancellationTokenSource.CreateLinkedTokenSource(caller, _timeout.Token)
-                : caller.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(caller) : null;
-            Token = _linked?.Token ?? caller;
+            _scope = timeout.HasValue || caller.CanBeCanceled ? new CancellationScope(timeout, time, caller) : null;
         }
 
-        internal CancellationToken Token { get; }
-        internal byte CancellationReason => _timeout?.IsCancellationRequested == true ? (byte)2 : (byte)1;
+        internal CancellationToken Token => _scope?.Token ?? CancellationToken.None;
+        internal byte CancellationReason => _scope?.TimedOut == true ? (byte)2 : (byte)1;
 
-        public void Dispose()
+        internal void Attach(CancellationTokenRegistration registration) => _scope!.Registration = registration;
+
+        public void Dispose() => _scope?.Dispose();
+
+        // The cancellation callback refers weakly to the consumer. After routing ends, losing
+        // the enumerator can collect this scope and remove its link to a long-lived caller token.
+        sealed class CancellationScope : IDisposable
         {
-            _linked?.Dispose();
-            _timeout?.Dispose();
+            readonly CancellationTokenSource? _timeout;
+            readonly CancellationTokenSource? _linked;
+            bool _disposed;
+
+            internal CancellationScope(TimeSpan? timeout, TimeProvider time, CancellationToken caller)
+            {
+                _timeout = timeout is { } duration ? new CancellationTokenSource(duration, time) : null;
+                _linked = _timeout is not null
+                    ? CancellationTokenSource.CreateLinkedTokenSource(caller, _timeout.Token)
+                    : CancellationTokenSource.CreateLinkedTokenSource(caller);
+            }
+
+            internal CancellationToken Token => _linked!.Token;
+            internal bool TimedOut => _timeout?.IsCancellationRequested == true;
+            internal CancellationTokenRegistration Registration { get; set; }
+
+            ~CancellationScope() => Dispose();
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, true))
+                    return;
+
+                _ = Registration.Unregister();
+                _linked?.Dispose();
+                _timeout?.Dispose();
+                GC.SuppressFinalize(this);
+            }
         }
     }
 
     sealed class RpcCallState(
         SubscriptionChannel<RpcResponseFrame> channel,
-        TaskCompletionSource<RpcCancellationOutcome> cancellation)
+        TaskCompletionSource<RpcCancellationOutcome> cancellation,
+        CallDeadline deadline
+    )
     {
         readonly Lock _gate = new();
         ulong _nextSequence;
@@ -922,9 +953,9 @@ sealed class RpcClient : IRpcClient, IDisposable
         bool _needsCancellation;
         int _finished;
         CancellationTokenRegistration _sessionRegistration;
-        CancellationTokenRegistration _callerRegistration;
 
         internal CancellationToken Session { get; set; }
+        internal byte CancellationReason => deadline.CancellationReason;
         internal bool NeedsCancellation
         {
             get => Volatile.Read(ref _needsCancellation);
@@ -933,7 +964,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         internal bool TryFinish() => Interlocked.Exchange(ref _finished, 1) == 0;
 
-        internal void AttachRegistration(CancellationTokenRegistration registration, bool session = false)
+        internal void AttachSessionRegistration(CancellationTokenRegistration registration)
         {
             lock (_gate)
             {
@@ -941,26 +972,20 @@ sealed class RpcClient : IRpcClient, IDisposable
                 {
                     _ = registration.Unregister();
                 }
-                else if (session)
-                {
-                    _sessionRegistration = registration;
-                }
                 else
                 {
-                    _callerRegistration = registration;
+                    _sessionRegistration = registration;
                 }
             }
         }
 
-        internal void ReleaseRegistrations()
+        internal void ReleaseSessionRegistration()
         {
             lock (_gate)
             {
                 _detached = true;
                 _ = _sessionRegistration.Unregister();
-                _ = _callerRegistration.Unregister();
                 _sessionRegistration = default;
-                _callerRegistration = default;
             }
         }
 

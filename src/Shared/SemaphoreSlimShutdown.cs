@@ -1,4 +1,8 @@
+#if FITZ_ABSTRACTIONS
+namespace Cntryl.Fitz.Abstractions;
+#else
 namespace Cntryl.Fitz;
+#endif
 
 /// <summary>
 /// Ordered shutdown for a <see cref="SemaphoreSlim"/> owned by a disposable type.

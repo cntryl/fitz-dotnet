@@ -253,16 +253,12 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
         Action<TNotification>? preDispatch,
         CancellationToken ct
-    )
+    ) where TSubscription : SubscriptionHandle
     {
         var (binding, reader) = await SubscribeCoreAsync(pattern, handler: null, preDispatch, bestEffort: false, ct).ConfigureAwait(false);
-        return create(pattern, reader.ReadAllAsync(CancellationToken.None), Unsubscribe, binding.Completion, _time);
-
-        async ValueTask Unsubscribe(CancellationToken token)
-        {
-            await binding.Unsubscribe(token).ConfigureAwait(false);
-            reader.Discard();
-        }
+        var handle = create(pattern, reader.ReadAllAsync(CancellationToken.None), binding.Unsubscribe, binding.Completion, _time);
+        handle.SetBufferedNotificationCleanup(reader.Discard);
+        return handle;
     }
 
     /// <summary>The clock that bounds subscription cleanup, for handles built outside the table.</summary>
@@ -272,7 +268,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         string pattern,
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
         CancellationToken ct
-    ) =>
+    ) where TSubscription : SubscriptionHandle =>
         SubscribeBufferedAsync(pattern, create, preDispatch: null, ct);
 
     /// <summary>Subscribes a callback to a pattern.</summary>
@@ -1322,17 +1318,16 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         internal SubscriptionRegistration<TNotification>[] Snapshot => _snapshot ??= [.. _handles.Values];
 
         StreamNotificationSequenceState? _sequence;
+        bool _tracksSequence;
 
         internal void Publish(SubscriptionAck ack, CancellationToken session)
         {
-            if (ack.TrackSequence)
+            _tracksSequence = ack.TrackSequence;
+
+            if (_tracksSequence)
             {
                 var restored = _sequence is not null;
                 (_sequence ??= new StreamNotificationSequenceState()).Register(ack.NextSequence, enabled: true, restored);
-            }
-            else
-            {
-                _sequence = null;
             }
 
             SubscriptionId = ack.Id;
@@ -1342,7 +1337,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
         internal void ObserveSequence(TNotification value)
         {
-            if (_sequence is { } sequence && value is StreamCommitEvent commit)
+            if (_tracksSequence && _sequence is { } sequence && value is StreamCommitEvent commit)
                 commit.NotificationGap = sequence.Observe(commit.Sequence);
         }
 

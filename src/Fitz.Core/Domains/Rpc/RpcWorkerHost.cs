@@ -906,10 +906,21 @@ sealed class RpcWorkerHost : IDisposable
 
         try
         {
-            using var ack = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
+            if (_connection is { } connection)
+            {
+                await connection.SendRpcCleanupAckAsync(correlationId, connectionClosed).ConfigureAwait(false);
+                return;
+            }
+
+            using var ack = new BinaryBufferWriter();
             ack.WriteU8(3);
             ack.WriteBytes(correlationId);
             await _send(MessageTypes.RpcCancel, ack.WrittenMemory, connectionClosed, connectionClosed).ConfigureAwait(false);
+        }
+        catch (RequestQueueFullException exception)
+        {
+            _connection?.InvalidateRpcCleanupSession(exception, connectionClosed);
+            ReportError(exception);
         }
         catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
         {

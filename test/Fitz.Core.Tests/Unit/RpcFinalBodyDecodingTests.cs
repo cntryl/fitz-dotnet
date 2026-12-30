@@ -73,12 +73,14 @@ public sealed class RpcFinalBodyDecodingTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task ShouldReturnTerminalErrorCreditGivenPausedCallWhenObservedOrDisposed(bool observe)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task ShouldReturnTerminalErrorCreditGivenPausedCallWhenObservedOrEnded(bool observe, bool cancel)
     {
         // Arrange
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
         await using var transport = new TestQueuedTransport();
         await using var connection = new FitzConnection(new ClientConfig(transport.Url), () => transport);
         using var rpc = new RpcClient(connection);
@@ -94,13 +96,20 @@ public sealed class RpcFinalBodyDecodingTests
             }
         };
         await connection.ConnectAsync(deadline.Token);
-        var call = rpc.CallStreamingAsync("rpc://prod/app/test", "request"u8.ToArray(), ct: deadline.Token);
+        var call = rpc.CallStreamingAsync("rpc://prod/app/test", "request"u8.ToArray(), ct: caller.Token);
         var frames = call.GetAsyncEnumerator(deadline.Token);
         Assert.True(await frames.MoveNextAsync());
         Assert.Equal(RpcCancellationOutcome.NotRequested, await call.Cancellation.WaitAsync(deadline.Token));
 
         // Act
         var retained = connection.ReceiveBudget.Used;
+
+        if (cancel)
+        {
+            await caller.CancelAsync();
+            Assert.Equal(0, connection.ReceiveBudget.Used);
+        }
+
         var error = observe ? await Record.ExceptionAsync(() => frames.MoveNextAsync().AsTask()) : null;
         await frames.DisposeAsync();
 

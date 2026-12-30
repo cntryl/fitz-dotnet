@@ -86,24 +86,77 @@ public sealed class StreamSequenceRestoreTests
         Assert.Null(commits.Current.NotificationGap);
     }
 
-    static TestQueuedTransport Broker()
+    [Fact]
+    public async Task ShouldReportReconnectGapGivenSubscriptionRestoredThroughLegacyBroker()
+    {
+        // Arrange
+        await using var before = Broker();
+        await using var legacy = Broker(capability: 0);
+        await using var after = Broker();
+        QueueAck(before, 1);
+        QueueAck(legacy, 2, nextSequence: null);
+        QueueAck(after, 3, nextSequence: 5);
+        after.QueueResponse(MessageTypes.StreamUnsubscribe, [0]);
+        TestQueuedTransport[] transports = [before, legacy, after];
+        var attempts = -1;
+        await using var connection = new FitzConnection(new ClientConfig(before.Url)
+        {
+            Reconnect = new ReconnectOptions(Backoff: TimeSpan.FromMilliseconds(1)),
+        }, () => transports[Interlocked.Increment(ref attempts)]);
+        await using var stream = new StreamClient(connection);
+        using var deadline = new CancellationTokenSource(Deadline);
+        await connection.ConnectAsync(deadline.Token);
+        await using var subscription = await stream.SubscribeAsync(FirstPattern, ct: deadline.Token);
+        await using var commits = subscription.GetAsyncEnumerator(deadline.Token);
+        using var disconnected = new SemaphoreSlim(0);
+        using var listener = connection.OnDisconnect(() => disconnected.Release());
+
+        before.QueueIncomingFrame(Commit(1, FirstPattern, sequence: 1));
+        Assert.True(await commits.MoveNextAsync());
+
+        // Act
+        before.QueueClosed();
+        await disconnected.WaitAsync(deadline.Token);
+        await connection.WaitUntilReadyAsync(Deadline, deadline.Token);
+        legacy.QueueIncomingFrame(Commit(2, FirstPattern, sequence: 3));
+        Assert.True(await commits.MoveNextAsync());
+        var legacyGap = commits.Current.NotificationGap;
+
+        legacy.QueueClosed();
+        await disconnected.WaitAsync(deadline.Token);
+        await connection.WaitUntilReadyAsync(Deadline, deadline.Token);
+        after.QueueIncomingFrame(Commit(3, FirstPattern, sequence: 5));
+        Assert.True(await commits.MoveNextAsync());
+
+        // Assert
+        Assert.Null(legacyGap);
+        Assert.Equal(new StreamNotificationGap(StreamNotificationGapReason.Reconnected, 2, 5), commits.Current.NotificationGap);
+    }
+
+    static TestQueuedTransport Broker(uint capability = GapSequenceCapability)
     {
         var transport = new TestQueuedTransport { AutoHello = false };
         transport.AfterSend = count =>
         {
             if (count == 1)
-                transport.QueueIncomingFrame(ConnectionNegotiationTests.HelloFrame(GapSequenceCapability));
+                transport.QueueIncomingFrame(ConnectionNegotiationTests.HelloFrame(capability));
         };
         return transport;
     }
 
-    static void QueueAck(TestQueuedTransport transport, ulong subscriptionId)
+    static void QueueAck(TestQueuedTransport transport, ulong subscriptionId, ulong? nextSequence = 1)
     {
         using var ack = new BinaryBufferWriter();
         ack.WriteU8(0);
         ack.WriteU8(1);
         ack.WriteU64(subscriptionId);
-        ack.WriteU64(1);
+
+        if (nextSequence is { } number)
+        {
+            ack.WriteU64(number);
+        }
+
+
         transport.QueueResponse(MessageTypes.StreamSubscribe, ack.WrittenSpan);
     }
 

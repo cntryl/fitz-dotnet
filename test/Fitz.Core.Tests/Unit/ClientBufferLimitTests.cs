@@ -147,6 +147,32 @@ public sealed class ClientBufferLimitTests
     }
 
     [Fact]
+    public async Task ShouldSendRpcCleanupAckGivenAllOrdinaryAndControlSendPermitsAreHeld()
+    {
+        // Arrange
+        await using var transport = new TestQueuedTransport();
+        await using var connection = new FitzConnection(new ClientConfig(transport.Url)
+        {
+            MaxRequestQueueSize = 0,
+            MaxFrameSize = 512,
+            MaxBufferedSendBytes = 3840,
+        }, () => transport);
+        await connection.ConnectAsync();
+        using var first = connection.AdmitOneWay(control: true, CancellationToken.None);
+        using var second = connection.AdmitOneWay(control: true, CancellationToken.None);
+        var correlationId = Enumerable.Range(0, 16).Select(static value => (byte)value).ToArray();
+
+        // Act
+        await connection.SendRpcCleanupAckAsync(correlationId, connection.ConnectionClosedToken);
+
+        // Assert
+        var ack = FrameCodec.DecodeStrict(transport.SentFrames.Last());
+        Assert.Equal(MessageTypes.RpcCancel, ack.MessageType);
+        Assert.Equal(0UL, ack.CorrelationId);
+        Assert.Equal([3, .. correlationId], ack.Payload.ToArray());
+    }
+
+    [Fact]
     public void ShouldReturnBufferedCreditGivenReadAndDiscard()
     {
         // Arrange

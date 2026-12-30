@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using Cntryl.Fitz.Domains.Rpc;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
@@ -25,6 +26,7 @@ sealed class FitzConnection : IAsyncDisposable
     readonly Func<ITransport> _transportFactory;
     readonly Multiplexer _multiplexer;
     readonly BufferBudget _sendBudget;
+    readonly BufferBudget _rpcCleanupBudget;
     readonly BufferBudget _oneWayBudget;
     internal BufferBudget ReceiveBudget { get; }
     readonly ConnectionTelemetry _telemetry;
@@ -95,7 +97,10 @@ sealed class FitzConnection : IAsyncDisposable
             _requestMetrics = new RequestMetrics(meter, Time, ReadAdmission);
 
         var frameAllowance = BufferBudget.FrameCharge(config.MaxFrameSize);
-        _sendBudget = new BufferBudget(config.MaxBufferedSendBytes, 2 * frameAllowance);
+        var cleanupAllowance = Math.Max(BufferBudget.FrameCharge(FrameCodec.MaxHeaderSize + 1 + RpcWire.CorrelationIdLength),
+            frameAllowance / 4);
+        _rpcCleanupBudget = new BufferBudget(cleanupAllowance);
+        _sendBudget = new BufferBudget(config.MaxBufferedSendBytes - cleanupAllowance, 2 * frameAllowance - cleanupAllowance);
         ReceiveBudget = new BufferBudget(config.MaxBufferedReceiveBytes, frameAllowance);
         _oneWayBudget = new BufferBudget(2L + config.MaxRequestQueueSize, reserved: 1);
         _multiplexer = new Multiplexer(
@@ -238,6 +243,9 @@ sealed class FitzConnection : IAsyncDisposable
 
     internal void InvalidateSubscriptionSession(Exception cause, CancellationToken session) =>
         ScheduleConnectionLossForSession(new ConnectionException("The broker subscription state could not be confirmed.", cause), session);
+
+    internal void InvalidateRpcCleanupSession(Exception cause, CancellationToken session) =>
+        ScheduleConnectionLossForSession(new ConnectionException("The RPC worker could not acknowledge cleanup.", cause), session);
 
     void ScheduleConnectionLossForSession(Exception cause, CancellationToken session)
     {
@@ -936,6 +944,42 @@ sealed class FitzConnection : IAsyncDisposable
         catch
         {
             slot.Dispose();
+            throw;
+        }
+    }
+
+    // A cleanup acknowledgment is owed to the broker even when the one-way send queue is full.
+    internal async Task SendRpcCleanupAckAsync(ReadOnlyMemory<byte> correlationId, CancellationToken session)
+    {
+        ArgumentOutOfRangeException.ThrowIfNotEqual(correlationId.Length, RpcWire.CorrelationIdLength);
+        var (transport, _, frameLimit) = CaptureTransportSession(session);
+        Span<byte> payload = stackalloc byte[1 + RpcWire.CorrelationIdLength];
+        payload[0] = 3;
+        correlationId.Span.CopyTo(payload[1..]);
+        var credit = _rpcCleanupBudget.Take(BufferBudget.FrameCharge(ValidateFramePayload(payload.Length, frameLimit)));
+        byte[] frame;
+
+        try
+        {
+            frame = FrameCodec.Encode(MessageTypes.RpcCancel, payload, flags: 0, correlationId: 0, frameLimit);
+        }
+        catch
+        {
+            credit.Dispose();
+            throw;
+        }
+
+        var started = _requestMetrics?.Start() ?? 0;
+
+        try
+        {
+            await SendFrameAsync(transport, frame, rpc: null, slot: default, onWriteAttempt: null, credit,
+                oneWay: null, onSession: null, session, ct: session).ConfigureAwait(false);
+            _requestMetrics?.Complete(MessageTypes.RpcCancel, started, "sent");
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            _requestMetrics?.CompleteFailure(MessageTypes.RpcCancel, started, error);
             throw;
         }
     }
