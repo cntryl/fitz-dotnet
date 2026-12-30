@@ -952,6 +952,7 @@ sealed class FitzConnection : IAsyncDisposable
     internal async Task SendRpcCleanupAckAsync(ReadOnlyMemory<byte> correlationId, CancellationToken session)
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(correlationId.Length, RpcWire.CorrelationIdLength);
+        var started = _requestMetrics?.Start() ?? 0;
         var (transport, _, frameLimit) = CaptureTransportSession(session);
         Span<byte> payload = stackalloc byte[1 + RpcWire.CorrelationIdLength];
         payload[0] = 3;
@@ -970,8 +971,6 @@ sealed class FitzConnection : IAsyncDisposable
             sharedAdmission?.Dispose();
             throw;
         }
-
-        var started = _requestMetrics?.Start() ?? 0;
 
         try
         {
