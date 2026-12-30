@@ -11,10 +11,8 @@ namespace Cntryl.Fitz.Domains.Rpc;
 /// the most specific matching worker within its concurrency limit, and handles cancellation.
 /// </summary>
 /// <remarks>
-/// An inbound request moves through three states, all tracked under one lock: <em>queued</em>
-/// (received, waiting for the dispatcher), <em>claimed</em> (taken by the dispatcher, until its
-/// cleanup is done), and <em>active</em> (claimed and running, cancellable). A broker cancellation
-/// removes a queued request, marks a claimed one so it starts cancelled, and cancels an active one.
+/// An inbound request is queued until the dispatcher claims it. A broker cancellation removes a
+/// queued request or signals the claimed invocation, including while its final reply is pending.
 /// Every request the dispatcher took ends with one terminal response, unless the broker cancelled
 /// it, and then a cleanup acknowledgement to the broker.
 /// </remarks>
@@ -48,10 +46,9 @@ sealed class RpcWorkerHost : IDisposable
     readonly Dictionary<string, LocalWorker> _workers = [with(StringComparer.Ordinal)];
     readonly Dictionary<string, Task> _withdrawals = [with(StringComparer.Ordinal)];
     readonly Dictionary<Guid, QueuedInvocation> _queued = [];
-    readonly HashSet<Guid> _claimed = [];
-    readonly HashSet<Guid> _cancelled = [];
-    readonly Dictionary<Guid, CancellationTokenSource> _active = [];
+    readonly Dictionary<Guid, CancellationTokenSource> _claimed = [];
     TaskCompletionSource _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    int _invocationCount;
     int _waitingCount;
     IDisposable? _requestRegistration;
     IDisposable? _reconnectRegistration;
@@ -231,32 +228,23 @@ sealed class RpcWorkerHost : IDisposable
     /// <summary>Applies a broker cancellation to the request with <paramref name="invocationId"/>.</summary>
     internal void Cancel(Guid invocationId)
     {
-        CancellationTokenSource? active = null;
         QueuedInvocation? discarded = null;
         lock (_sync)
         {
             if (_disposed)
                 return;
 
-            if (_claimed.Contains(invocationId))
+            if (_claimed.TryGetValue(invocationId, out var cancellation))
             {
-                _cancelled.Add(invocationId);
-                _active.TryGetValue(invocationId, out active);
-
-                if (active is null)
-                    return;
+                // CancelAsync marks the token before dispatching its callbacks.
+                _ = CancelAsync(cancellation);
+                return;
             }
-            else if (_queued.Remove(invocationId, out discarded))
+
+            if (_queued.Remove(invocationId, out discarded))
             {
                 discarded.Discard();
             }
-        }
-
-
-        if (active is not null)
-        {
-            _ = CancelAsync(active);
-            return;
         }
 
         // The broker closes this session unless every cancellation is acknowledged, so one for an
@@ -271,7 +259,7 @@ sealed class RpcWorkerHost : IDisposable
     /// <summary>Drops every worker and cancels running invocations.</summary>
     public void Dispose()
     {
-        CancellationTokenSource[] active;
+        CancellationTokenSource[] claimed;
         lock (_sync)
         {
             if (_disposed)
@@ -284,9 +272,7 @@ sealed class RpcWorkerHost : IDisposable
             _reconnectRegistration?.Dispose();
             _reconnectRegistration = null;
             _workers.Clear();
-            active = [.. _active.Values];
-            _active.Clear();
-            _cancelled.Clear();
+            claimed = [.. _claimed.Values];
             _claimed.Clear();
 
             foreach (var queued in _queued.Values)
@@ -295,7 +281,7 @@ sealed class RpcWorkerHost : IDisposable
             _queued.Clear();
         }
 
-        foreach (var cancellation in active)
+        foreach (var cancellation in claimed)
             _ = CancelAsync(cancellation);
     }
 
@@ -365,7 +351,7 @@ sealed class RpcWorkerHost : IDisposable
 
                 if (matched)
                 {
-                    if (!_queued.TryAdd(queued.Id, queued))
+                    if (_claimed.ContainsKey(queued.Id) || !_queued.TryAdd(queued.Id, queued))
                     {
                         return;
                     }
@@ -377,7 +363,7 @@ sealed class RpcWorkerHost : IDisposable
 
             if (!matched)
             {
-                _ = RejectUnmatchedAsync(request.CorrelationId, connectionClosed);
+                _ = RejectUnmatchedAsync(request, connectionClosed);
                 return;
             }
 
@@ -405,6 +391,7 @@ sealed class RpcWorkerHost : IDisposable
     {
         RpcInboundRequest request;
         BufferBudget.Credit credit;
+        CancellationTokenSource cancellation;
         lock (_sync)
         {
             if (!_queued.Remove(queued.Id) || queued.Request is not { } claimed)
@@ -414,30 +401,39 @@ sealed class RpcWorkerHost : IDisposable
             queued.Request = null;
             credit = queued.Credit;
             queued.Credit = default;
-            _claimed.Add(queued.Id);
+            cancellation = new CancellationTokenSource();
+            _claimed.Add(queued.Id, cancellation);
         }
+
+        using var cancellationScope = cancellation;
 
         try
         {
             if (Operations.RpcProcess.IsEnabled)
-                await ObserveProcessingAsync(request, queued, reject, ct).ConfigureAwait(false);
+                await ObserveProcessingAsync(request, queued, reject, cancellation.Token, ct).ConfigureAwait(false);
             else
-                await ProcessAsync(request, queued, reject, ct).ConfigureAwait(false);
+                await ProcessAsync(request, queued, reject, cancellation.Token, ct).ConfigureAwait(false);
         }
         finally
         {
             credit.Dispose();
-            Forget(request.InvocationId);
-            await SendCleanupAckAsync(queued.CorrelationId, queued.ConnectionClosed).ConfigureAwait(false);
+            await AcknowledgeAndForgetAsync(request.InvocationId, queued.CorrelationId, queued.ConnectionClosed, cancellation.Token)
+                .ConfigureAwait(false);
         }
     }
 
-    Task ProcessAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct) =>
+    Task ProcessAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken brokerCancellation, CancellationToken ct) =>
         reject
-            ? RejectAsync(request.CorrelationId, Busy(), queued.ConnectionClosed)
-            : InvokeAsync(request, queued.ReceivedAt, queued.ConnectionClosed, ct);
+            ? RejectAsync(request.CorrelationId, Busy(), queued.ConnectionClosed, brokerCancellation)
+            : InvokeAsync(request, queued.ReceivedAt, queued.ConnectionClosed, brokerCancellation, ct);
 
-    async Task ObserveProcessingAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct)
+    async Task ObserveProcessingAsync(
+        RpcInboundRequest request,
+        QueuedInvocation queued,
+        bool reject,
+        CancellationToken brokerCancellation,
+        CancellationToken ct
+    )
     {
         // Without a remote parent the span starts a new trace, not a child of whatever the
         // dispatcher's thread happened to capture. Returning restores the ambient activity.
@@ -448,13 +444,14 @@ sealed class RpcWorkerHost : IDisposable
         if (reject)
             operation.Fail(FitzErrorCodes.RpcBackpressure);
 
-        await ProcessAsync(request, queued, reject, ct).ConfigureAwait(false);
+        await ProcessAsync(request, queued, reject, brokerCancellation, ct).ConfigureAwait(false);
     }
 
     async Task InvokeAsync(
         RpcInboundRequest request,
         long receivedAt,
         CancellationToken connectionClosed,
+        CancellationToken brokerCancellation,
         CancellationToken ct
     )
     {
@@ -470,21 +467,17 @@ sealed class RpcWorkerHost : IDisposable
             using var invocation = CancellationTokenSource.CreateLinkedTokenSource(
                 ct,
                 connectionClosed,
+                brokerCancellation,
                 budget?.Token ?? CancellationToken.None);
 
-            bool cancelledBeforeStart;
             lock (_sync)
-            {
-                cancelledBeforeStart = _cancelled.Contains(request.InvocationId);
-                _active[request.InvocationId] = invocation;
-            }
+                _invocationCount++;
 
             LocalWorker? reserved = null;
-            bool cancelledByBroker;
 
             try
             {
-                if (cancelledBeforeStart || remaining == TimeSpan.Zero)
+                if (remaining == TimeSpan.Zero)
                     await invocation.CancelAsync().ConfigureAwait(false);
 
                 try
@@ -495,7 +488,7 @@ sealed class RpcWorkerHost : IDisposable
                     {
                         FitzOperation.Performing(Operations.RpcProcess)?.Fail(FitzErrorCodes.RpcBackpressure);
                         ReportSaturated();
-                        await RejectAsync(request.CorrelationId, Busy(), connectionClosed).ConfigureAwait(false);
+                        await RejectAsync(request.CorrelationId, Busy(), connectionClosed, brokerCancellation).ConfigureAwait(false);
                         return;
                     }
 
@@ -519,7 +512,7 @@ sealed class RpcWorkerHost : IDisposable
                     var failure = RanOutOfTime(error)
                         ? RpcWire.EncodeTerminalError(FitzErrorCodes.RpcTimeout, "Local RPC worker ran out of time", errorClass: 7)
                         : RpcWire.EncodeTerminalError(FitzErrorCodes.RpcBackendError, "Local RPC worker failed");
-                    await writer.TryEndAsync(failure).ConfigureAwait(false);
+                    await writer.TryEndAsync(failure, brokerCancellation).ConfigureAwait(false);
                 }
                 catch (Exception sendError) when (ExceptionPolicy.IsRecoverable(sendError))
                 {
@@ -534,10 +527,7 @@ sealed class RpcWorkerHost : IDisposable
             {
                 lock (_sync)
                 {
-                    // Waiting invocations are cancellation targets too; always remove them,
-                    // including failures before a worker could be reserved.
-                    _active.Remove(request.InvocationId);
-                    cancelledByBroker = _cancelled.Contains(request.InvocationId);
+                    _invocationCount--;
 
                     if (reserved is not null)
                     {
@@ -548,10 +538,11 @@ sealed class RpcWorkerHost : IDisposable
             }
 
             // The broker already answered the caller of a call it cancelled.
-            if (writer.IsEnded || cancelledByBroker || connectionClosed.IsCancellationRequested)
+            if (writer.IsEnded || brokerCancellation.IsCancellationRequested || connectionClosed.IsCancellationRequested)
                 return;
 
-            await EndUnfinishedAsync(writer, TimedOut(), reserved is not null, invocation.IsCancellationRequested).ConfigureAwait(false);
+            await EndUnfinishedAsync(writer, TimedOut(), reserved is not null, invocation.IsCancellationRequested, brokerCancellation)
+                .ConfigureAwait(false);
 
             bool TimedOut() =>
                 ct.IsCancellationRequested || remaining == TimeSpan.Zero || budget is { IsCancellationRequested: true };
@@ -570,7 +561,7 @@ sealed class RpcWorkerHost : IDisposable
 
     // Ends a response the handler left open. Otherwise the caller waits for the broker's deadline,
     // and the broker then waits for a cleanup acknowledgement it already discarded.
-    async Task EndUnfinishedAsync(RpcResponseWriter writer, bool timedOut, bool started, bool cancelled)
+    async Task EndUnfinishedAsync(RpcResponseWriter writer, bool timedOut, bool started, bool cancelled, CancellationToken brokerCancellation)
     {
         // A handler that never started applied nothing, so the call is safe to repeat.
         var effect = started ? (byte)1 : (byte)0;
@@ -579,7 +570,7 @@ sealed class RpcWorkerHost : IDisposable
             ? RpcWire.EncodeTerminalError(code, "Local RPC worker did not finish in time", errorClass: 7, effect)
             : RpcWire.EncodeTerminalError(code, "Local RPC worker did not end its response", errorClass: 6, effect);
 
-        if (!await writer.TryEndAsync(error).ConfigureAwait(false))
+        if (!await writer.TryEndAsync(error, brokerCancellation).ConfigureAwait(false))
             return;
 
         FitzOperation.Performing(Operations.RpcProcess)?.Fail(code);
@@ -706,16 +697,6 @@ sealed class RpcWorkerHost : IDisposable
         var previous = _availability;
         _availability = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         previous.TrySetResult();
-    }
-
-    void Forget(Guid invocationId)
-    {
-        lock (_sync)
-        {
-            _queued.Remove(invocationId);
-            _claimed.Remove(invocationId);
-            _cancelled.Remove(invocationId);
-        }
     }
 
     void RemoveLocked(string pattern)
@@ -869,37 +850,89 @@ sealed class RpcWorkerHost : IDisposable
         RpcWire.EncodeTerminalError(FitzErrorCodes.RpcBackpressure, "Local RPC worker is overloaded", errorClass: 5, effect: 0);
 
     // The broker still routes here, for example while a worker is being withdrawn.
-    async Task RejectUnmatchedAsync(byte[] correlationId, CancellationToken connectionClosed)
-    {
-        await RejectAsync(
-            correlationId,
+    Task RejectUnmatchedAsync(RpcInboundRequest request, CancellationToken connectionClosed) =>
+        RejectAndAcknowledgeAsync(
+            request.InvocationId,
+            request.CorrelationId,
             RpcWire.EncodeTerminalError(FitzErrorCodes.RpcRouteNotRegistered, "No local RPC worker matches the route", errorClass: 9, effect: 0),
-            connectionClosed).ConfigureAwait(false);
-        await SendCleanupAckAsync(correlationId, connectionClosed).ConfigureAwait(false);
-    }
+            connectionClosed);
 
-    async Task RejectBusyAsync(Guid id, CancellationToken connectionClosed)
+    Task RejectBusyAsync(Guid id, CancellationToken connectionClosed) =>
+        RejectAndAcknowledgeAsync(id, RpcWire.GuidToNetworkBytes(id), Busy(), connectionClosed);
+
+    async Task RejectAndAcknowledgeAsync(Guid id, byte[] correlationId, byte[] error, CancellationToken connectionClosed)
     {
-        var correlationId = RpcWire.GuidToNetworkBytes(id);
-        await RejectAsync(correlationId, Busy(), connectionClosed).ConfigureAwait(false);
-        await SendCleanupAckAsync(correlationId, connectionClosed).ConfigureAwait(false);
+        using var cancellation = new CancellationTokenSource();
+
+        lock (_sync)
+        {
+            if (_disposed || connectionClosed.IsCancellationRequested || _queued.ContainsKey(id) || !_claimed.TryAdd(id, cancellation))
+                return;
+        }
+
+        try
+        {
+            await RejectAsync(correlationId, error, connectionClosed, cancellation.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            await AcknowledgeAndForgetAsync(id, correlationId, connectionClosed, cancellation.Token).ConfigureAwait(false);
+        }
     }
 
     // Ends a request that no handler ran. A lost reply only means that the caller times out.
-    async Task RejectAsync(byte[] correlationId, byte[] error, CancellationToken connectionClosed)
+    async Task RejectAsync(byte[] correlationId, byte[] error, CancellationToken connectionClosed, CancellationToken brokerCancellation)
     {
         try
         {
             var writer = new RpcResponseWriter(_send, correlationId, connectionClosed, _connection);
             await using var writerScope = writer.ConfigureAwait(false);
-            await writer.TryEndAsync(error).ConfigureAwait(false);
+            await writer.TryEndAsync(error, brokerCancellation).ConfigureAwait(false);
         }
         catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
         {
         }
     }
 
-    async Task SendCleanupAckAsync(byte[] correlationId, CancellationToken connectionClosed)
+    async Task AcknowledgeAndForgetAsync(
+        Guid id,
+        byte[] correlationId,
+        CancellationToken connectionClosed,
+        CancellationToken brokerCancellation
+    )
+    {
+        var write = brokerCancellation.IsCancellationRequested ? null : new CleanupAckWrite(brokerCancellation);
+        var forgotten = false;
+
+        try
+        {
+            await SendCleanupAckAsync(correlationId, connectionClosed, write).ConfigureAwait(false);
+
+            lock (_sync)
+            {
+                // Older brokers can discard an acknowledgment sent before forwarding cancellation.
+                // Wait for the first send to settle before taking capacity for a second one.
+                if (_disposed || !brokerCancellation.IsCancellationRequested || write is not { StartedBeforeCancellation: true })
+                {
+                    _claimed.Remove(id);
+                    forgotten = true;
+                    return;
+                }
+            }
+
+            await SendCleanupAckAsync(correlationId, connectionClosed).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!forgotten)
+            {
+                lock (_sync)
+                    _claimed.Remove(id);
+            }
+        }
+    }
+
+    async Task SendCleanupAckAsync(byte[] correlationId, CancellationToken connectionClosed, IWriteObserver? observer = null)
     {
         if (connectionClosed.IsCancellationRequested)
             return;
@@ -908,13 +941,14 @@ sealed class RpcWorkerHost : IDisposable
         {
             if (_connection is { } connection)
             {
-                await connection.SendRpcCleanupAckAsync(correlationId, connectionClosed).ConfigureAwait(false);
+                await connection.SendRpcCleanupAckAsync(correlationId, connectionClosed, observer).ConfigureAwait(false);
                 return;
             }
 
             using var ack = new BinaryBufferWriter();
             ack.WriteU8(3);
             ack.WriteBytes(correlationId);
+            observer?.WriteStarted();
             await _send(MessageTypes.RpcCancel, ack.WrittenMemory, connectionClosed, connectionClosed).ConfigureAwait(false);
         }
         catch (RequestQueueFullException exception)
@@ -926,6 +960,13 @@ sealed class RpcWorkerHost : IDisposable
         {
             ReportError(exception);
         }
+    }
+
+    sealed class CleanupAckWrite(CancellationToken brokerCancellation) : IWriteObserver
+    {
+        internal bool StartedBeforeCancellation { get; private set; }
+
+        public void WriteStarted() => StartedBeforeCancellation = !brokerCancellation.IsCancellationRequested;
     }
 
     async Task CancelAsync(CancellationTokenSource cancellation)
@@ -964,7 +1005,7 @@ sealed class RpcWorkerHost : IDisposable
         {
             waiting = _waitingCount;
             // The refused request is still tracked, but it is neither running nor waiting.
-            running = Math.Max(0, _active.Count - waiting - 1);
+            running = Math.Max(0, _invocationCount - waiting - 1);
         }
 
         try

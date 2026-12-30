@@ -824,11 +824,12 @@ sealed class FitzConnection : IAsyncDisposable
         CancellationToken? expectedSession = null,
         Action? onWriteAttempt = null,
         OneWayAdmission? oneWay = null,
-        Action<CancellationToken>? onSession = null
+        Action<CancellationToken>? onSession = null,
+        bool cancelBeforeWriteOnly = false
     )
         => _requestMetrics is { } metrics
-            ? MeasureSendAsync(metrics, messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, ct)
-            : ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, ct);
+            ? MeasureSendAsync(metrics, messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, cancelBeforeWriteOnly, ct)
+            : ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, cancelBeforeWriteOnly, ct);
 
     async ValueTask<CancellationToken> MeasureSendAsync(
         RequestMetrics metrics,
@@ -839,6 +840,7 @@ sealed class FitzConnection : IAsyncDisposable
         Action? onWriteAttempt,
         OneWayAdmission? oneWay,
         Action<CancellationToken>? onSession,
+        bool cancelBeforeWriteOnly,
         CancellationToken ct
     )
     {
@@ -846,7 +848,8 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
-            var session = await ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, ct).ConfigureAwait(false);
+            var session = await ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession,
+                cancelBeforeWriteOnly, ct).ConfigureAwait(false);
             metrics.Complete(messageType, started, "sent");
             return session;
         }
@@ -869,6 +872,7 @@ sealed class FitzConnection : IAsyncDisposable
         Action? onWriteAttempt,
         OneWayAdmission? oneWay,
         Action<CancellationToken>? onSession,
+        bool cancelBeforeWriteOnly,
         CancellationToken ct
     )
     {
@@ -890,12 +894,14 @@ sealed class FitzConnection : IAsyncDisposable
                 : default;
             var (transport, session, frame, rpc, credit) = PrepareSend(messageType, payload, correlate, expectedSession, slot, oneWay);
             oneWay?.Retain();
-            var send = SendFrameAsync(transport, frame, rpc, slot, onWriteAttempt, credit, oneWay, onSession, session, ct);
+            var send = SendFrameAsync(transport, frame, rpc, slot, onWriteAttempt, credit, oneWay, onSession, session, ct,
+                cancelBeforeWriteOnly);
 
             try
             {
-                // An RPC call reports whether its frame went out, so it waits for a started write.
-                await (onWriteAttempt is null ? send.WaitAsync(ct) : send).ConfigureAwait(false);
+                // The RPC caller needs its write outcome. The worker waits for a started final
+                // reply to settle before acknowledging cleanup.
+                await (onWriteAttempt is null && !cancelBeforeWriteOnly ? send.WaitAsync(ct) : send).ConfigureAwait(false);
                 return session;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -952,7 +958,7 @@ sealed class FitzConnection : IAsyncDisposable
     }
 
     // A cleanup acknowledgment is owed to the broker even when the one-way send queue is full.
-    internal async Task SendRpcCleanupAckAsync(ReadOnlyMemory<byte> correlationId, CancellationToken session)
+    internal async Task SendRpcCleanupAckAsync(ReadOnlyMemory<byte> correlationId, CancellationToken session, IWriteObserver? observer = null)
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(correlationId.Length, RpcWire.CorrelationIdLength);
         var started = _requestMetrics?.Start() ?? 0;
@@ -978,7 +984,7 @@ sealed class FitzConnection : IAsyncDisposable
         try
         {
             await SendFrameAsync(transport, frame, rpc: null, slot: default, onWriteAttempt: null, credit,
-                oneWay: sharedAdmission, onSession: null, session, ct: session).ConfigureAwait(false);
+                oneWay: sharedAdmission, onSession: null, session, ct: session, writeObserver: observer).ConfigureAwait(false);
             _requestMetrics?.Complete(MessageTypes.RpcCancel, started, "sent");
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
@@ -1019,7 +1025,9 @@ sealed class FitzConnection : IAsyncDisposable
         OneWayAdmission? oneWay,
         Action<CancellationToken>? onSession,
         CancellationToken session,
-        CancellationToken ct
+        CancellationToken ct,
+        bool cancelBeforeWriteOnly = false,
+        IWriteObserver? writeObserver = null
     )
     {
         using var frameCredit = credit;
@@ -1028,20 +1036,24 @@ sealed class FitzConnection : IAsyncDisposable
         if (rpc is { } held)
             _multiplexer.HoldRpcSlot(held, slot, session);
 
+        var writeCancellation = ct;
+
         try
         {
             onSession?.Invoke(session);
 
             if (transport is ITrackedTransport tracked)
             {
-                var observer = onWriteAttempt is null ? WriteObserver.None : new WriteObserver(onWriteAttempt);
+                var observer = writeObserver ?? (onWriteAttempt is null ? WriteObserver.None : new WriteObserver(onWriteAttempt));
                 await tracked.SendAsync(frame, observer, session, ct).ConfigureAwait(false);
             }
             else
             {
                 ct.ThrowIfCancellationRequested();
                 onWriteAttempt?.Invoke();
-                await transport.SendAsync(frame, ct).ConfigureAwait(false);
+                writeObserver?.WriteStarted();
+                writeCancellation = cancelBeforeWriteOnly ? session : ct;
+                await transport.SendAsync(frame, writeCancellation).ConfigureAwait(false);
             }
         }
         catch (Exception error)
@@ -1050,7 +1062,7 @@ sealed class FitzConnection : IAsyncDisposable
                 _multiplexer.ReleaseRpcSlot(unsent);
 
             if (error is TransportSendCanceledException or not OperationCanceledException
-                || !(ct.IsCancellationRequested || session.IsCancellationRequested))
+                || !(writeCancellation.IsCancellationRequested || session.IsCancellationRequested))
             {
                 ScheduleConnectionLoss(error, transport);
             }

@@ -6,10 +6,9 @@ namespace Cntryl.Fitz.Runtime;
 
 // Tracks the bytes that remain in a channel. Reading transfers the credit to the consumer,
 // which can release it immediately or keep it for the lifetime of an active callback.
-// When the budget runs out it may empty the channel. A reader then gets an error in place of what
-// it lost, unless the channel is lossy and drops entries anyway. The channel becomes reclaimable
-// once reclaimFrom entries wait in it, so that short-lived channels need no registration.
-sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool lossy = false, int reclaimFrom = 1) : IReclaimableBuffer
+// When the budget runs out it may empty the channel and report the loss to its reader. A lossy
+// channel first gives up older entries while it can still keep its latest entry.
+sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool lossy = false) : IReclaimableBuffer
 {
     readonly QueuedCredits? _queued = budget is null ? null : new();
     SubscriptionBackpressureException? _lost;
@@ -19,7 +18,7 @@ sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool l
     /// <summary>Runs after the budget emptied and ended the channel. It must not block or take a lock.</summary>
     internal Action<Exception>? OnReclaimed { get; set; }
 
-    bool IReclaimableBuffer.IsEnded => Volatile.Read(ref _ended);
+    public bool IsEnded => Volatile.Read(ref _ended);
 
     long IReclaimableBuffer.HeldBytes
     {
@@ -30,22 +29,24 @@ sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool l
         }
     }
 
-    void IReclaimableBuffer.Reclaim()
+    void IReclaimableBuffer.Reclaim(long bytesNeeded)
     {
-        if (lossy)
-        {
-            Discard();
-            return;
-        }
+        SubscriptionBackpressureException error;
 
-        var error = new SubscriptionBackpressureException(
-            "Unread messages were discarded because the shared Fitz receive buffer is full.");
         lock (_queued!.Gate)
         {
-            if (_queued.Entries.Count == 0)
+            while (lossy && bytesNeeded > 0 && _queued.Entries.Count > 1 && TryRead(out _, out var credit))
+            {
+                bytesNeeded -= credit.Bytes;
+                credit.Dispose();
+            }
+
+            if (bytesNeeded <= 0 || _queued.Entries.Count == 0)
                 return;
 
             // An earlier end stays the outcome, but the reader must still learn of the loss.
+            error = new SubscriptionBackpressureException(
+                "Unread messages were discarded because the shared Fitz receive buffer is full.");
             Volatile.Write(ref _lost, error);
             Complete(error);
             Discard();
@@ -68,7 +69,7 @@ sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool l
         }
 
         // Taken outside the queue's lock, because the budget may have to empty other queues.
-        if (!budget.TryTake(bytes, false, out var taken, requester: this))
+        if (!TryReserve(bytes, out var taken))
             return false;
 
         if (TryEnqueue(value, taken))
@@ -78,23 +79,47 @@ sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool l
         return false;
     }
 
+    internal bool TryReserve(long bytes, out BufferBudget.Credit credit)
+    {
+        credit = default;
+        return !IsEnded && (budget is null || budget.TryTake(bytes, control: false, out credit, requester: this));
+    }
+
     /// <summary>Writes a value, dropping the oldest ones to make room.</summary>
     /// <param name="value">The value to write.</param>
     /// <param name="bytes">What the value takes from the budget.</param>
     /// <returns>Whether the value was written. If not, no older value is left either.</returns>
     internal bool TryWriteDroppingOldest(T value, long bytes)
     {
-        BufferBudget.Credit credit = default;
+        if (_queued is null)
+            return WriteLatest(value, bytes);
 
-        while (!TryWrite(value, bytes, ref credit))
+        lock (_queued.Gate)
+            return WriteLatest(value, bytes);
+    }
+
+    bool WriteLatest(T value, long bytes)
+    {
+        while (!IsEnded)
         {
+            BufferBudget.Credit credit = default;
+
+            // These updates can give up their own entries. They never evict another reader.
+            if (budget is null || budget.TryTakeWithoutReclaim(bytes, out credit))
+            {
+                if (TryEnqueue(value, credit))
+                    return true;
+
+                credit.Dispose();
+            }
+
             if (!TryRead(out _, out var discarded))
-                return false;
+                return budget is null && channel.Writer.TryWrite(value);
 
             discarded.Dispose();
         }
 
-        return true;
+        return false;
     }
 
     bool TryEnqueue(T value, BufferBudget.Credit credit)
@@ -110,7 +135,7 @@ sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool l
             _queued.Entries.Enqueue(credit);
             _queued.Bytes += credit.Bytes;
 
-            if (!_registered && _queued.Entries.Count >= reclaimFrom)
+            if (!_registered)
             {
                 _registered = true;
                 budget!.Register(this);

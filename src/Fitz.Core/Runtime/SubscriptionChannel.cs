@@ -11,6 +11,7 @@ namespace Cntryl.Fitz.Runtime;
 sealed class SubscriptionChannel<T> : IDisposable
 {
     readonly BufferedChannel<T> _channel;
+    readonly BufferBudget? _budget;
     // Makes ending the channel and posting to it one order, so the first outcome is the only one.
     readonly Lock _gate = new();
     BufferedError? _terminalError;
@@ -18,13 +19,18 @@ sealed class SubscriptionChannel<T> : IDisposable
 
     internal SubscriptionChannel(int capacity = SubscriptionRegistration<T>.DefaultCapacity, BufferBudget? budget = null)
     {
+        _budget = budget;
         _channel = new BufferedChannel<T>(Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
         {
             SingleReader = false,
             SingleWriter = true,
             FullMode = BoundedChannelFullMode.Wait,
-        }), budget, reclaimFrom: 2);
+        }), budget);
     }
+
+    internal bool TryReserve(long bytes, out BufferBudget.Credit credit) => _channel.TryReserve(bytes, out credit);
+
+    internal void SetReclaimHandler(Action<Exception>? handler) => _channel.OnReclaimed = handler;
 
     /// <summary>
     /// Posts a notification to the channel. Called by Multiplexer notification handler.
@@ -121,6 +127,7 @@ sealed class SubscriptionChannel<T> : IDisposable
             {
                 // Finish the data queue first. The caller observes this error after its accepted prefix.
                 _terminalError = new BufferedError(error, credit);
+                _budget?.Register(_terminalError);
                 credit = default;
                 error = null;
             }
@@ -131,12 +138,12 @@ sealed class SubscriptionChannel<T> : IDisposable
 
     void ThrowTerminalError()
     {
-        _channel.ThrowIfLost();
         using var error = TakeTerminalError();
+        _channel.ThrowIfLost();
 
         if (error is not null)
         {
-            ExceptionDispatchInfo.Throw(error.Exception);
+            ExceptionDispatchInfo.Throw(error.Consume());
         }
     }
 
@@ -150,16 +157,34 @@ sealed class SubscriptionChannel<T> : IDisposable
         }
     }
 
-    sealed class BufferedError(Exception error, BufferBudget.Credit credit) : IDisposable
+    sealed class BufferedError(Exception error, BufferBudget.Credit credit) : IDisposable, IReclaimableBuffer
     {
-        internal Exception Exception => error;
+        Exception? _exception = error;
 
-        ~BufferedError() => credit.Dispose();
+        bool IReclaimableBuffer.IsEnded => true;
+        long IReclaimableBuffer.HeldBytes => Volatile.Read(ref _exception) is not null ? credit.Bytes : 0;
+
+        void IReclaimableBuffer.Reclaim(long bytesNeeded) => Take();
+
+        ~BufferedError() => Take();
+
+        internal Exception Consume() => Take() ?? new SubscriptionBackpressureException(
+            "The final RPC error was discarded because the shared Fitz receive buffer is full.");
 
         public void Dispose()
         {
-            credit.Dispose();
+            Take();
             GC.SuppressFinalize(this);
+        }
+
+        Exception? Take()
+        {
+            var taken = Interlocked.Exchange(ref _exception, null);
+
+            if (taken is not null)
+                credit.Dispose();
+
+            return taken;
         }
     }
 }

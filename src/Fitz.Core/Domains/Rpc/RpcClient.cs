@@ -273,10 +273,13 @@ sealed class RpcClient : IRpcClient, IDisposable
         var correlationId = Guid.NewGuid();
         var correlationBytes = RpcWire.GuidToNetworkBytes(correlationId);
         var channel = new SubscriptionChannel<RpcResponseFrame>(_responseBufferCapacity, _connection?.ReceiveBudget);
-        var call = new RpcCallState(channel, cancellation, deadline);
+        var call = new RpcCallState(this, correlationId, channel, cancellation, deadline);
         Task<CancellationToken>? canceledSend = null;
         var connectionClosedToken = CancellationToken.None;
         byte cancellationReason = 1;
+
+        if (_connection is not null)
+            channel.SetReclaimHandler(call.OnReclaimed);
 
         try
         {
@@ -549,8 +552,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             {
                 var bytes = BufferBudget.FrameCharge(responseBody.Length * (streamEnd ? 2 : 1));
 
-                if (!(streamEnd && responseBody.IsEmpty) && _connection is { } connection &&
-                    !connection.ReceiveBudget.TryTake(bytes, false, out credit))
+                if (!(streamEnd && responseBody.IsEmpty) && !call.Channel.TryReserve(bytes, out credit))
                 {
                     OverflowResponse(correlationId, call, streamEnd);
                     return;
@@ -940,6 +942,8 @@ sealed class RpcClient : IRpcClient, IDisposable
     }
 
     sealed class RpcCallState(
+        RpcClient owner,
+        Guid correlationId,
         SubscriptionChannel<RpcResponseFrame> channel,
         TaskCompletionSource<RpcCancellationOutcome> cancellation,
         CallDeadline deadline
@@ -964,6 +968,15 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         internal bool TryFinish() => Interlocked.Exchange(ref _finished, 1) == 0;
 
+        internal void OnReclaimed(Exception error) => _ = BackgroundLoop.Run(CancelReclaimedCall);
+
+        Task CancelReclaimedCall()
+        {
+            // Reclamation holds the budget lock. Do routing and cancellation on a separate worker.
+            owner.OverflowResponse(correlationId, this, streamEnd: false);
+            return Task.CompletedTask;
+        }
+
         internal void AttachSessionRegistration(CancellationTokenRegistration registration)
         {
             lock (_gate)
@@ -981,6 +994,8 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         internal void ReleaseSessionRegistration()
         {
+            Channel.SetReclaimHandler(null);
+
             lock (_gate)
             {
                 _detached = true;

@@ -123,6 +123,103 @@ public sealed class RpcFinalBodyDecodingTests
         }
     }
 
+    [Fact]
+    public async Task ShouldKeepAcceptedResponseGivenNextFrameExceedsSharedReceiveBudget()
+    {
+        // Arrange
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var transport = new TestQueuedTransport();
+        await using var connection = new FitzConnection(new ClientConfig(transport.Url)
+        {
+            MaxFrameSize = 512,
+            MaxBufferedReceiveBytes = 2560,
+        }, () => transport);
+        using var rpc = new RpcClient(connection);
+        var forwarded = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        transport.AfterSend = count =>
+        {
+            var sent = FrameCodec.DecodeStrict(transport.SentFrames[count - 1]);
+
+            if (sent.MessageType == MessageTypes.RpcRequest)
+            {
+                Reply(transport, sent, 0, "first"u8, isEnd: false);
+                forwarded.TrySetResult(sent);
+            }
+        };
+        await connection.ConnectAsync(deadline.Token);
+        var call = rpc.CallStreamingAsync("rpc://prod/app/test", ReadOnlyMemory<byte>.Empty);
+        await using var frames = call.GetAsyncEnumerator(deadline.Token);
+        Assert.True(await frames.MoveNextAsync());
+        var request = await forwarded.Task.WaitAsync(deadline.Token);
+        Assert.True(connection.ReceiveBudget.TryTake(1600, control: false, out var held));
+        using var credit = held;
+        var processed = HeldSendTransport.Signal();
+        using var probe = connection.RegisterNotificationHandler(MessageTypes.RpcLifecycle, _ => processed.TrySetResult());
+
+        // Act
+        var body = new byte[128];
+        Reply(transport, request, 1, body, isEnd: false);
+        Reply(transport, request, 2, body, isEnd: false);
+        transport.QueueIncomingFrame(FrameCodec.Encode(MessageTypes.RpcLifecycle, [0]));
+        await processed.Task.WaitAsync(deadline.Token);
+
+        // Assert
+        Assert.True(await frames.MoveNextAsync());
+        Assert.Equal(1UL, frames.Current.Sequence);
+        await Assert.ThrowsAsync<SubscriptionBackpressureException>(() => frames.MoveNextAsync().AsTask());
+    }
+
+    [Fact]
+    public async Task ShouldCancelPausedRpcGivenSharedReceiveBudgetReclaimsItsUnreadFrame()
+    {
+        // Arrange
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var transport = new TestQueuedTransport();
+        await using var connection = new FitzConnection(new ClientConfig(transport.Url)
+        {
+            MaxFrameSize = 512,
+            MaxBufferedReceiveBytes = 2560,
+        }, () => transport);
+        using var rpc = new RpcClient(connection);
+        var forwarded = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource<Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        transport.AfterSend = count =>
+        {
+            var sent = FrameCodec.DecodeStrict(transport.SentFrames[count - 1]);
+
+            if (sent.MessageType == MessageTypes.RpcRequest)
+            {
+                Reply(transport, sent, 0, "first"u8, isEnd: false);
+                forwarded.TrySetResult(sent);
+            }
+            else if (sent.MessageType == MessageTypes.RpcCancel)
+            {
+                cancelled.TrySetResult(sent);
+            }
+        };
+        await connection.ConnectAsync(deadline.Token);
+        var call = rpc.CallStreamingAsync("rpc://prod/app/test", ReadOnlyMemory<byte>.Empty);
+        await using var frames = call.GetAsyncEnumerator(deadline.Token);
+        Assert.True(await frames.MoveNextAsync());
+        var request = await forwarded.Task.WaitAsync(deadline.Token);
+        var processed = HeldSendTransport.Signal();
+        using var probe = connection.RegisterNotificationHandler(MessageTypes.RpcLifecycle, _ => processed.TrySetResult());
+        Reply(transport, request, 1, new byte[128], isEnd: false);
+        transport.QueueIncomingFrame(FrameCodec.Encode(MessageTypes.RpcLifecycle, [0]));
+        await processed.Task.WaitAsync(deadline.Token);
+        Assert.Equal(BufferBudget.FrameCharge(128), connection.ReceiveBudget.Used);
+
+        // Act
+        Assert.True(connection.ReceiveBudget.TryTake(1920, control: false, out var held));
+        using var credit = held;
+
+        // Assert
+        var cancel = await cancelled.Task.WaitAsync(deadline.Token);
+        Assert.Equal(RpcWire.CancelRequest, cancel.Payload.Span[0]);
+        Assert.Equal(request.Payload.Span[..16].ToArray(), cancel.Payload.Span.Slice(1, 16).ToArray());
+        await Assert.ThrowsAsync<SubscriptionBackpressureException>(() => frames.MoveNextAsync().AsTask());
+    }
+
     static void Reply(
         TestQueuedTransport transport,
         Frame request,
