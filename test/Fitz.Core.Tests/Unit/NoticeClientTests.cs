@@ -187,7 +187,7 @@ public sealed class NoticeClientTests
             {
                 using var response = new BinaryBufferWriter();
                 response.WriteU8(1);
-                TestErrorEnvelope.Write(response, FitzErrorCodes.NoticeInvalidPattern);
+                response.WriteU32(TestErrorEnvelope.Fields(FitzErrorCodes.NoticeInvalidPattern));
                 response.WriteString("invalid pattern");
                 return Task.FromResult(response.Build());
             },

@@ -283,7 +283,7 @@ public sealed class WithdrawalLimitTests
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, FitzErrorCodes.NoticeSubscriptionLimit);
+        writer.WriteU32(TestErrorEnvelope.Fields(FitzErrorCodes.NoticeSubscriptionLimit));
         writer.WriteString("refused");
         return writer.Build();
     }

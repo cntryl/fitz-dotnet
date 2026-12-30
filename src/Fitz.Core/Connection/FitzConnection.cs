@@ -307,7 +307,18 @@ sealed class FitzConnection : IAsyncDisposable
         ReadOnlyMemory<byte> payload,
         CancellationToken ct
     ) =>
-        ExecuteWithRetryAsync(operation, token => RequestAsync(messageType, payload, token), ct);
+        ExecuteWithRetryAsync(operation, (Connection: this, messageType, payload),
+            static (request, token) => request.Connection.RequestAsync(request.messageType, request.payload, token), ct);
+
+    internal ValueTask<ReadOnlyMemory<byte>> RequestOnSessionWithRetryAsync(
+        RetryOperation operation,
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken session,
+        CancellationToken ct
+    ) =>
+        ExecuteWithRetryAsync(operation, (Connection: this, messageType, payload, session),
+            static (request, token) => request.Connection.RequestOnSessionAsync(request.messageType, request.payload, request.session, token), ct);
 
     internal async ValueTask<T> ExecuteWithRetryAsync<T>(
         RetryOperation operation,
@@ -317,12 +328,23 @@ sealed class FitzConnection : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(task);
+        return await ExecuteWithRetryAsync(operation, task, static (action, token) => action(token), ct).ConfigureAwait(false);
+    }
+
+    async ValueTask<T> ExecuteWithRetryAsync<TState, T>(
+        RetryOperation operation,
+        TState state,
+        Func<TState, CancellationToken, ValueTask<T>> task,
+        CancellationToken ct
+    )
+    {
+        ArgumentNullException.ThrowIfNull(operation);
 
         var retry = _config.ResolvedRetry;
 
         if (!retry.Enabled || operation.RetryClass == RetryClass.WaitOnly)
         {
-            return await task(ct).ConfigureAwait(false);
+            return await task(state, ct).ConfigureAwait(false);
         }
 
 
@@ -339,7 +361,7 @@ sealed class FitzConnection : IAsyncDisposable
 
             try
             {
-                return await StartAttempt(task, deadline.Token, ct).ConfigureAwait(false);
+                return await StartAttempt(state, task, deadline.Token, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -388,13 +410,18 @@ sealed class FitzConnection : IAsyncDisposable
 
     readonly record struct RetryAttempt(CancellationToken Token, CancellationToken Caller);
 
-    static ValueTask<T> StartAttempt<T>(Func<CancellationToken, ValueTask<T>> task, CancellationToken attempt, CancellationToken caller)
+    static ValueTask<T> StartAttempt<TState, T>(
+        TState state,
+        Func<TState, CancellationToken, ValueTask<T>> task,
+        CancellationToken attempt,
+        CancellationToken caller
+    )
     {
         CurrentAttempt = new RetryAttempt(attempt, caller);
 
         try
         {
-            return task(attempt);
+            return task(state, attempt);
         }
         finally
         {
@@ -885,19 +912,6 @@ sealed class FitzConnection : IAsyncDisposable
         }
     }
 
-    byte[] EncodeFrame(ushort messageType, ReadOnlySpan<byte> payload, byte flags, ulong correlationId)
-    {
-        var frame = FrameCodec.Encode(messageType, payload, flags, correlationId);
-        var negotiatedLimit = EffectiveFrameLimit;
-
-        if (frame.Length > negotiatedLimit)
-        {
-            throw ProtocolException.BeforeSend($"Encoded frame length {frame.Length} exceeds configured or negotiated limit {negotiatedLimit}.");
-        }
-
-        return frame;
-    }
-
     // Adds the caller's trace context when the broker negotiated trace_context. A context that does
     // not fit is left off rather than failing the request.
     byte[] EncodeRequestFrame(ushort messageType, ReadOnlySpan<byte> payload, byte flags, ulong correlationId)
@@ -909,7 +923,7 @@ sealed class FitzConnection : IAsyncDisposable
             return traced;
         }
 
-        return EncodeFrame(messageType, payload, flags, correlationId);
+        return FrameCodec.Encode(messageType, payload, flags, correlationId, EffectiveFrameLimit);
     }
 
     int EffectiveFrameLimit
@@ -1263,7 +1277,7 @@ sealed class FitzConnection : IAsyncDisposable
                 connectPayload = writer.Build();
             }
             connectPayload = ExtensionCodec.Encode(connectPayload, 1, ExtensionCodec.ClientCapabilities);
-            var connectFrame = EncodeFrame(MessageTypes.Connect, connectPayload, ExtensionCodec.PresentFlag, 0);
+            var connectFrame = FrameCodec.Encode(MessageTypes.Connect, connectPayload, ExtensionCodec.PresentFlag, 0, EffectiveFrameLimit);
 
             try
             {
@@ -1440,14 +1454,18 @@ sealed class FitzConnection : IAsyncDisposable
                         return;
                     }
 
-                    if (!data.Memory.IsEmpty)
+                    var frameBytes = data.Memory;
+
+                    if (!frameBytes.IsEmpty)
                     {
-                        if (data.Memory.Length > EffectiveFrameLimit)
+                        var frameLimit = EffectiveFrameLimit;
+
+                        if (frameBytes.Length > frameLimit)
                         {
-                            throw new ProtocolException($"Received frame length {data.Memory.Length} exceeds configured or negotiated limit {EffectiveFrameLimit}.");
+                            throw new ProtocolException($"Received frame length {frameBytes.Length} exceeds configured or negotiated limit {frameLimit}.");
                         }
 
-                        var frame = FrameCodec.DecodeStrict(data.Memory);
+                        var frame = FrameCodec.DecodeStrict(frameBytes);
                         await DispatchFrameAsync(frame, receiveTransport, token).ConfigureAwait(false);
                     }
                 }
@@ -1465,7 +1483,7 @@ sealed class FitzConnection : IAsyncDisposable
         return token;
     }
 
-    async ValueTask DispatchFrameAsync(Frame frame, ITransport sessionTransport, CancellationToken ct)
+    ValueTask DispatchFrameAsync(Frame frame, ITransport sessionTransport, CancellationToken ct)
     {
         var decoded = ExtensionCodec.Decode(frame);
         frame = frame with { Payload = decoded.Core };
@@ -1479,8 +1497,7 @@ sealed class FitzConnection : IAsyncDisposable
 
             if (frame.MessageType == MessageTypes.Hello)
             {
-                await ApplyHelloAsync(frame.Payload, decoded.CapabilityMask, decoded.ServerLimits, sessionTransport).ConfigureAwait(false);
-                return;
+                return ApplyHelloAsync(frame.Payload, decoded.CapabilityMask, decoded.ServerLimits, sessionTransport);
             }
 
             if (frame.MessageType == MessageTypes.ConnectRejected)
@@ -1539,7 +1556,7 @@ sealed class FitzConnection : IAsyncDisposable
                 _ = EndAfterGoAwayGraceAsync(sessionTransport, graceMs, goAwayCode, reason, drainToken);
             }
 
-            return;
+            return ValueTask.CompletedTask;
         }
 
 
@@ -1550,13 +1567,14 @@ sealed class FitzConnection : IAsyncDisposable
                 frame.Payload,
                 (frame.Flags & FrameCodec.ResponseFinalFlag) != 0,
                 ct);
-            return;
+            return ValueTask.CompletedTask;
         }
 
         var traceContext = !decoded.TraceContext.IsEmpty && Capabilities.SupportsCapability(TraceContextWire.Capability)
             ? TraceContextWire.Decode(decoded.TraceContext.Span)
             : default;
         _multiplexer.DispatchNotification(frame.MessageType, frame.Payload, traceContext, ct);
+        return ValueTask.CompletedTask;
     }
 
     async Task EndAfterGoAwayGraceAsync(ITransport sessionTransport, uint graceMs, ushort code, string reason, CancellationToken ct)

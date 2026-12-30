@@ -48,6 +48,29 @@ public sealed class NegotiatedFrameLimitTests
         Assert.Equal(ConnectionState.Authenticated, connection.State);
     }
 
+    [Fact]
+    public async Task ShouldRejectBeforeAllocatingGivenLargeFrameAboveNegotiatedLimitWhenSending()
+    {
+        // Arrange
+        const int brokerLimit = 512;
+        var payload = new byte[256 * 1024];
+        await using var transport = new TestQueuedTransport { AutoHello = false };
+        transport.QueueIncomingFrame(HandshakeFrames.Hello(brokerLimit));
+        await using var connection = new FitzConnection(Config(FrameCodec.MaxTransportFrameSize), () => transport);
+        await connection.ConnectAsync();
+
+        // Act
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var send = connection.SendAsync(MessageTypes.NoticePublish, payload);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // Assert
+        Assert.True(send.IsCompleted, "Frame validation should complete before awaiting a transport write.");
+        var error = await Assert.ThrowsAsync<ProtocolException>(() => send.AsTask());
+        Assert.True(FitzRequestOutcome.WasNotSent(error));
+        Assert.True(allocated < payload.Length, $"Encoding the rejected frame allocated {allocated} bytes.");
+    }
+
     static ClientConfig Config(int clientLimit) => new(new Uri("ws://queued/ws"))
     {
         MaxFrameSize = clientLimit,

@@ -12,7 +12,7 @@ public sealed class QueueBackpressureTests
         // Arrange
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, 4005);
+        writer.WriteU32(TestErrorEnvelope.Fields(4005));
         writer.WriteString("not accepted");
         await using var item = new QueueReservedItem("queue://prod/app/tasks", ReadOnlyMemory<byte>.Empty,
             7, 11, (_, _, _) => ValueTask.FromResult<ReadOnlyMemory<byte>>(writer.Build()));
@@ -29,7 +29,7 @@ public sealed class QueueBackpressureTests
         // Arrange
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, 7005);
+        writer.WriteU32(TestErrorEnvelope.Fields(7005));
         writer.WriteString("not accepted");
         await using var schedule = new ScheduleClient((_, _, _) => Task.FromResult(writer.Build()));
         // Act
@@ -47,7 +47,7 @@ public sealed class QueueBackpressureTests
         // Arrange
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, code);
+        writer.WriteU32(TestErrorEnvelope.Fields(code));
         writer.WriteString("broker rejection");
         var calls = 0;
         await using var item = new QueueReservedItem("queue://prod/app/tasks", ReadOnlyMemory<byte>.Empty,

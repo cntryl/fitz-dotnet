@@ -10,15 +10,14 @@ namespace Cntryl.Fitz.Protocol;
 /// <remarks>
 /// Dispose returns the buffer to the pool. <see cref="WrittenSpan"/> and
 /// <see cref="WrittenMemory"/> are invalid afterwards; use <see cref="Build"/> for a copy
-/// that outlives the writer. Not thread-safe.
+/// that outlives the writer. The writer owns its pooled buffer and must not be copied.
 /// </remarks>
-sealed class BinaryBufferWriter : IDisposable
+struct BinaryBufferWriter : IDisposable
 {
     const int InitialCapacity = 128;
 
     byte[]? _buffer;
     int _position;
-    bool _disposed;
 
     /// <summary>Creates a writer over a pooled buffer.</summary>
     public BinaryBufferWriter()
@@ -74,8 +73,11 @@ sealed class BinaryBufferWriter : IDisposable
     /// <param name="bytes">Bytes to write.</param>
     public void WriteLengthPrefixed(ReadOnlySpan<byte> bytes)
     {
-        WriteU32((uint)bytes.Length);
-        WriteBytes(bytes);
+        EnsureCapacity(checked(sizeof(uint) + bytes.Length));
+        var destination = _buffer.AsSpan(_position);
+        BinaryPrimitives.WriteUInt32BigEndian(destination, (uint)bytes.Length);
+        bytes.CopyTo(destination[sizeof(uint)..]);
+        _position += sizeof(uint) + bytes.Length;
     }
 
     /// <summary>Writes a presence flag, then the bytes length-prefixed when present.</summary>
@@ -93,7 +95,7 @@ sealed class BinaryBufferWriter : IDisposable
     public void WriteString(string value)
     {
         var byteCount = Encoding.UTF8.GetByteCount(value);
-        EnsureCapacity(4 + byteCount);
+        EnsureCapacity(checked(4 + byteCount));
         BinaryPrimitives.WriteUInt32BigEndian(_buffer!.AsSpan(_position, 4), (uint)byteCount);
         _position += 4;
         Encoding.UTF8.GetBytes(value, _buffer.AsSpan(_position, byteCount));
@@ -143,13 +145,8 @@ sealed class BinaryBufferWriter : IDisposable
     /// <summary>Returns the pooled buffer. Safe to call more than once.</summary>
     public void Dispose()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
-        _disposed = true;
-        var buffer = Interlocked.Exchange(ref _buffer, null);
+        var buffer = _buffer;
+        _buffer = null;
 
         if (buffer is not null)
         {
@@ -187,5 +184,9 @@ sealed class BinaryBufferWriter : IDisposable
         _buffer = newBuffer;
     }
 
-    void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+    readonly void ThrowIfDisposed()
+    {
+        if (_buffer is null)
+            throw new ObjectDisposedException(nameof(BinaryBufferWriter));
+    }
 }

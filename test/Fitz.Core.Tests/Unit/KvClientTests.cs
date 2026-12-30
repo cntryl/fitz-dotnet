@@ -220,7 +220,7 @@ public sealed class KvClientTests
             else if (Interlocked.Increment(ref commitCalls) == 1)
             {
                 writer.WriteU8(1);
-                TestErrorEnvelope.Write(writer, FitzErrorCodes.KvBackendError);
+                writer.WriteU32(TestErrorEnvelope.Fields(FitzErrorCodes.KvBackendError));
                 writer.WriteString("try again");
             }
             else
@@ -338,7 +338,7 @@ public sealed class KvClientTests
             {
                 using var writer = new BinaryBufferWriter();
                 writer.WriteU8(1);
-                TestErrorEnvelope.Write(writer, FitzErrorCodes.KvInvalidSubscriptionPattern);
+                writer.WriteU32(TestErrorEnvelope.Fields(FitzErrorCodes.KvInvalidSubscriptionPattern));
                 writer.WriteString("invalid pattern");
                 return ValueTask.FromResult<ReadOnlyMemory<byte>>(writer.Build());
             },

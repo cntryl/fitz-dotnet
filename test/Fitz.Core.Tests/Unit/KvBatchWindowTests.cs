@@ -80,7 +80,7 @@ public sealed class KvBatchWindowTests
             var count = (int)request.ReadU32();
             RequestedCounts.Add(count);
             var returned = Math.Min(count, _repliesPerPage);
-            return ScriptedBroker.Bytes(reply =>
+            return ScriptedBroker.Bytes((ref BinaryBufferWriter reply) =>
             {
                 reply.WriteU8(0);
                 reply.WriteU32((uint)returned);

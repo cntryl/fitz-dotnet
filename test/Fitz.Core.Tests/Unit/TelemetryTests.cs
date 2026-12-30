@@ -34,15 +34,15 @@ public sealed class TelemetryTests
     static ScriptedBroker DomainBroker(bool traceContext = false)
     {
         var broker = new ScriptedBroker(traceContext);
-        broker.Replies[MessageTypes.KvBegin] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU64(7); });
-        broker.Replies[MessageTypes.StreamBegin] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU64(9); writer.WriteU32(0); });
-        broker.Replies[MessageTypes.StreamAppend] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU32(8); writer.WriteU64(1); });
-        broker.Replies[MessageTypes.LeaseAcquire] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU8(0); writer.WriteU64(3); });
-        broker.Replies[MessageTypes.QueueEnqueue] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU64(11); });
+        broker.Replies[MessageTypes.KvBegin] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU64(7); });
+        broker.Replies[MessageTypes.StreamBegin] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU64(9); writer.WriteU32(0); });
+        broker.Replies[MessageTypes.StreamAppend] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU32(8); writer.WriteU64(1); });
+        broker.Replies[MessageTypes.LeaseAcquire] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU8(0); writer.WriteU64(3); });
+        broker.Replies[MessageTypes.QueueEnqueue] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU64(11); });
         return broker;
     }
 
-    static byte[] Reserved(params byte[][] bodies) => Bytes(writer =>
+    static byte[] Reserved(params byte[][] bodies) => Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU32((uint)bodies.Length);
@@ -55,7 +55,7 @@ public sealed class TelemetryTests
         }
     });
 
-    static byte[] Failure(uint code, string message) => Bytes(writer =>
+    static byte[] Failure(uint code, string message) => Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(1);
         writer.WriteU16((ushort)code);
@@ -135,7 +135,7 @@ public sealed class TelemetryTests
         });
         var request = await NextRequestAsync(broker, MessageTypes.RpcRequest);
         var core = ExtensionCodec.Decode(request).Core.ToArray();
-        broker.Deliver(MessageTypes.RpcResponse, Bytes(writer =>
+        broker.Deliver(MessageTypes.RpcResponse, Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteBytes(core.AsSpan(0, 16));
             writer.WriteU64(0);
@@ -223,8 +223,8 @@ public sealed class TelemetryTests
     {
         // Arrange
         await using var broker = DomainBroker();
-        broker.Replies[MessageTypes.LeaseSubscribe] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU64(5); });
-        broker.Replies[MessageTypes.LeaseList] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU32(0); writer.WriteU8(0); });
+        broker.Replies[MessageTypes.LeaseSubscribe] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU64(5); });
+        broker.Replies[MessageTypes.LeaseList] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU32(0); writer.WriteU8(0); });
         await using var client = await ConnectAsync(broker);
         using var telemetry = new TelemetryCapture();
 
@@ -329,7 +329,7 @@ public sealed class TelemetryTests
             first.Drop();
             return null;
         };
-        second.Replies[MessageTypes.LeaseQuery] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU8(0); writer.WriteU32(0); });
+        second.Replies[MessageTypes.LeaseQuery] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU8(0); writer.WriteU32(0); });
         var sessions = 0;
         await using var client = new FitzClient(new ClientConfig(first.Url)
         {
@@ -514,7 +514,7 @@ public sealed class TelemetryTests
         // Assert
         var frame = Assert.Single(broker.Requests);
         Assert.Equal(0, frame.Flags);
-        Assert.Equal(Bytes(writer =>
+        Assert.Equal(Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteString("queue://acme/orders/created");
             writer.WriteLengthPrefixed("body"u8);
@@ -545,11 +545,11 @@ public sealed class TelemetryTests
         // Arrange
         const string parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         await using var broker = DomainBroker(traceContext: true);
-        broker.Replies[MessageTypes.NoticeSubscribe] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU8(1); writer.WriteU64(5); });
+        broker.Replies[MessageTypes.NoticeSubscribe] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU8(1); writer.WriteU64(5); });
         await using var client = await ConnectAsync(broker);
         using var telemetry = new TelemetryCapture();
         await using var subscription = await client.Notice.SubscribeAsync("notice://acme/orders/created");
-        var notify = Bytes(writer =>
+        var notify = Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU64(5);
             writer.WriteString("notice://acme/orders/created");
@@ -585,13 +585,13 @@ public sealed class TelemetryTests
     {
         // Arrange
         await using var broker = DomainBroker();
-        broker.Replies[MessageTypes.NoticeSubscribe] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU8(1); writer.WriteU64(5); });
+        broker.Replies[MessageTypes.NoticeSubscribe] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU8(1); writer.WriteU64(5); });
         await using var client = await ConnectAsync(broker);
         using var telemetry = new TelemetryCapture();
         await using var subscription = await client.Notice.SubscribeAsync("notice://acme/orders/created");
 
         // Act
-        broker.Deliver(MessageTypes.NoticeNotify, Bytes(writer =>
+        broker.Deliver(MessageTypes.NoticeNotify, Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU64(5);
             writer.WriteString("notice://acme/orders/created");
@@ -613,7 +613,7 @@ public sealed class TelemetryTests
         // Arrange
         const string parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         await using var broker = DomainBroker(traceContext: true);
-        broker.Replies[MessageTypes.RpcSubscribeWorker] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU32(0); });
+        broker.Replies[MessageTypes.RpcSubscribeWorker] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU32(0); });
         await using var client = await ConnectAsync(broker);
         using var telemetry = new TelemetryCapture();
         var seen = new TaskCompletionSource<ActivitySpanId>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -629,7 +629,7 @@ public sealed class TelemetryTests
 
         // Act
         var id = Guid.NewGuid().ToByteArray();
-        broker.Deliver(MessageTypes.RpcRequest, Bytes(writer =>
+        broker.Deliver(MessageTypes.RpcRequest, Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteBytes(id);
             writer.WriteString("rpc://acme/math/add");

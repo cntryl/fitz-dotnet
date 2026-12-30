@@ -548,8 +548,8 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             };
         }
 
-        var firstOffset = StreamWireHelpers.ReadOptionalU64(inner, "METADATA", "first offset") ?? 0;
-        var lastOffset = StreamWireHelpers.ReadOptionalU64(inner, "METADATA", "last offset") ?? 0;
+        var firstOffset = StreamWireHelpers.ReadOptionalU64(ref inner, "METADATA", "first offset") ?? 0;
+        var lastOffset = StreamWireHelpers.ReadOptionalU64(ref inner, "METADATA", "last offset") ?? 0;
 
         if (inner.RemainingBytes < 24)
         {
@@ -560,7 +560,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         var recordCount = inner.ReadU64();
         _ = inner.ReadU64();
         _ = inner.ReadU64();
-        _ = StreamWireHelpers.ReadOptionalU64(inner, "METADATA", "ttl seconds");
+        _ = StreamWireHelpers.ReadOptionalU64(ref inner, "METADATA", "ttl seconds");
 
         if (inner.RemainingBytes < 16)
         {

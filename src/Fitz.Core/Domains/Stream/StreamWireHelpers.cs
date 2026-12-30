@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Cntryl.Fitz.Protocol;
 
@@ -33,13 +32,13 @@ static class StreamWireHelpers
                 case StreamFilterClauseKind.Equals:
                 case StreamFilterClauseKind.NotEquals:
                 case StreamFilterClauseKind.StartsWith:
-                    WriteBincodeString(writer, clause.Value ?? string.Empty);
+                    writer.WriteString(clause.Value ?? string.Empty);
                     break;
                 case StreamFilterClauseKind.AnyOf:
                     writer.WriteU32((uint)clause.Values.Count);
                     foreach (var value in clause.Values)
                     {
-                        WriteBincodeString(writer, value);
+                        writer.WriteString(value);
                     }
 
                     break;
@@ -55,7 +54,7 @@ static class StreamWireHelpers
         var reader = ReadSuccess(response, operation);
 
         if (operation == "COMMIT")
-            _ = ReadLengthPrefixedData(reader, operation);
+            _ = ReadLengthPrefixedData(ref reader, operation);
 
         if (!reader.IsEof)
             throw new StreamException($"{operation} response has trailing bytes", $"{operation}_INVALID_RESPONSE");
@@ -71,7 +70,7 @@ static class StreamWireHelpers
         }
 
         var sessionId = reader.ReadU64();
-        _ = ReadLengthPrefixedData(reader, "BEGIN");
+        _ = ReadLengthPrefixedData(ref reader, "BEGIN");
         return sessionId;
     }
 
@@ -121,17 +120,17 @@ static class StreamWireHelpers
             if (reader.IsEof || reader.ReadU8() != 0)
                 throw new StreamException("READ response has invalid session flag", "READ_INVALID_RESPONSE");
 
-            return ReadLengthPrefixedData(reader, operation);
+            return ReadLengthPrefixedData(ref reader, operation);
         }
 
 
         if (operation == "APPEND")
-            return ReadLengthPrefixedData(reader, operation);
+            return ReadLengthPrefixedData(ref reader, operation);
 
         return reader.ReadMemory(reader.RemainingBytes);
     }
 
-    static ReadOnlyMemory<byte> ReadLengthPrefixedData(BinaryBufferReader reader, string operation)
+    static ReadOnlyMemory<byte> ReadLengthPrefixedData(ref BinaryBufferReader reader, string operation)
     {
         if (reader.RemainingBytes < 4)
             throw new StreamException($"{operation} response missing payload length", $"{operation}_INVALID_RESPONSE");
@@ -147,7 +146,7 @@ static class StreamWireHelpers
     internal static StreamRecord ReadRecord(ReadOnlyMemory<byte> payload, string operation, string route)
     {
         var reader = new BinaryBufferReader(payload);
-        var record = ReadRecord(reader, operation, route);
+        var record = ReadRecord(ref reader, operation, route);
 
         if (!reader.IsEof)
         {
@@ -158,7 +157,7 @@ static class StreamWireHelpers
         return record;
     }
 
-    internal static StreamRecord ReadRecord(BinaryBufferReader reader, string operation, string route, bool global = false)
+    internal static StreamRecord ReadRecord(ref BinaryBufferReader reader, string operation, string route, bool global = false)
     {
         if (reader.RemainingBytes < 8)
         {
@@ -166,11 +165,11 @@ static class StreamWireHelpers
         }
 
         var offset = reader.ReadU64();
-        var areaOffset = ReadOptionalU64(reader, operation, "area offset");
-        var realmOffset = ReadOptionalU64(reader, operation, "realm offset");
-        var globalOffset = global ? ReadOptionalU64(reader, operation, "global offset") : null;
-        var body = ReadLengthPrefixedBytes(reader, operation, "record body");
-        var encodedMetadata = ReadOptionalBytes(reader, operation, "record metadata");
+        var areaOffset = ReadOptionalU64(ref reader, operation, "area offset");
+        var realmOffset = ReadOptionalU64(ref reader, operation, "realm offset");
+        var globalOffset = global ? ReadOptionalU64(ref reader, operation, "global offset") : null;
+        var body = ReadLengthPrefixedBytes(ref reader, operation, "record body");
+        var encodedMetadata = ReadOptionalBytes(ref reader, operation, "record metadata");
         var metadata = encodedMetadata.HasValue
             ? new ReadOnlyMemory<byte>(encodedMetadata.Value.ToArray())
             : (ReadOnlyMemory<byte>?)null;
@@ -221,7 +220,7 @@ static class StreamWireHelpers
                 throw new StreamException($"{operation} response contains invalid concrete stream route '{route}'", $"{operation}_INVALID_RESPONSE");
             }
 
-            items.Add(ReadReadItem(reader, operation, route, global));
+            items.Add(ReadReadItem(ref reader, operation, route, global));
         }
 
 
@@ -231,12 +230,12 @@ static class StreamWireHelpers
         }
 
         var lastResourceOffset = reader.ReadU64();
-        var lastAreaOffset = ReadOptionalU64(reader, operation, "last area offset");
-        var lastRealmOffset = ReadOptionalU64(reader, operation, "last realm offset");
-        var lastGlobalOffset = global ? ReadOptionalU64(reader, operation, "last global offset") : null;
-        var hasMore = ReadBoolFlag(reader, operation, "has more flag");
-        var cursorFingerprint = global ? ReadOptionalU64(reader, operation, "cursor fingerprint") : null;
-        var capturedWatermark = global ? ReadOptionalU64(reader, operation, "captured watermark") : null;
+        var lastAreaOffset = ReadOptionalU64(ref reader, operation, "last area offset");
+        var lastRealmOffset = ReadOptionalU64(ref reader, operation, "last realm offset");
+        var lastGlobalOffset = global ? ReadOptionalU64(ref reader, operation, "last global offset") : null;
+        var hasMore = ReadBoolFlag(ref reader, operation, "has more flag");
+        var cursorFingerprint = global ? ReadOptionalU64(ref reader, operation, "cursor fingerprint") : null;
+        var capturedWatermark = global ? ReadOptionalU64(ref reader, operation, "captured watermark") : null;
         var cursor = new StreamReadCursor(
             lastResourceOffset,
             lastAreaOffset,
@@ -254,7 +253,7 @@ static class StreamWireHelpers
         return new StreamReadPage(items, cursor);
     }
 
-    internal static StreamReadItem ReadReadItem(BinaryBufferReader reader, string operation, string route, bool global)
+    internal static StreamReadItem ReadReadItem(ref BinaryBufferReader reader, string operation, string route, bool global)
     {
         if (reader.IsEof)
         {
@@ -264,23 +263,23 @@ static class StreamWireHelpers
         var tag = reader.ReadU8();
         return tag switch
         {
-            0 => new StreamReadItem(route, StreamReadItemKind.Event, Record: ReadRecord(reader, operation, route, global)),
+            0 => new StreamReadItem(route, StreamReadItemKind.Event, Record: ReadRecord(ref reader, operation, route, global)),
             1 => new StreamReadItem(
                 route,
                 StreamReadItemKind.Filtered,
                 Offset: reader.ReadU64(),
-                Reason: ReadFilteredReason(reader, operation)),
+                Reason: ReadFilteredReason(ref reader, operation)),
             2 => new StreamReadItem(
                 route,
                 StreamReadItemKind.FilteredRange,
                 FromOffset: reader.ReadU64(),
                 ToOffset: reader.ReadU64(),
-                Reason: ReadFilteredReason(reader, operation)),
+                Reason: ReadFilteredReason(ref reader, operation)),
             _ => throw new StreamException($"{operation} response has invalid read item tag {tag}", $"{operation}_INVALID_RESPONSE"),
         };
     }
 
-    internal static StreamFilteredReason ReadFilteredReason(BinaryBufferReader reader, string operation)
+    internal static StreamFilteredReason ReadFilteredReason(ref BinaryBufferReader reader, string operation)
     {
         if (reader.IsEof)
         {
@@ -298,7 +297,7 @@ static class StreamWireHelpers
         };
     }
 
-    internal static bool ReadBoolFlag(BinaryBufferReader reader, string operation, string fieldName)
+    internal static bool ReadBoolFlag(ref BinaryBufferReader reader, string operation, string fieldName)
     {
         if (reader.IsEof)
         {
@@ -314,7 +313,7 @@ static class StreamWireHelpers
         };
     }
 
-    internal static ulong? ReadOptionalU64(BinaryBufferReader reader, string operation, string fieldName)
+    internal static ulong? ReadOptionalU64(ref BinaryBufferReader reader, string operation, string fieldName)
     {
         if (reader.IsEof)
         {
@@ -331,7 +330,7 @@ static class StreamWireHelpers
         };
     }
 
-    internal static ReadOnlyMemory<byte>? ReadOptionalBytes(BinaryBufferReader reader, string operation, string fieldName)
+    internal static ReadOnlyMemory<byte>? ReadOptionalBytes(ref BinaryBufferReader reader, string operation, string fieldName)
     {
         if (reader.IsEof)
         {
@@ -342,18 +341,18 @@ static class StreamWireHelpers
         return flag switch
         {
             0 => (ReadOnlyMemory<byte>?)null,
-            1 => ReadLengthPrefixedMemory(reader, operation, fieldName),
+            1 => ReadLengthPrefixedMemory(ref reader, operation, fieldName),
             _ => throw new StreamException($"{operation} response has invalid {fieldName} flag {flag}", $"{operation}_INVALID_RESPONSE"),
         };
     }
 
-    internal static byte[] ReadLengthPrefixedBytes(BinaryBufferReader reader, string operation, string fieldName)
+    internal static byte[] ReadLengthPrefixedBytes(ref BinaryBufferReader reader, string operation, string fieldName)
     {
-        var payload = ReadLengthPrefixedMemory(reader, operation, fieldName);
+        var payload = ReadLengthPrefixedMemory(ref reader, operation, fieldName);
         return payload.ToArray();
     }
 
-    internal static ReadOnlyMemory<byte> ReadLengthPrefixedMemory(BinaryBufferReader reader, string operation, string fieldName)
+    internal static ReadOnlyMemory<byte> ReadLengthPrefixedMemory(ref BinaryBufferReader reader, string operation, string fieldName)
     {
         if (reader.RemainingBytes < 4)
         {
@@ -500,12 +499,6 @@ static class StreamWireHelpers
             reader.Skip();
             return new(Seen: true, Valid: false, 0);
         }
-    }
-
-    static void WriteBincodeString(BinaryBufferWriter writer, string value)
-    {
-        var bytes = Encoding.UTF8.GetBytes(value);
-        writer.WriteLengthPrefixed(bytes);
     }
 
     static readonly WireFailureFactory<StreamException> Failure = static failure =>

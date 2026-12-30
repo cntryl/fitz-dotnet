@@ -172,7 +172,7 @@ public sealed class UnansweredRequestTests
         return (await connection.RequestAsync(MessageTypes.KvGet, ReadOnlyMemory<byte>.Empty).AsTask().WaitAsync(Limit)).ToArray();
     }
 
-    static byte[] FinalResponse() => ScriptedBroker.Bytes(static writer =>
+    static byte[] FinalResponse() => ScriptedBroker.Bytes(static (ref BinaryBufferWriter writer) =>
     {
         writer.WriteBytes(new byte[16]);
         writer.WriteU64(0);

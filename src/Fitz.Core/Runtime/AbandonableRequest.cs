@@ -58,7 +58,16 @@ sealed class AbandonableRequest
     /// <summary>Sends the request and waits for its reply.</summary>
     /// <param name="ct">Ends the wait. A request that was not written yet is then never sent.</param>
     /// <returns>The reply and the session it belongs to.</returns>
-    internal async Task<SessionResponse> SendAsync(CancellationToken ct)
+    internal Task<SessionResponse> SendAsync(CancellationToken ct)
+    {
+        if (ct.CanBeCanceled)
+            return SendCancelableAsync(ct);
+
+        _ = RunAsync();
+        return _reply.Task;
+    }
+
+    async Task<SessionResponse> SendCancelableAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         _ = RunAsync();

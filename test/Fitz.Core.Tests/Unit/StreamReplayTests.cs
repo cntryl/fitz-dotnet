@@ -99,8 +99,8 @@ public sealed class StreamReplayTests
             Assert.Equal(100UL, request.ReadU64());
             Assert.Equal((byte)0, request.ReadU8());
             Assert.Equal((byte)0, request.ReadU8());
-            Assert.Equal(reads == 0 ? null : reads, StreamWireHelpers.ReadOptionalU64(request, "READ", "fingerprint"));
-            Assert.Equal(reads == 0 ? null : 99UL, StreamWireHelpers.ReadOptionalU64(request, "READ", "watermark"));
+            Assert.Equal(reads == 0 ? null : reads, StreamWireHelpers.ReadOptionalU64(ref request, "READ", "fingerprint"));
+            Assert.Equal(reads == 0 ? null : 99UL, StreamWireHelpers.ReadOptionalU64(ref request, "READ", "watermark"));
             return Task.FromResult(Page(global: true, more: true, fingerprint: ++reads));
         });
         await using var batches = stream.ReadAsync("stream://**", 41, StreamReadMode.Replay).GetAsyncEnumerator();

@@ -161,7 +161,7 @@ public sealed class LeaseInventoryObserverReconnectTests
     static ScriptedBroker Broker(params string[] heldRoutes)
     {
         var broker = new ScriptedBroker();
-        broker.Replies[MessageTypes.KvBegin] = () => ScriptedBroker.Bytes(writer =>
+        broker.Replies[MessageTypes.KvBegin] = () => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU8(0);
             writer.WriteU64(7);
@@ -171,13 +171,13 @@ public sealed class LeaseInventoryObserverReconnectTests
         return broker;
     }
 
-    static byte[] Subscribed() => ScriptedBroker.Bytes(writer =>
+    static byte[] Subscribed() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU64(5);
     });
 
-    static byte[] Inventory(params string[] heldRoutes) => ScriptedBroker.Bytes(writer =>
+    static byte[] Inventory(params string[] heldRoutes) => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU32((uint)heldRoutes.Length);

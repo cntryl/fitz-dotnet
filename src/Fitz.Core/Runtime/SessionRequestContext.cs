@@ -7,11 +7,11 @@ namespace Cntryl.Fitz.Runtime;
 // transport-session token and bind later handle operations to that session.
 sealed class SessionRequestContext : IDisposable
 {
-    readonly Lock _gate = new();
+    readonly Lock? _gate;
     readonly FitzConnection? _connection;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly Func<Action, IDisposable>? _registerOnDisconnect;
-    readonly Dictionary<long, Action> _pendingListeners = [];
+    readonly Dictionary<long, Action>? _pendingListeners;
     IDisposable? _earlyRegistration;
     CancellationToken _session;
     long _nextId;
@@ -28,7 +28,11 @@ sealed class SessionRequestContext : IDisposable
         _registerOnDisconnect = registerOnDisconnect;
 
         if (connection is null)
+        {
+            _gate = new();
+            _pendingListeners = [];
             _earlyRegistration = registerOnDisconnect?.Invoke(OnDisconnected);
+        }
     }
 
     // extraResponseTime lengthens the connection's response timeout for requests the broker
@@ -92,11 +96,20 @@ sealed class SessionRequestContext : IDisposable
 
     internal void EnsureValid()
     {
-        lock (_gate)
+        if (_gate is { } gate)
         {
-            if (_ended || _session.IsCancellationRequested)
-                throw new ConnectionException("The response belongs to a connection session that has ended.");
+            lock (gate)
+            {
+                if (!_ended)
+                    return;
+            }
         }
+        else if (!_session.IsCancellationRequested)
+        {
+            return;
+        }
+
+        throw new ConnectionException("The response belongs to a connection session that has ended.");
     }
 
     internal Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> BoundRequest
@@ -117,9 +130,8 @@ sealed class SessionRequestContext : IDisposable
         if (retry is null || _connection is not { } connection)
             return retry;
 
-        var request = BoundRequest;
-        return (operation, type, payload, ct) => connection.ExecuteWithRetryAsync(
-            operation, token => request(type, payload, token), ct);
+        var session = _session;
+        return (operation, type, payload, ct) => connection.RequestOnSessionWithRetryAsync(operation, type, payload, session, ct);
     }
 
     internal IDisposable RegisterOnDisconnect(Action listener)
@@ -129,10 +141,10 @@ sealed class SessionRequestContext : IDisposable
 
         long id;
         bool ended;
-        lock (_gate)
+        lock (_gate!)
         {
             id = ++_nextId;
-            _pendingListeners.Add(id, listener);
+            _pendingListeners!.Add(id, listener);
             ended = _ended;
         }
         var registration = _registerOnDisconnect?.Invoke(listener);
@@ -146,10 +158,10 @@ sealed class SessionRequestContext : IDisposable
     void OnDisconnected()
     {
         Action[] listeners;
-        lock (_gate)
+        lock (_gate!)
         {
             _ended = true;
-            listeners = [.. _pendingListeners.Values];
+            listeners = [.. _pendingListeners!.Values];
         }
 
         foreach (var listener in listeners)
@@ -175,8 +187,8 @@ sealed class SessionRequestContext : IDisposable
                 return;
 
             registration?.Dispose();
-            lock (owner._gate)
-                owner._pendingListeners.Remove(id);
+            lock (owner._gate!)
+                owner._pendingListeners!.Remove(id);
         }
     }
 }

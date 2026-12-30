@@ -151,8 +151,8 @@ public sealed class StreamReplaySessionTests
             Assert.Equal(new byte[2], request.ReadBytes(2));
             return new ReadRequest(
                 fromOffset,
-                StreamWireHelpers.ReadOptionalU64(request, "READ", "fingerprint"),
-                StreamWireHelpers.ReadOptionalU64(request, "READ", "watermark"));
+                StreamWireHelpers.ReadOptionalU64(ref request, "READ", "fingerprint"),
+                StreamWireHelpers.ReadOptionalU64(ref request, "READ", "watermark"));
         }
     }
 }

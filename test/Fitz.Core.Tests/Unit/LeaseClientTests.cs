@@ -157,7 +157,7 @@ public sealed class LeaseClientTests
             else if (Interlocked.Increment(ref releaseCalls) == 1)
             {
                 writer.WriteU8(1);
-                TestErrorEnvelope.Write(writer, 5009);
+                writer.WriteU32(TestErrorEnvelope.Fields(5009));
                 writer.WriteString("try again");
             }
             else
@@ -190,7 +190,7 @@ public sealed class LeaseClientTests
         {
             using var writer = new BinaryBufferWriter();
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, FitzErrorCodes.LeaseHeld);
+            writer.WriteU32(TestErrorEnvelope.Fields(FitzErrorCodes.LeaseHeld));
             writer.WriteString("HeldByOther: worker-1");
             return Task.FromResult(writer.Build());
         });

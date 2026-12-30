@@ -25,8 +25,10 @@ public sealed class SharpEdgeBufferTests
         Assert.True(allocated < 8192, $"Disposed Build allocated {allocated} bytes.");
     }
 
-    [Fact]
-    public async Task ShouldKeepPooledPayloadAliveGivenNoticePublishWhenSendCompletes()
+    [Theory]
+    [InlineData(4)]
+    [InlineData(512)]
+    public async Task ShouldKeepPooledPayloadAliveGivenNoticePublishWhenSendCompletes(int bodyLength)
     {
         // Arrange
         var sendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -41,13 +43,11 @@ public sealed class SharpEdgeBufferTests
         };
         await using var client = new NoticeClient(send);
 
-        using var expectedWriter = new BinaryBufferWriter();
-        expectedWriter.WriteString("notice://prod/app/events");
-        expectedWriter.WriteU32(4);
-        expectedWriter.WriteBytes("body"u8);
-        var expected = expectedWriter.Build();
+        const string route = "notice://prod/app/events";
+        var body = new byte[bodyLength];
+        body.AsSpan().Fill(0xAB);
 
-        var publish = client.PublishAsync("notice://prod/app/events", "body"u8.ToArray());
+        var publish = client.PublishAsync(route, body);
         await sendStarted.Task;
         allowRead.TrySetResult();
 
@@ -56,7 +56,11 @@ public sealed class SharpEdgeBufferTests
 
 
         // Assert
-        Assert.Equal(expected, observed);
+        Assert.NotNull(observed);
+        var reader = new BinaryBufferReader(observed);
+        Assert.Equal(route, reader.ReadString());
+        Assert.Equal(body, reader.ReadLengthPrefixed());
+        Assert.True(reader.IsEof);
     }
 
     [Theory]

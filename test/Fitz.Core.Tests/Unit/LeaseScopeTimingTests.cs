@@ -329,7 +329,7 @@ public sealed class LeaseScopeTimingTests
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, 5005);
+        writer.WriteU32(TestErrorEnvelope.Fields(5005));
         writer.WriteString("renewal rejected");
         return writer.Build();
     }

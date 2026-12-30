@@ -10,7 +10,7 @@ namespace Cntryl.Fitz.Protocol;
 /// Every read validates that enough bytes remain and throws rather than returning partial
 /// data, so a malformed payload fails closed. Not thread-safe.
 /// </remarks>
-sealed class BinaryBufferReader
+struct BinaryBufferReader
 {
     readonly ReadOnlyMemory<byte> _data;
     int _offset;
@@ -30,11 +30,11 @@ sealed class BinaryBufferReader
     }
 
     /// <summary>Whether every byte has been consumed.</summary>
-    public bool IsEof => _offset >= _data.Length;
+    public readonly bool IsEof => _offset >= _data.Length;
 
     /// <summary>Bytes not yet consumed.</summary>
-    public int RemainingBytes => _data.Length - _offset;
-    internal int Offset => _offset;
+    public readonly int RemainingBytes => _data.Length - _offset;
+    internal readonly int Offset => _offset;
     internal void SetOffset(int offset) => _offset = offset;
 
     /// <summary>Reads one byte.</summary>
@@ -140,17 +140,13 @@ sealed class BinaryBufferReader
 
     /// <summary>Reads a length-prefixed UTF-8 string.</summary>
     /// <returns>The decoded string.</returns>
-    public string ReadString()
-    {
-        var length = ReadLength(ReadU32());
-        return Encoding.UTF8.GetString(ReadSpan(length));
-    }
+    public string ReadString() => Encoding.UTF8.GetString(ReadSpan(ReadU32()));
 
     /// <summary>Reads a length prefix and validates it against the remaining bytes.</summary>
     /// <returns>The validated length.</returns>
     public int ReadLength() => ReadLength(ReadU32());
 
-    void EnsureAvailable(int count)
+    readonly void EnsureAvailable(int count)
     {
         if (RemainingBytes < count)
         {
@@ -158,7 +154,7 @@ sealed class BinaryBufferReader
         }
     }
 
-    int ReadLength(uint length)
+    readonly int ReadLength(uint length)
     {
         if (length > int.MaxValue || length > RemainingBytes)
         {
