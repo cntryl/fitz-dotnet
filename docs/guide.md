@@ -626,6 +626,16 @@ filtered markers, including the broker’s reason when supplied. `Records` conta
 visible events in order.
 
 
+For filtered reads, the SDK can register the filter once and reuse a compact
+handle throughout the connection when the broker negotiates capability 7.
+Inline READ covers older brokers and filters that cannot be admitted to the cache.
+After a broker rejects a registration for quota, reads with that filter use inline READ
+while the rejection is cached for up to 30 seconds.
+The per-client cache defaults to 256 entries and 16 MiB of retained filter data.
+Set `ClientConfig.MaxStreamReadFilterCacheEntries` and
+`MaxStreamReadFilterCacheBytes` alongside the broker’s filter limits for larger workloads.
+An entry limit of zero selects inline READ for all filters.
+
 ### Schedule — cron-driven delivery
 
 ```csharp

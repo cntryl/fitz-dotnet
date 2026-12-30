@@ -169,16 +169,22 @@ public sealed class Wire3Tests
         Assert.Single(transport.SentFrames);
     }
 
-    [Fact]
-    public async Task ShouldExposeCapabilityIdsGivenNegotiatedSession()
+    [Theory]
+    [InlineData(0U)]
+    [InlineData(6U)]
+    [InlineData(7U)]
+    [InlineData(33U)]
+    public async Task ShouldExposeCapabilityIdsGivenNegotiatedSession(uint advertised)
     {
         // Arrange
-        await using var transport = new TestQueuedTransport();
-        await using var client = new FitzClient(new ClientConfig(new Uri("ws://queued/ws")) { TransportFactory = _ => transport });
+        await using var transport = new TestQueuedTransport { AutoHello = false };
+        transport.QueueIncomingFrame(ConnectionNegotiationTests.HelloFrame(advertised));
+        await using var client = new FitzClient(new ClientConfig(transport.Url) { TransportFactory = _ => transport });
         // Act
         await client.ConnectAsync();
         // Assert
-        Assert.Equal(new uint[] { 1, 2 }, ((IFitzClient)client).CapabilityIds);
+        uint[] expected = advertised == 7 ? [1, 2, 7] : [1, 2];
+        Assert.Equal(expected, ((IFitzClient)client).CapabilityIds);
     }
 
     [Fact]

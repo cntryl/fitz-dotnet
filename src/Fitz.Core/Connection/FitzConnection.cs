@@ -195,6 +195,9 @@ sealed class FitzConnection : IAsyncDisposable
     /// <summary>The clock for timeouts, backoff, and the timers of domain clients built on this connection.</summary>
     internal TimeProvider Time { get; }
 
+    internal int MaxStreamReadFilterCacheEntries => _config.MaxStreamReadFilterCacheEntries;
+    internal long MaxStreamReadFilterCacheBytes => _config.MaxStreamReadFilterCacheBytes;
+
     internal int MaxRequestQueueSize => _config.ResolvedMaxRequestQueueSize;
 
     internal FitzObservabilityOptions? Observability => _config.Observability;
@@ -320,29 +323,38 @@ sealed class FitzConnection : IAsyncDisposable
         ExecuteWithRetryAsync(operation, (Connection: this, messageType, payload, session),
             static (request, token) => request.Connection.RequestOnSessionAsync(request.messageType, request.payload, request.session, token), ct);
 
-    internal async ValueTask<T> ExecuteWithRetryAsync<T>(
+    internal ValueTask<T> ExecuteWithRetryAsync<T>(
         RetryOperation operation,
         Func<CancellationToken, ValueTask<T>> task,
         CancellationToken ct = default
+    ) => ExecuteWithRetryAsync(operation, task, requireDeadline: false, ct);
+
+    internal async ValueTask<T> ExecuteWithRetryAsync<T>(
+        RetryOperation operation,
+        Func<CancellationToken, ValueTask<T>> task,
+        bool requireDeadline,
+        CancellationToken ct
     )
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(task);
-        return await ExecuteWithRetryAsync(operation, task, static (action, token) => action(token), ct).ConfigureAwait(false);
+        return await ExecuteWithRetryAsync(operation, task, static (action, token) => action(token), ct, requireDeadline).ConfigureAwait(false);
     }
 
     async ValueTask<T> ExecuteWithRetryAsync<TState, T>(
         RetryOperation operation,
         TState state,
         Func<TState, CancellationToken, ValueTask<T>> task,
-        CancellationToken ct
+        CancellationToken ct,
+        bool requireDeadline = false
     )
     {
         ArgumentNullException.ThrowIfNull(operation);
 
         var retry = _config.ResolvedRetry;
+        var mayRetry = retry.Enabled && operation.RetryClass != RetryClass.WaitOnly;
 
-        if (!retry.Enabled || operation.RetryClass == RetryClass.WaitOnly)
+        if (!mayRetry && !requireDeadline)
         {
             return await task(state, ct).ConfigureAwait(false);
         }
@@ -376,7 +388,7 @@ sealed class FitzConnection : IAsyncDisposable
             {
                 throw DeadlineExceeded(operation, ex);
             }
-            catch (Exception ex) when (operation.ShouldRetry(ex) && attempts < retry.MaxAttempts)
+            catch (Exception ex) when (mayRetry && operation.ShouldRetry(ex) && attempts < retry.MaxAttempts)
             {
                 var retryDelay = backoff.Next();
                 FitzOperation.Current?.AddRetry();
@@ -395,7 +407,7 @@ sealed class FitzConnection : IAsyncDisposable
                     throw DeadlineExceeded(operation, ex);
                 }
             }
-            catch (Exception ex) when (operation.ShouldRetry(ex))
+            catch (Exception ex) when (mayRetry && operation.ShouldRetry(ex))
             {
                 _telemetry.RetryExhausted(operation, attempts, ex);
                 throw;
@@ -602,9 +614,31 @@ sealed class FitzConnection : IAsyncDisposable
         ReadOnlyMemory<byte> payload,
         CancellationToken session,
         CancellationToken ct,
-        Action? onWriteAttempt = null
+        Action? onWriteAttempt = null,
+        CancellationToken? callerToken = null
     ) =>
-        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, onReady: null, onWriteAttempt, ct).ConfigureAwait(false)).Payload;
+        (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero, onReady: null, onWriteAttempt, ct,
+            callerToken: callerToken).ConfigureAwait(false)).Payload;
+
+    internal async ValueTask<ReadOnlyMemory<byte>> RequestOnSessionTrackedAsync(
+        ushort messageType,
+        ReadOnlyMemory<byte> payload,
+        RequestSettlement settlement,
+        CancellationToken session,
+        CancellationToken ct,
+        CancellationToken? callerToken = null
+    )
+    {
+        try
+        {
+            return (await RequestInSessionCoreAsync(messageType, payload, 0, session, TimeSpan.Zero,
+                onReady: null, onWriteAttempt: null, ct, settlement, callerToken).ConfigureAwait(false)).Payload;
+        }
+        finally
+        {
+            settlement.EndIfUnattached();
+        }
+    }
 
     ValueTask<SessionResponse> RequestInSessionCoreAsync(
         ushort messageType,
@@ -614,13 +648,15 @@ sealed class FitzConnection : IAsyncDisposable
         TimeSpan extraResponseTime,
         Action? onReady,
         Action? onWriteAttempt,
-        CancellationToken ct
+        CancellationToken ct,
+        RequestSettlement? settlement = null,
+        CancellationToken? callerToken = null
     )
     {
-        var caller = CurrentAttempt.Token == ct ? CurrentAttempt.Caller : ct;
+        var caller = callerToken ?? (CurrentAttempt.Token == ct ? CurrentAttempt.Caller : ct);
         return _requestMetrics is { } metrics
-            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, caller, ct)
-            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, caller, ct);
+            ? MeasureRequestAsync(metrics, messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, settlement, caller, ct)
+            : ExecuteRequestAsync(messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, settlement, caller, ct);
     }
 
     async ValueTask<SessionResponse> MeasureRequestAsync(
@@ -632,6 +668,7 @@ sealed class FitzConnection : IAsyncDisposable
         TimeSpan extraResponseTime,
         Action? onReady,
         Action? onWriteAttempt,
+        RequestSettlement? settlement,
         CancellationToken caller,
         CancellationToken ct
     )
@@ -641,7 +678,7 @@ sealed class FitzConnection : IAsyncDisposable
         try
         {
             var response = await ExecuteRequestAsync(
-                messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, caller, ct).ConfigureAwait(false);
+                messageType, payload, flags, expectedSession, extraResponseTime, onReady, onWriteAttempt, settlement, caller, ct).ConfigureAwait(false);
             metrics.CompleteResponse(messageType, started, response.Payload);
             return response;
         }
@@ -664,6 +701,7 @@ sealed class FitzConnection : IAsyncDisposable
         TimeSpan extraResponseTime,
         Action? onReady,
         Action? onWriteAttempt,
+        RequestSettlement? settlement,
         CancellationToken caller,
         CancellationToken ct
     )
@@ -713,6 +751,7 @@ sealed class FitzConnection : IAsyncDisposable
                 new RequestDeadline(ResponseTimeout(extraResponseTime), admission.Waited, BrokerHold(extraResponseTime), caller),
                 correlationId,
                 onWriteAttempt,
+                settlement,
                 session,
                 ct).ConfigureAwait(false);
 
@@ -926,7 +965,7 @@ sealed class FitzConnection : IAsyncDisposable
         return FrameCodec.Encode(messageType, payload, flags, correlationId, EffectiveFrameLimit);
     }
 
-    int EffectiveFrameLimit
+    internal int EffectiveFrameLimit
     {
         get
         {

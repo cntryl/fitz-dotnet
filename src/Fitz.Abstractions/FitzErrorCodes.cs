@@ -47,6 +47,12 @@ public static class FitzErrorCodes
     /// </summary>
     public const uint StreamSessionAlreadyActive = 2051;
 
+    /// <summary>The referenced filter is unavailable on the current session.</summary>
+    public const uint StreamFilterReferenceInvalid = 2059;
+
+    /// <summary>The broker rejected a Stream READ filter registration due to capacity.</summary>
+    public const uint StreamFilterRegistrationLimit = 2060;
+
     /// <summary>The Stream mailbox was full before the request was accepted.</summary>
     public const uint StreamBusy = 2005;
 

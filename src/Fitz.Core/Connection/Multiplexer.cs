@@ -245,6 +245,7 @@ sealed class Multiplexer : IDisposable
     {
         PendingRequest? pending;
         RequestGate.Releaser slot;
+        RequestSettlement? settlement;
         lock (_gate)
         {
             if (ct.IsCancellationRequested)
@@ -276,6 +277,7 @@ sealed class Multiplexer : IDisposable
 
                 _correlationTombstones.Remove(correlationId);
                 slot = held.Slot;
+                settlement = held.Settlement;
             }
             else if (!responseFinal)
             {
@@ -288,10 +290,12 @@ sealed class Multiplexer : IDisposable
             {
                 _correlated.Remove(correlationId);
                 slot = pending.Slot;
+                settlement = pending.Settlement;
             }
         }
 
         slot.Dispose();
+        settlement?.End(payload);
 
         if (pending is null)
             _metrics?.AdmissionChanged();
@@ -507,7 +511,7 @@ sealed class Multiplexer : IDisposable
         ArgumentNullException.ThrowIfNull(send);
         var deadline = new RequestDeadline(timeout, TimeSpan.Zero, TimeSpan.Zero, ct);
         return RequestCoreAsync(
-            new PendingRequest(this, messageType, correlationId, deadline, null, default, null, ct), frameData, send, deadline, expectedSession, ct);
+            new PendingRequest(this, messageType, correlationId, deadline, null, default, null, null, ct), frameData, send, deadline, expectedSession, ct);
     }
 
     /// <summary>Sends a correlated request frame on a transport and awaits its response.</summary>
@@ -524,6 +528,7 @@ sealed class Multiplexer : IDisposable
     /// </param>
     /// <param name="correlationId">Non-zero identifier the broker echoes on the response.</param>
     /// <param name="onWriteStarted">Runs when the frame starts to write, on any thread. Must not throw.</param>
+    /// <param name="settlement">An optional observer of final wire settlement.</param>
     /// <param name="session">The session that owns <paramref name="transport"/>.</param>
     /// <param name="ct">Cancellation token for the request.</param>
     /// <returns>The response payload.</returns>
@@ -535,11 +540,12 @@ sealed class Multiplexer : IDisposable
         RequestDeadline deadline,
         ulong correlationId,
         Action? onWriteStarted,
+        RequestSettlement? settlement,
         CancellationToken session,
         CancellationToken ct
     ) =>
         RequestCoreAsync(
-            new PendingRequest(this, messageType, correlationId, deadline, transport, slot, onWriteStarted, ct), frameData, null, deadline, session, ct);
+            new PendingRequest(this, messageType, correlationId, deadline, transport, slot, onWriteStarted, settlement, ct), frameData, null, deadline, session, ct);
 
     async Task<byte[]> RequestCoreAsync(
         PendingRequest request,
@@ -599,6 +605,8 @@ sealed class Multiplexer : IDisposable
                 throw new ProtocolException(
                     $"Correlation identifier {correlationId} is already in flight on this connection.");
             }
+
+            request.Settlement?.Attach();
         }
     }
 
@@ -707,12 +715,12 @@ sealed class Multiplexer : IDisposable
 
             _correlated.Remove(request.CorrelationId);
 
-            if (request.WasSent)
+            if (request.WasSent || request.RetainSettlement)
             {
                 if (_correlationTombstones.Count < _maxCorrelationTombstones)
                 {
                     _correlationTombstones.Add(
-                        request.CorrelationId, new HeldSlot(request.Slot, _time.GetTimestamp(), request.BrokerHold));
+                        request.CorrelationId, new HeldSlot(request.Slot, _time.GetTimestamp(), request.BrokerHold, request.Settlement));
                     return;
                 }
 
@@ -723,6 +731,7 @@ sealed class Multiplexer : IDisposable
         }
 
         request.Slot.Dispose();
+        request.Settlement?.End(null);
         _metrics?.AdmissionChanged();
 
         if (ended is null)
@@ -757,7 +766,8 @@ sealed class Multiplexer : IDisposable
                 .. _correlationTombstones.Values.Select(static held => held.Slot),
                 .. _rpcSlots.Values.Select(static held => held.Slot),
             ],
-            dropped);
+            dropped,
+            [.. _correlationTombstones.Values.Select(static item => item.Settlement).OfType<RequestSettlement>()]);
         _correlated.Clear();
         _correlationTombstones.Clear();
         _rpcSlots.Clear();
@@ -770,7 +780,15 @@ sealed class Multiplexer : IDisposable
             slot.Dispose();
 
         foreach (var request in ended.Requests)
+        {
+            request.Settlement?.End(null);
             request.FailConnection(failure);
+        }
+
+        foreach (var settlement in ended.Settlements)
+        {
+            settlement.End(null);
+        }
 
         if (_metrics is null)
             return;
@@ -839,6 +857,7 @@ sealed class Multiplexer : IDisposable
         readonly ushort _messageType;
         readonly ITransport? _transport;
         readonly Action? _onWriteStarted;
+        bool _uncertainWrite;
         readonly CancellationToken _cancellationToken;
         readonly CancellationToken _caller;
         readonly TimeSpan _timeout;
@@ -855,6 +874,7 @@ sealed class Multiplexer : IDisposable
             ITransport? transport,
             RequestGate.Releaser slot,
             Action? onWriteStarted,
+            RequestSettlement? settlement,
             CancellationToken ct
         )
         {
@@ -867,8 +887,13 @@ sealed class Multiplexer : IDisposable
             _transport = transport;
             Slot = slot;
             _onWriteStarted = onWriteStarted;
+            Settlement = settlement;
             _cancellationToken = ct;
         }
+
+        internal RequestSettlement? Settlement { get; }
+
+        internal bool RetainSettlement => Settlement is not null && Volatile.Read(ref _uncertainWrite);
 
         internal ulong CorrelationId { get; }
 
@@ -1013,8 +1038,15 @@ sealed class Multiplexer : IDisposable
 
         internal void FailSend(Exception error)
         {
-            SetSendPhase(SendPhase.Failed);
             var withdrawn = error is OperationCanceledException and not TransportSendCanceledException;
+
+            lock (_stateGate)
+            {
+                _uncertainWrite = _sendPhase == SendPhase.Writing &&
+                    (!withdrawn || _transport is not ITrackedTransport) &&
+                    !FitzRequestOutcome.WasNotSent(error);
+                _sendPhase = SendPhase.Failed;
+            }
 
             if (withdrawn && DeadlinePassed)
                 TimeOut(sent: false);
@@ -1071,11 +1103,12 @@ sealed class Multiplexer : IDisposable
     /// <param name="Slot">The slot.</param>
     /// <param name="Since">When the wait for that answer began.</param>
     /// <param name="BrokerHold">How long the broker may hold the request on purpose before it answers.</param>
-    readonly record struct HeldSlot(RequestGate.Releaser Slot, long Since, TimeSpan BrokerHold);
+    /// <param name="Settlement">An optional observer receiving the final response.</param>
+    readonly record struct HeldSlot(RequestGate.Releaser Slot, long Since, TimeSpan BrokerHold, RequestSettlement? Settlement = null);
 
     /// <summary>What a session leaves behind, for release outside the lock.</summary>
     sealed record EndedSession(
-        List<PendingRequest> Requests, List<RequestGate.Releaser> Slots, Dictionary<ushort, int>? DroppedNotifications);
+        List<PendingRequest> Requests, List<RequestGate.Releaser> Slots, Dictionary<ushort, int>? DroppedNotifications, List<RequestSettlement> Settlements);
 
     sealed class NotificationRestore
     {

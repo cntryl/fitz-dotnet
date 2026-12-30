@@ -46,7 +46,7 @@ static class ResponseEnvelope
         ReadOnlyMemory<byte> response,
         string operation,
         WireFailureFactory<TException> create,
-        Func<uint, string>? mapCode = null
+        Func<uint, string?>? mapCode = null
     )
         where TException : FitzException
     {
@@ -76,7 +76,7 @@ static class ResponseEnvelope
         string operation,
         byte status,
         WireFailureFactory<TException> create,
-        Func<uint, string>? mapCode = null
+        Func<uint, string?>? mapCode = null
     )
         where TException : FitzException
     {

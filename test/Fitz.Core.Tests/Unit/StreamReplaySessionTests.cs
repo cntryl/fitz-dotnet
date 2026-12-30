@@ -114,7 +114,7 @@ public sealed class StreamReplaySessionTests
             .Select(frame => ReadRequest.Parse(frame.Payload)),
     ];
 
-    internal static byte[] Page(ulong lastOffset, bool more, ulong fingerprint = 1)
+    internal static byte[] Page(ulong lastOffset, bool more, ulong fingerprint = 1, ulong watermark = Watermark)
     {
         using var page = new BinaryBufferWriter();
         page.WriteU32(0);
@@ -131,7 +131,7 @@ public sealed class StreamReplaySessionTests
         page.WriteU8(1);
         page.WriteU64(fingerprint);
         page.WriteU8(1);
-        page.WriteU64(Watermark);
+        page.WriteU64(watermark);
 
         using var response = new BinaryBufferWriter();
         response.WriteU8(0);

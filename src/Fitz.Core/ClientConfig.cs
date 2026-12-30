@@ -57,6 +57,12 @@ public sealed record ClientConfig(Uri Url)
     /// </remarks>
     public int MaxFrameSize { get; init; } = FitzLimits.MaxFrameSize;
 
+    /// <summary>Maximum registered Stream READ filters kept per client. Defaults to 256. Zero uses inline filters.</summary>
+    public int MaxStreamReadFilterCacheEntries { get; init; } = 256;
+
+    /// <summary>Maximum estimated bytes retained by the Stream READ filter cache. Defaults to 16 MiB.</summary>
+    public long MaxStreamReadFilterCacheBytes { get; init; } = 16L * 1024 * 1024;
+
     /// <summary>Maximum requests admitted at once, subject to the negotiated broker limit.</summary>
     /// <remarks>
     /// One slot is reserved for lease renewals and releases when the effective limit exceeds one.
@@ -149,6 +155,8 @@ public sealed record ClientConfig(Uri Url)
         }
 
 
+        ArgumentOutOfRangeException.ThrowIfNegative(MaxStreamReadFilterCacheEntries);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxStreamReadFilterCacheBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxInFlightRequests);
         ArgumentOutOfRangeException.ThrowIfNegative(MaxRequestQueueSize);
         ValidateRetry(ResolvedRetry.Enabled, ResolvedRetry.MaxAttempts, ResolvedRetry.Backoff, ResolvedRetry.MaxBackoff, nameof(Retry));

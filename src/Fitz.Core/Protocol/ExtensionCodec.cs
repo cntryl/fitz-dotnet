@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using Cntryl.Fitz.Observability;
 
 namespace Cntryl.Fitz.Protocol;
 
@@ -7,7 +6,7 @@ namespace Cntryl.Fitz.Protocol;
 static class ExtensionCodec
 {
     internal const byte PresentFlag = 4;
-    internal static ReadOnlySpan<byte> ClientCapabilities => [0, 5, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5];
+    internal static ReadOnlySpan<byte> ClientCapabilities => [0, 6, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 7];
 
     internal static byte[] Encode(ReadOnlySpan<byte> core, ushort fieldId, ReadOnlySpan<byte> value)
     {
@@ -92,7 +91,7 @@ static class ExtensionCodec
 
                     previous = capability;
 
-                    if (capability is >= 1 and <= TraceContextWire.Capability)
+                    if (ServerCapabilities.IsClientCapability(capability))
                         mask |= 1u << (int)capability;
                 }
             }

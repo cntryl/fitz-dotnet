@@ -5,19 +5,33 @@ namespace Cntryl.Fitz.Domains.Stream;
 
 static class StreamWireHelpers
 {
-    internal static byte[] EncodeStreamFilterSet(StreamFilterSet? filter)
+    internal static byte[] EncodeStreamFilterSet(StreamFilterSet? filter, int payloadLimit = int.MaxValue)
     {
         if (filter is null || filter.Clauses.Count == 0)
         {
             return Array.Empty<byte>();
         }
 
-        using var writer = new BinaryBufferWriter();
+        var writer = new BinaryBufferWriter(payloadLimit);
+
+        try
+        {
+            WriteFilterSet(ref writer, filter.Clauses);
+            return writer.Build();
+        }
+        finally
+        {
+            writer.Dispose();
+        }
+    }
+
+    internal static void WriteFilterSet(ref BinaryBufferWriter writer, IReadOnlyList<StreamFilterClause> filter)
+    {
         writer.WriteU8(0);
         writer.WriteU8(0xF1);
-        writer.WriteU32((uint)filter.Clauses.Count);
+        writer.WriteU32((uint)filter.Count);
 
-        foreach (var clause in filter.Clauses)
+        foreach (var clause in filter)
         {
             if (clause.Kind is not StreamFilterClauseKind.Equals and not StreamFilterClauseKind.NotEquals
                 and not StreamFilterClauseKind.StartsWith and not StreamFilterClauseKind.AnyOf)
@@ -45,8 +59,6 @@ static class StreamWireHelpers
             }
         }
 
-
-        return writer.Build();
     }
 
     internal static void EnsureSuccessStatusOnly(ReadOnlyMemory<byte> response, string operation)
@@ -115,10 +127,10 @@ static class StreamWireHelpers
     {
         var reader = ReadSuccess(response, operation);
 
-        if (operation == "READ")
+        if (operation is "READ" or "REGISTER_READ_FILTER" or "RELEASE_READ_FILTER")
         {
             if (reader.IsEof || reader.ReadU8() != 0)
-                throw new StreamException("READ response has invalid session flag", "READ_INVALID_RESPONSE");
+                throw new StreamException($"{operation} response has invalid session flag", $"{operation}_INVALID_RESPONSE");
 
             return ReadLengthPrefixedData(ref reader, operation);
         }
@@ -509,7 +521,12 @@ static class StreamWireHelpers
         };
 
     static BinaryBufferReader ReadSuccess(ReadOnlyMemory<byte> response, string operation) =>
-        ResponseEnvelope.ReadSuccess(response, operation, Failure);
+        ResponseEnvelope.ReadSuccess(response, operation, Failure, static code => code switch
+        {
+            FitzErrorCodes.StreamFilterReferenceInvalid => "FILTER_REFERENCE_INVALID",
+            FitzErrorCodes.StreamFilterRegistrationLimit => "FILTER_REGISTRATION_LIMIT",
+            _ => null,
+        });
 }
 
 readonly record struct StreamSubscriptionAck(ulong SubscriptionId, ulong? NextSequence);

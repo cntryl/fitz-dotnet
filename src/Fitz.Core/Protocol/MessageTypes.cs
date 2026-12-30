@@ -277,6 +277,15 @@ static class MessageTypes
     /// <summary>Deletes committed Stream data within a selector.</summary>
     public const ushort StreamDrop = 610;
 
+    /// <summary>Registers a filter for READ on the current session.</summary>
+    public const ushort StreamRegisterReadFilter = 611;
+
+    /// <summary>Releases a Stream READ filter.</summary>
+    public const ushort StreamReleaseReadFilter = 612;
+
+    /// <summary>Reads a Stream page with a previously registered filter.</summary>
+    public const ushort StreamReadWithFilter = 613;
+
     /// <summary>
     /// Registers a cron schedule that delivers a payload to a route.
     /// </summary>

@@ -18,10 +18,16 @@ struct BinaryBufferWriter : IDisposable
 
     byte[]? _buffer;
     int _position;
+    readonly int _limit;
 
     /// <summary>Creates a writer over a pooled buffer.</summary>
-    public BinaryBufferWriter()
+    public BinaryBufferWriter() : this(int.MaxValue)
     {
+    }
+
+    internal BinaryBufferWriter(int limit)
+    {
+        _limit = limit;
         _buffer = ArrayPool<byte>.Shared.Rent(InitialCapacity);
         _position = 0;
     }
@@ -73,7 +79,7 @@ struct BinaryBufferWriter : IDisposable
     /// <param name="bytes">Bytes to write.</param>
     public void WriteLengthPrefixed(ReadOnlySpan<byte> bytes)
     {
-        EnsureCapacity(checked(sizeof(uint) + bytes.Length));
+        EnsureCapacity(sizeof(uint) + (long)bytes.Length);
         var destination = _buffer.AsSpan(_position);
         BinaryPrimitives.WriteUInt32BigEndian(destination, (uint)bytes.Length);
         bytes.CopyTo(destination[sizeof(uint)..]);
@@ -95,7 +101,7 @@ struct BinaryBufferWriter : IDisposable
     public void WriteString(string value)
     {
         var byteCount = Encoding.UTF8.GetByteCount(value);
-        EnsureCapacity(checked(4 + byteCount));
+        EnsureCapacity(4L + byteCount);
         BinaryPrimitives.WriteUInt32BigEndian(_buffer!.AsSpan(_position, 4), (uint)byteCount);
         _position += 4;
         Encoding.UTF8.GetBytes(value, _buffer.AsSpan(_position, byteCount));
@@ -164,11 +170,18 @@ struct BinaryBufferWriter : IDisposable
         ArrayPool<byte>.Shared.Return(buffer);
     }
 
-    void EnsureCapacity(int needed)
+    void EnsureCapacity(long needed)
     {
         ThrowIfDisposed();
         var buffer = _buffer!;
-        var required = checked(_position + needed);
+
+        if (needed > _limit - (long)_position)
+        {
+            throw ProtocolException.BeforeSend("The request exceeds the negotiated frame limit.");
+        }
+
+
+        var required = _position + (int)needed;
 
         if (required <= buffer.Length)
         {
@@ -177,7 +190,7 @@ struct BinaryBufferWriter : IDisposable
 
 
         var doubled = buffer.Length <= int.MaxValue / 2 ? buffer.Length * 2 : int.MaxValue;
-        var newSize = Math.Max(doubled, required);
+        var newSize = Math.Min(_limit, Math.Max(doubled, required));
         var newBuffer = ArrayPool<byte>.Shared.Rent(newSize);
         buffer.AsSpan(0, _position).CopyTo(newBuffer);
         ReturnCleared(buffer, _position);
