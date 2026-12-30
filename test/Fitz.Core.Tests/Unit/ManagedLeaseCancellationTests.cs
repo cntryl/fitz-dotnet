@@ -132,23 +132,23 @@ public sealed class ManagedLeaseCancellationTests
         }
     }
 
-    static byte[] Acquired() => ScriptedBroker.Bytes(writer =>
+    static byte[] Acquired() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU8(0);
         writer.WriteU64(77);
     });
 
-    static byte[] Renewed() => ScriptedBroker.Bytes(writer =>
+    static byte[] Renewed() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU64(77);
     });
 
-    static byte[] NotHeld() => ScriptedBroker.Bytes(writer =>
+    static byte[] NotHeld() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, 5054);
+        writer.WriteU32(TestErrorEnvelope.Fields(5054));
         writer.WriteString("invalid token");
     });
 

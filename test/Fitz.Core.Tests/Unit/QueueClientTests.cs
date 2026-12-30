@@ -256,7 +256,7 @@ public sealed class QueueClientTests
             else
             {
                 writer.WriteU8(1);
-                TestErrorEnvelope.Write(writer, 4050);
+                writer.WriteU32(TestErrorEnvelope.Fields(4050));
                 writer.WriteString("InvalidToken");
             }
 
@@ -283,7 +283,7 @@ public sealed class QueueClientTests
         {
             using var writer = new BinaryBufferWriter();
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, 4008);
+            writer.WriteU32(TestErrorEnvelope.Fields(4008));
             writer.WriteString("queue backend unavailable");
             return Task.FromResult(writer.Build());
         });
@@ -534,7 +534,7 @@ public sealed class QueueClientTests
             reserveCallCount++;
             using var writer = new BinaryBufferWriter();
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, 4008);
+            writer.WriteU32(TestErrorEnvelope.Fields(4008));
             writer.WriteString("Trailing data after RESERVE request");
             return Task.FromResult(writer.Build());
         });

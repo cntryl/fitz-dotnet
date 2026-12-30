@@ -234,13 +234,13 @@ public sealed class InFlightSlotLifetimeTests
     // Completes once the call is written, as the RPC client's own send does.
     static Task<CancellationToken> StartCallAsync(FitzConnection connection, Guid call, CancellationToken ct = default) =>
         connection.SendInSessionAsync(
-            MessageTypes.RpcRequest, Payload(writer => writer.WriteBytes(call.ToByteArray(bigEndian: true))),
+            MessageTypes.RpcRequest, Payload((ref BinaryBufferWriter writer) => writer.WriteBytes(call.ToByteArray(bigEndian: true))),
             correlate: true, ct, onWriteAttempt: static () => { }).AsTask();
 
     static Task<CancellationToken> CancelCallAsync(FitzConnection connection, Guid call) =>
         connection.SendInSessionAsync(
             MessageTypes.RpcCancel,
-            Payload(writer =>
+            Payload((ref BinaryBufferWriter writer) =>
             {
                 writer.WriteU8(1);
                 writer.WriteBytes(call.ToByteArray(bigEndian: true));
@@ -255,7 +255,7 @@ public sealed class InFlightSlotLifetimeTests
         await connection.RequestAsync(MessageTypes.LeaseRenew, ReadOnlyMemory<byte>.Empty).AsTask().WaitAsync(Limit);
     }
 
-    static byte[] Response(Guid call, bool final) => FrameCodec.Encode(MessageTypes.RpcResponse, Payload(writer =>
+    static byte[] Response(Guid call, bool final) => FrameCodec.Encode(MessageTypes.RpcResponse, Payload((ref BinaryBufferWriter writer) =>
     {
         writer.WriteBytes(call.ToByteArray(bigEndian: true));
         writer.WriteU64(0);
@@ -263,14 +263,14 @@ public sealed class InFlightSlotLifetimeTests
         writer.WriteLengthPrefixed([]);
     }));
 
-    static byte[] CancellationResult(Guid call, byte status) => FrameCodec.Encode(MessageTypes.RpcLifecycle, Payload(writer =>
+    static byte[] CancellationResult(Guid call, byte status) => FrameCodec.Encode(MessageTypes.RpcLifecycle, Payload((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(4);
         writer.WriteBytes(call.ToByteArray(bigEndian: true));
         writer.WriteU8(status);
     }));
 
-    static byte[] Payload(Action<BinaryBufferWriter> write) => ScriptedBroker.Bytes(write);
+    static byte[] Payload(ScriptedBroker.WritePayload write) => ScriptedBroker.Bytes(write);
 
     static bool WasSent(TestQueuedTransport transport, ushort messageType) =>
         transport.SentFrames.Any(frame => FrameCodec.DecodeStrict(frame).MessageType == messageType);

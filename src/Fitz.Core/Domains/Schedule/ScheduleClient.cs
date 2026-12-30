@@ -92,8 +92,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
         writer.WriteString(cron);
         writer.WriteU8((byte)deliveryMode);
         writer.WriteLengthPrefixed(payload.Span);
-        var data = await RequestSuccessAsync(MessageTypes.ScheduleCreate, writer.WrittenMemory, "CREATE", ct).ConfigureAwait(false);
-        var reader = new BinaryBufferReader(data);
+        var reader = await RequestSuccessAsync(MessageTypes.ScheduleCreate, writer.WrittenMemory, "CREATE", ct).ConfigureAwait(false);
 
         if (!reader.IsEof)
         {
@@ -159,9 +158,9 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
         }
 
 
-        var data = await RequestSuccessAsync(MessageTypes.ScheduleCreateBatch, writer.WrittenMemory, "CREATE_BATCH", ct).ConfigureAwait(false);
+        var reader = await RequestSuccessAsync(MessageTypes.ScheduleCreateBatch, writer.WrittenMemory, "CREATE_BATCH", ct).ConfigureAwait(false);
 
-        if (!data.IsEmpty)
+        if (!reader.IsEof)
             throw new ScheduleException("CREATE_BATCH response has trailing bytes", "CREATE_BATCH_INVALID_RESPONSE");
     }
 
@@ -187,12 +186,10 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
             writer.WriteU64(limit.Value);
 
 
-        var data = await RequestSuccessAsync(MessageTypes.ScheduleList, writer.WrittenMemory, "LIST", ct).ConfigureAwait(false);
+        var reader = await RequestSuccessAsync(MessageTypes.ScheduleList, writer.WrittenMemory, "LIST", ct).ConfigureAwait(false);
 
         try
         {
-            var reader = new BinaryBufferReader(data);
-
             if (reader.ReadU8() != 1)
                 throw new ScheduleException("LIST response has an unknown version", "LIST_INVALID_RESPONSE");
 
@@ -259,9 +256,9 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
 
         using var writer = new BinaryBufferWriter();
         writer.WriteString(route);
-        var data = await RequestSuccessAsync(MessageTypes.ScheduleCancel, writer.WrittenMemory, "CANCEL", ct).ConfigureAwait(false);
+        var reader = await RequestSuccessAsync(MessageTypes.ScheduleCancel, writer.WrittenMemory, "CANCEL", ct).ConfigureAwait(false);
 
-        if (!data.IsEmpty)
+        if (!reader.IsEof)
         {
             throw new ScheduleException("CANCEL response has trailing bytes", "CANCEL_INVALID_RESPONSE");
         }
@@ -460,11 +457,9 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
 
     void ThrowIfDisposed() => FitzRequestOutcome.ThrowIfDisposed(Volatile.Read(ref _disposed), this);
 
-    // Returns the success payload after the status byte.
-    async ValueTask<ReadOnlyMemory<byte>> RequestSuccessAsync(ushort messageType, ReadOnlyMemory<byte> payload, string operation, CancellationToken ct)
+    async ValueTask<BinaryBufferReader> RequestSuccessAsync(ushort messageType, ReadOnlyMemory<byte> payload, string operation, CancellationToken ct)
     {
         var response = await _request(messageType, payload, ct).ConfigureAwait(false);
-        _ = ScheduleWireHelpers.ReadSuccess(response, operation);
-        return response[1..];
+        return ScheduleWireHelpers.ReadSuccess(response, operation);
     }
 }

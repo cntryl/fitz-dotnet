@@ -256,7 +256,7 @@ public sealed class ManagedLeaseAuthorityTests
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, code);
+        writer.WriteU32(TestErrorEnvelope.Fields(code));
         writer.WriteString(message);
         return writer.Build();
     }

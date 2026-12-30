@@ -88,7 +88,7 @@ public sealed class LateReserveReplyTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reserving.WaitAsync(Deadline));
         using var rejection = new BinaryBufferWriter();
         rejection.WriteU8(1);
-        TestErrorEnvelope.Write(rejection, 4050);
+        rejection.WriteU32(TestErrorEnvelope.Fields(4050));
         rejection.WriteString("InvalidToken");
 
         // Act

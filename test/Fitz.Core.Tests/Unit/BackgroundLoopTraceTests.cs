@@ -50,7 +50,7 @@ public sealed class BackgroundLoopTraceTests
     {
         // Arrange
         await using var broker = new ScriptedBroker();
-        broker.Replies[MessageTypes.RpcSubscribeWorker] = () => Bytes(writer => { writer.WriteU8(0); writer.WriteU32(0); });
+        broker.Replies[MessageTypes.RpcSubscribeWorker] = () => Bytes((ref BinaryBufferWriter writer) => { writer.WriteU8(0); writer.WriteU32(0); });
         var seen = new TaskCompletionSource<Activity?>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var creator = new Activity("creator");
         creator.Start();
@@ -67,7 +67,7 @@ public sealed class BackgroundLoopTraceTests
         });
 
         // Act
-        broker.Deliver(MessageTypes.RpcRequest, Bytes(writer =>
+        broker.Deliver(MessageTypes.RpcRequest, Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteBytes(Guid.NewGuid().ToByteArray());
             writer.WriteString("rpc://acme/math/add");

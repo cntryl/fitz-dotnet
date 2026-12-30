@@ -43,20 +43,39 @@ static class FrameCodec
         }
 
 
-        BinaryPrimitives.WriteUInt16BigEndian(destination[..2], messageType);
-        destination[2] = flags;
-        BinaryPrimitives.WriteUInt64BigEndian(destination.Slice(3, 8), correlationId);
-        BinaryPrimitives.WriteUInt32BigEndian(destination.Slice(11, 4), (uint)payload.Length);
-        payload.CopyTo(destination[MaxHeaderSize..]);
+        WriteFrame(messageType, payload, destination, flags, correlationId);
         return required;
     }
 
     /// <summary>Encodes a frame into a new array.</summary>
-    public static byte[] Encode(ushort messageType, ReadOnlySpan<byte> payload, byte flags = 0, ulong correlationId = 0)
+    public static byte[] Encode(
+        ushort messageType,
+        ReadOnlySpan<byte> payload,
+        byte flags = 0,
+        ulong correlationId = 0,
+        int frameLimit = MaxTransportFrameSize
+    )
     {
-        var output = GC.AllocateUninitializedArray<byte>(MaxEncodedSize(payload.Length));
-        EncodeInto(messageType, payload, output, flags, correlationId);
+        var required = MaxEncodedSize(payload.Length);
+        ValidateFlags(flags);
+
+        if (required > frameLimit)
+        {
+            throw ProtocolException.BeforeSend($"Encoded frame length {required} exceeds configured or negotiated limit {frameLimit}.");
+        }
+
+        var output = GC.AllocateUninitializedArray<byte>(required);
+        WriteFrame(messageType, payload, output, flags, correlationId);
         return output;
+    }
+
+    static void WriteFrame(ushort messageType, ReadOnlySpan<byte> payload, Span<byte> destination, byte flags, ulong correlationId)
+    {
+        BinaryPrimitives.WriteUInt16BigEndian(destination, messageType);
+        destination[2] = flags;
+        BinaryPrimitives.WriteUInt64BigEndian(destination[3..], correlationId);
+        BinaryPrimitives.WriteUInt32BigEndian(destination[11..], (uint)payload.Length);
+        payload.CopyTo(destination[MaxHeaderSize..]);
     }
 
     internal static byte[] EncodeCorrelated(ulong correlationId, ushort messageType, ReadOnlySpan<byte> payload)

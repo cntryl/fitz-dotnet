@@ -71,7 +71,7 @@ public sealed class ScheduleClientTests
             writer.WriteU8(1);
 
             if (coded)
-                TestErrorEnvelope.Write(writer, 7006);
+                writer.WriteU32(TestErrorEnvelope.Fields(7006));
 
             writer.WriteString("broker rejected batch");
             return Task.FromResult(writer.Build());
@@ -174,7 +174,7 @@ public sealed class ScheduleClientTests
         {
             using var writer = new BinaryBufferWriter();
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, FitzErrorCodes.ScheduleBackendError);
+            writer.WriteU32(TestErrorEnvelope.Fields(FitzErrorCodes.ScheduleBackendError));
             writer.WriteString("backend busy");
             return Task.FromResult(writer.Build());
         });
@@ -195,7 +195,7 @@ public sealed class ScheduleClientTests
         {
             using var writer = new BinaryBufferWriter();
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, 7008);
+            writer.WriteU32(TestErrorEnvelope.Fields(7008));
             writer.WriteString("invalid delivery mode");
             return Task.FromResult(writer.Build());
         });
@@ -217,7 +217,7 @@ public sealed class ScheduleClientTests
         {
             using var writer = new BinaryBufferWriter();
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, 7001);
+            writer.WriteU32(TestErrorEnvelope.Fields(7001));
             writer.WriteString("unauthorized");
             return Task.FromResult(writer.Build());
         });

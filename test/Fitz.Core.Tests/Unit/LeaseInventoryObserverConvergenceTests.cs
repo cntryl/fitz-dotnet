@@ -198,7 +198,7 @@ public sealed class LeaseInventoryObserverConvergenceTests
 
         internal void Disconnect() => _disconnect?.Invoke();
 
-        internal void Notify(string route) => _notify?.Invoke(ScriptedBroker.Bytes(writer =>
+        internal void Notify(string route) => _notify?.Invoke(ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU64(SubscriptionId);
             writer.WriteString(route);
@@ -211,7 +211,7 @@ public sealed class LeaseInventoryObserverConvergenceTests
             {
                 case MessageTypes.LeaseSubscribe:
                     Interlocked.Increment(ref _subscribes);
-                    return ValueTask.FromResult<ReadOnlyMemory<byte>>(ScriptedBroker.Bytes(writer =>
+                    return ValueTask.FromResult<ReadOnlyMemory<byte>>(ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
                     {
                         writer.WriteU8(0);
                         writer.WriteU64(SubscriptionId);
@@ -226,7 +226,7 @@ public sealed class LeaseInventoryObserverConvergenceTests
             }
         }
 
-        static byte[] Inventory(IReadOnlyList<string> routes) => ScriptedBroker.Bytes(writer =>
+        static byte[] Inventory(IReadOnlyList<string> routes) => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU8(0);
             writer.WriteU32((uint)routes.Count);

@@ -236,7 +236,7 @@ public sealed class RpcClientTests
 
                 using var errorBody = new BinaryBufferWriter();
                 errorBody.WriteU8(1);
-                TestErrorEnvelope.Write(errorBody, 6050);
+                errorBody.WriteU32(TestErrorEnvelope.Fields(6050));
                 errorBody.WriteString("worker missing");
 
                 notification.WriteU32((uint)errorBody.WrittenMemory.Length);
@@ -297,7 +297,7 @@ public sealed class RpcClientTests
 
                 using var errorBody = new BinaryBufferWriter();
                 errorBody.WriteU8(1);
-                TestErrorEnvelope.Write(errorBody, domainCode);
+                errorBody.WriteU32(TestErrorEnvelope.Fields(domainCode));
                 errorBody.WriteString(expectedCode);
 
                 using var response = new BinaryBufferWriter();

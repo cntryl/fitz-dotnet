@@ -66,7 +66,7 @@ public sealed class LeaseInventoryObserverLimitsTests
                 {
                     MessageTypes.LeaseSubscribe => Subscribed(),
                     MessageTypes.LeaseList => EmptyInventory(),
-                    _ => ScriptedBroker.Bytes(static writer => writer.WriteU8(0)),
+                    _ => ScriptedBroker.Bytes(static (ref BinaryBufferWriter writer) => writer.WriteU8(0)),
                 });
             },
             registerNotificationHandler: (_, _) => new TestRegistration(),
@@ -80,13 +80,13 @@ public sealed class LeaseInventoryObserverLimitsTests
         return reader.ReadU32();
     }
 
-    static byte[] Subscribed() => ScriptedBroker.Bytes(writer =>
+    static byte[] Subscribed() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU64(5);
     });
 
-    static byte[] EmptyInventory() => ScriptedBroker.Bytes(writer =>
+    static byte[] EmptyInventory() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU32(0);

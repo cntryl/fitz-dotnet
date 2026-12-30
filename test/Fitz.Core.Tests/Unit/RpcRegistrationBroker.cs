@@ -48,7 +48,7 @@ sealed class RpcRegistrationBroker
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, code);
+        writer.WriteU32(TestErrorEnvelope.Fields(code));
         writer.WriteString("rejected");
         var reply = writer.Build();
         _next[type] = _ => Task.FromResult(reply);

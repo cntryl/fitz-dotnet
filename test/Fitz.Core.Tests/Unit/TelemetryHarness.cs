@@ -85,14 +85,24 @@ sealed class ScriptedBroker : ITransport
         return FrameCodec.Encode(MessageTypes.Hello, ExtensionCodec.Encode(core, 1, list.WrittenSpan), ExtensionCodec.PresentFlag);
     }
 
-    internal static byte[] Bytes(Action<BinaryBufferWriter> write)
+    internal delegate void WritePayload(ref BinaryBufferWriter writer);
+
+    internal static byte[] Bytes(WritePayload write)
     {
-        using var writer = new BinaryBufferWriter();
-        write(writer);
-        return writer.Build();
+        var writer = new BinaryBufferWriter();
+
+        try
+        {
+            write(ref writer);
+            return writer.Build();
+        }
+        finally
+        {
+            writer.Dispose();
+        }
     }
 
-    internal static byte[] TraceValue(string traceParent, string traceState = "") => Bytes(writer =>
+    internal static byte[] TraceValue(string traceParent, string traceState = "") => Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteString(traceParent);
         writer.WriteString(traceState);

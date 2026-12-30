@@ -31,7 +31,7 @@ public sealed class StreamErrorEnvelopeTests
         // Arrange
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, code);
+        writer.WriteU32(TestErrorEnvelope.Fields(code));
         writer.WriteString(message);
         var payload = writer.Build();
 

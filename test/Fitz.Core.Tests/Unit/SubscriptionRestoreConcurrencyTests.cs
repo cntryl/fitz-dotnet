@@ -193,7 +193,7 @@ public sealed class SubscriptionRestoreConcurrencyTests
     {
         using var writer = new BinaryBufferWriter();
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, FitzErrorCodes.NoticeInvalidPattern);
+        writer.WriteU32(TestErrorEnvelope.Fields(FitzErrorCodes.NoticeInvalidPattern));
         writer.WriteString("refused");
         return writer.Build();
     }

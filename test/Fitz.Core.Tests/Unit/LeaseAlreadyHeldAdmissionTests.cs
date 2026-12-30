@@ -78,28 +78,28 @@ public sealed class LeaseAlreadyHeldAdmissionTests
                 {
                     MessageTypes.LeaseAcquire => AcquiredResponse(acquireResponseType),
                     MessageTypes.LeaseRenew => renew(),
-                    _ => ScriptedBroker.Bytes(static writer => writer.WriteU8(0)),
+                    _ => ScriptedBroker.Bytes(static (ref BinaryBufferWriter writer) => writer.WriteU8(0)),
                 });
             },
             timeProvider: new ManualTimeProvider());
 
-    static byte[] AcquiredResponse(byte responseType) => ScriptedBroker.Bytes(writer =>
+    static byte[] AcquiredResponse(byte responseType) => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU8(responseType);
         writer.WriteU64(Token);
     });
 
-    static byte[] RenewedResponse() => ScriptedBroker.Bytes(writer =>
+    static byte[] RenewedResponse() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(0);
         writer.WriteU64(Token);
     });
 
-    static byte[] RejectedResponse() => ScriptedBroker.Bytes(writer =>
+    static byte[] RejectedResponse() => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
     {
         writer.WriteU8(1);
-        TestErrorEnvelope.Write(writer, 5054);
+        writer.WriteU32(TestErrorEnvelope.Fields(5054));
         writer.WriteString("invalid token");
     });
 }

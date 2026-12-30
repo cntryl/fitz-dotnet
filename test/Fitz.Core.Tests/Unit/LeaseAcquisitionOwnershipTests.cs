@@ -217,7 +217,7 @@ public sealed class LeaseAcquisitionOwnershipTests
                     return Rejected(NotHeld);
 
                 _holders[route] = holder with { ExpiresAt = time.GetUtcNow() + ttl };
-                return ScriptedBroker.Bytes(writer =>
+                return ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
                 {
                     writer.WriteU8(0);
                     writer.WriteU64(token);
@@ -252,17 +252,17 @@ public sealed class LeaseAcquisitionOwnershipTests
             return _lastToken;
         }
 
-        static byte[] Granted(byte responseType, ulong token) => ScriptedBroker.Bytes(writer =>
+        static byte[] Granted(byte responseType, ulong token) => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU8(0);
             writer.WriteU8(responseType);
             writer.WriteU64(token);
         });
 
-        static byte[] Rejected(uint code) => ScriptedBroker.Bytes(writer =>
+        static byte[] Rejected(uint code) => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, code);
+            writer.WriteU32(TestErrorEnvelope.Fields(code));
             writer.WriteString("rejected");
         });
 

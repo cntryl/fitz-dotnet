@@ -162,7 +162,7 @@ public sealed class LeaseListTests
         {
             using var writer = new BinaryBufferWriter();
             writer.WriteU8(1);
-            TestErrorEnvelope.Write(writer, domainCode);
+            writer.WriteU32(TestErrorEnvelope.Fields(domainCode));
             writer.WriteString("invalid list request");
             return Task.FromResult(writer.Build());
         });

@@ -85,7 +85,7 @@ public sealed class LateBeginReplyTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opening.WaitAsync(Deadline));
         using var failure = new BinaryBufferWriter();
         failure.WriteU8(1);
-        TestErrorEnvelope.Write(failure, 1009);
+        failure.WriteU32(TestErrorEnvelope.Fields(1009));
         failure.WriteString("write transaction already open");
 
         // Act

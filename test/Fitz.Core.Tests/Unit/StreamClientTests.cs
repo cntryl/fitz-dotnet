@@ -27,7 +27,7 @@ public sealed class StreamClientTests
         var reader = new BinaryBufferReader(new byte[] { 0 });
 
         // Act
-        var metadata = StreamWireHelpers.ReadOptionalBytes(reader, "READ", "metadata");
+        var metadata = StreamWireHelpers.ReadOptionalBytes(ref reader, "READ", "metadata");
 
         // Assert
         Assert.Null(metadata);

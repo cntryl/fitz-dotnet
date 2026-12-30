@@ -19,14 +19,14 @@ public sealed class HotPathRegressionTests
         // Arrange
         await using var broker = new ScriptedBroker();
         await using var client = new FitzClient(new ClientConfig(broker.Url) { TransportFactory = _ => broker });
-        broker.Replies[MessageTypes.KvBegin] = () => ScriptedBroker.Bytes(writer =>
+        broker.Replies[MessageTypes.KvBegin] = () => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU8(0);
             writer.WriteU64(1);
         });
         var value = new byte[100_000];
         value.AsSpan().Fill(42);
-        broker.Replies[MessageTypes.KvGet] = () => ScriptedBroker.Bytes(writer =>
+        broker.Replies[MessageTypes.KvGet] = () => ScriptedBroker.Bytes((ref BinaryBufferWriter writer) =>
         {
             writer.WriteU8(0);
             writer.WriteU8(1);
