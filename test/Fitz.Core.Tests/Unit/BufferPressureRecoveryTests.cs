@@ -215,6 +215,31 @@ public sealed class BufferPressureRecoveryTests
     }
 
     [Fact]
+    public async Task ShouldRetainOtherRpcRepliesGivenReclaimedStreamReceivesAnotherFrame()
+    {
+        // Arrange
+        var budget = new BufferBudget(100);
+        using var reclaimed = new SubscriptionChannel<int>(budget: budget);
+        using var healthy = new SubscriptionChannel<int>(budget: budget);
+        Assert.True(reclaimed.TryReserve(60, out var first));
+        Assert.True(reclaimed.PostNotification(1, isLast: false, ref first));
+        Assert.True(healthy.TryReserve(30, out var second));
+        Assert.True(healthy.PostNotification(2, isLast: false, ref second));
+        Assert.True(budget.TryTake(50, control: false, out var pressure));
+        using var credit = pressure;
+
+        // Act
+        var admitted = reclaimed.TryReserve(40, out var incoming);
+        using var attemptedCredit = incoming;
+
+        // Assert
+        Assert.False(admitted);
+        var response = await healthy.ReadAsync().AsTask().WaitAsync(Deadline);
+        Assert.True(response.HasItem);
+        Assert.Equal(2, response.Item);
+    }
+
+    [Fact]
     public async Task ShouldRecoverReceiveBudgetGivenCompletedRpcStreamsHoldOnlyTerminalErrors()
     {
         // Arrange

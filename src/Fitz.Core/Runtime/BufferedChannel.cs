@@ -82,7 +82,7 @@ sealed class BufferedChannel<T>(Channel<T> channel, BufferBudget? budget, bool l
     internal bool TryReserve(long bytes, out BufferBudget.Credit credit)
     {
         credit = default;
-        return budget is null || budget.TryTake(bytes, control: false, out credit, requester: this);
+        return !IsEnded && (budget is null || budget.TryTake(bytes, control: false, out credit, requester: this));
     }
 
     /// <summary>Writes a value, dropping the oldest ones to make room.</summary>

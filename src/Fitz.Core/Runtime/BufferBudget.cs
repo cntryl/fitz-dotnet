@@ -56,6 +56,9 @@ sealed class BufferBudget(long capacity, long reserved = 0)
 
         lock (_reclaimGate)
         {
+            if (requester is { IsEnded: true })
+                return false;
+
             var holders = buffers
                 .Select(static entry => (Buffer: entry.Key, Held: entry.Key.HeldBytes))
                 .Where(static holder => holder.Held > 0)
@@ -84,7 +87,7 @@ sealed class BufferBudget(long capacity, long reserved = 0)
                 if (bytesNeeded <= 0)
                     return true;
 
-                if (ReferenceEquals(buffer, requester))
+                if (ReferenceEquals(buffer, requester) || requester is { IsEnded: true })
                     return false;
 
                 buffer.Reclaim(bytesNeeded);

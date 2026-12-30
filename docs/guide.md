@@ -86,7 +86,8 @@ dispatch queue or an undeliverable correlated reply ends the affected session.
 When the receive budget runs out, the SDK first empties the handles and RPC response streams
 that hold the most unread data, starting with those that have already ended. Their unread
 messages are discarded and their readers get `SubscriptionBackpressureException`, so one stalled
-consumer does not starve the rest of the connection.
+consumer does not starve the rest of the connection. Reclaiming an active RPC response stream
+also requests cancellation of its call.
 
 The final error of an RPC worker call waits for room in a full send queue, for at most `Timeout`.
 Broker cancellation ends this wait so the worker can acknowledge cleanup.

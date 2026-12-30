@@ -30,6 +30,8 @@ sealed class SubscriptionChannel<T> : IDisposable
 
     internal bool TryReserve(long bytes, out BufferBudget.Credit credit) => _channel.TryReserve(bytes, out credit);
 
+    internal void SetReclaimHandler(Action<Exception>? handler) => _channel.OnReclaimed = handler;
+
     /// <summary>
     /// Posts a notification to the channel. Called by Multiplexer notification handler.
     /// </summary>
