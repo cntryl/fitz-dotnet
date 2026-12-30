@@ -557,7 +557,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
                 if (streamEnd && RpcWire.TryDecodeTerminalError(responseBody.Span) is { } rpcError)
                 {
-                    CompleteRpcCall(correlationId, call, rpcError);
+                    CompleteRpcCall(correlationId, call, rpcError, ref credit);
                     return;
                 }
 
@@ -624,10 +624,16 @@ sealed class RpcClient : IRpcClient, IDisposable
 
     void CompleteRpcCall(Guid correlationId, RpcCallState call, Exception exception)
     {
+        BufferBudget.Credit credit = default;
+        CompleteRpcCall(correlationId, call, exception, ref credit);
+    }
+
+    void CompleteRpcCall(Guid correlationId, RpcCallState call, Exception exception, ref BufferBudget.Credit credit)
+    {
         if (!Detach(correlationId, call, terminal: true))
             return;
 
-        call.Channel.Complete(exception);
+        call.Channel.Complete(exception, ref credit);
         call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
     }
 

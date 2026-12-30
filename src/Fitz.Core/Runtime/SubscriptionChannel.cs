@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 
 namespace Cntryl.Fitz.Runtime;
@@ -7,11 +8,12 @@ namespace Cntryl.Fitz.Runtime;
 /// A reusable async enumerable channel for server-sent subscription notifications.
 /// Bridges between Multiplexer notification handlers and consumer async enumeration.
 /// </summary>
-sealed class SubscriptionChannel<T>
+sealed class SubscriptionChannel<T> : IDisposable
 {
     readonly BufferedChannel<T> _channel;
     // Makes ending the channel and posting to it one order, so the first outcome is the only one.
     readonly Lock _gate = new();
+    BufferedError? _terminalError;
     bool _ended;
 
     internal SubscriptionChannel(int capacity = SubscriptionRegistration<T>.DefaultCapacity, BufferBudget? budget = null)
@@ -70,6 +72,8 @@ sealed class SubscriptionChannel<T>
                 yield return notification;
             }
         }
+
+        ThrowTerminalError();
     }
 
     internal async ValueTask<SubscriptionReadResult<T>> ReadAsync(CancellationToken ct = default)
@@ -83,6 +87,7 @@ sealed class SubscriptionChannel<T>
             }
         }
 
+        ThrowTerminalError();
         return new SubscriptionReadResult<T>(false, default!);
     }
 
@@ -90,13 +95,20 @@ sealed class SubscriptionChannel<T>
     /// Closes the channel and completes all pending enumerations.
     /// Called by subscription cleanup (on disconnect or explicit unsubscribe).
     /// </summary>
-    internal void Dispose()
+    public void Dispose()
     {
         Complete();
         _channel.Discard();
+        TakeTerminalError()?.Dispose();
     }
 
     internal void Complete(Exception? error = null)
+    {
+        BufferBudget.Credit credit = default;
+        Complete(error, ref credit);
+    }
+
+    internal void Complete(Exception? error, ref BufferBudget.Credit credit)
     {
         lock (_gate)
         {
@@ -104,7 +116,49 @@ sealed class SubscriptionChannel<T>
                 return;
 
             _ended = true;
+
+            if (error is not null && credit.Bytes != 0)
+            {
+                // Finish the data queue first. The caller observes this error after its accepted prefix.
+                _terminalError = new BufferedError(error, credit);
+                credit = default;
+                error = null;
+            }
+
             _channel.Complete(error);
+        }
+    }
+
+    void ThrowTerminalError()
+    {
+        using var error = TakeTerminalError();
+
+        if (error is not null)
+        {
+            ExceptionDispatchInfo.Throw(error.Exception);
+        }
+    }
+
+    BufferedError? TakeTerminalError()
+    {
+        lock (_gate)
+        {
+            var error = _terminalError;
+            _terminalError = null;
+            return error;
+        }
+    }
+
+    sealed class BufferedError(Exception error, BufferBudget.Credit credit) : IDisposable
+    {
+        internal Exception Exception => error;
+
+        ~BufferedError() => credit.Dispose();
+
+        public void Dispose()
+        {
+            credit.Dispose();
+            GC.SuppressFinalize(this);
         }
     }
 }
