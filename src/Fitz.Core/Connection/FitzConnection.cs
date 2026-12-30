@@ -29,6 +29,9 @@ sealed class FitzConnection : IAsyncDisposable
     readonly BufferBudget _rpcCleanupBudget;
     readonly BufferBudget _oneWayBudget;
     internal BufferBudget ReceiveBudget { get; }
+
+    /// <summary>Bounds how many RPC workers' final replies wait for room in the send queue at once.</summary>
+    internal BufferBudget TerminalReplyWaits { get; } = new(1024);
     readonly ConnectionTelemetry _telemetry;
     readonly RequestMetrics? _requestMetrics;
     readonly ListenerRegistry<Func<CancellationToken, ValueTask>> _reconnectListeners = new();

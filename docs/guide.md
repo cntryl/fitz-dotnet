@@ -83,6 +83,13 @@ concurrent operations on one KV transaction. A saturated subscription or RPC
 response queue reports backpressure to its consumer. An exhausted shared
 dispatch queue or an undeliverable correlated reply ends the affected session.
 
+When the receive budget runs out, the SDK first empties the handles and RPC response streams
+that hold the most unread data, starting with those that have already ended. Their unread
+messages are discarded and their readers get `SubscriptionBackpressureException`, so one stalled
+consumer does not starve the rest of the connection.
+
+The final error of an RPC worker call waits for room in a full send queue, for at most `Timeout`.
+
 ## Routes
 
 Every domain addresses resources by route, a URI of the form `scheme://realm/area/name`:
@@ -605,7 +612,9 @@ under construction or published. Tune these with `LeaseObserveOptions.MaxPending
 and `MaxSnapshotBytes`. If route tracking fills, the observer keeps the last complete
 `View` with `IsReady` false while it reconciles. An oversized initial inventory throws
 `LeaseException` with code `INVENTORY_LIMIT_EXCEEDED`. An active observer retains its
-last complete view and retries.
+last complete view and retries. After route tracking filled, `Updates` reports every difference
+between the old and the new view. If the receive budget cannot hold even the latest change,
+`Updates` ends with `SubscriptionBackpressureException`, while `View` stays current.
 
 ### Stream — ordered, offset-addressed records
 

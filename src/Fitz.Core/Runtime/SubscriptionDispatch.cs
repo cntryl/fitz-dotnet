@@ -35,7 +35,11 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
     )
     {
         Channel = channel;
-        Buffer = new BufferedChannel<TNotification>(channel, budget);
+        Buffer = new BufferedChannel<TNotification>(channel, budget)
+        {
+            // Ending the registration takes the locks of its table, which the budget's caller may hold.
+            OnReclaimed = error => _ = BackgroundLoop.Run(() => FailAsync(error)),
+        };
         _time = timeProvider ?? TimeProvider.System;
         _domain = domain;
         _pattern = pattern;
@@ -76,7 +80,7 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
         }
 
         // Completion comes first, so that nothing done with the token can prevent it.
-        Channel.Writer.TryComplete();
+        Buffer.Complete();
 
         if (!_directReader)
         {
@@ -99,7 +103,7 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
             return;
         }
 
-        Channel.Writer.TryComplete(error);
+        Buffer.Complete(error);
 
         if (!_directReader)
         {

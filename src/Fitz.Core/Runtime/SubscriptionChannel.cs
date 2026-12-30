@@ -23,7 +23,7 @@ sealed class SubscriptionChannel<T> : IDisposable
             SingleReader = false,
             SingleWriter = true,
             FullMode = BoundedChannelFullMode.Wait,
-        }), budget);
+        }), budget, reclaimFrom: 2);
     }
 
     /// <summary>
@@ -131,6 +131,7 @@ sealed class SubscriptionChannel<T> : IDisposable
 
     void ThrowTerminalError()
     {
+        _channel.ThrowIfLost();
         using var error = TakeTerminalError();
 
         if (error is not null)

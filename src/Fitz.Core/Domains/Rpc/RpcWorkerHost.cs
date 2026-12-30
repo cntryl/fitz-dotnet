@@ -892,7 +892,7 @@ sealed class RpcWorkerHost : IDisposable
         {
             var writer = new RpcResponseWriter(_send, correlationId, connectionClosed, _connection);
             await using var writerScope = writer.ConfigureAwait(false);
-            await writer.SendAsync(error, isEnd: true, connectionClosed).ConfigureAwait(false);
+            await writer.TryEndAsync(error).ConfigureAwait(false);
         }
         catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
         {
