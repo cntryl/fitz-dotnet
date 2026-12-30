@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 4.7.3
 
 - Reuse negotiated Stream READ filter registrations across replay and follow. The client bounds each session cache and uses inline filters when registration is unavailable. (#175)
+
+- Reduce allocations in request framing, Stream reply decoding, and Schedule requests. Reject oversized frames before allocating them. (#176)
 
 ## 4.7.2
 
