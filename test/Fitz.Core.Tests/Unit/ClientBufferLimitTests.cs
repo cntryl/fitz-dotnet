@@ -160,6 +160,11 @@ public sealed class ClientBufferLimitTests
         await connection.ConnectAsync();
         using var first = connection.AdmitOneWay(control: true, CancellationToken.None);
         using var second = connection.AdmitOneWay(control: true, CancellationToken.None);
+        Assert.True(connection.TryReserveSendBuffer(2560, out var ordinary));
+        using var ordinaryCredit = ordinary;
+        using var firstControl = connection.ReserveSendCopy(400, control: true);
+        using var secondControl = connection.ReserveSendCopy(400, control: true);
+        using var thirdControl = connection.ReserveSendCopy(320, control: true);
         var correlationId = Enumerable.Range(0, 16).Select(static value => (byte)value).ToArray();
 
         // Act
@@ -170,6 +175,32 @@ public sealed class ClientBufferLimitTests
         Assert.Equal(MessageTypes.RpcCancel, ack.MessageType);
         Assert.Equal(0UL, ack.CorrelationId);
         Assert.Equal([3, .. correlationId], ack.Payload.ToArray());
+    }
+
+    [Fact]
+    public async Task ShouldSendConcurrentRpcCleanupAcksGivenReserveIsBusyAndSharedCapacityIsFree()
+    {
+        // Arrange
+        var release = HeldSendTransport.Signal();
+        await using var transport = new HeldSendTransport(MessageTypes.RpcCancel) { Write = release };
+        await using var connection = new FitzConnection(new ClientConfig(transport.Url)
+        {
+            MaxRequestQueueSize = 0,
+            MaxFrameSize = 512,
+        }, () => transport);
+        await connection.ConnectAsync();
+        var session = connection.ConnectionClosedToken;
+        var first = connection.SendRpcCleanupAckAsync(new byte[16], session);
+        await transport.Reached.Task.WaitAsync(TestTimeout);
+
+        // Act
+        var second = connection.SendRpcCleanupAckAsync(new byte[16], session);
+        release.SetResult();
+        await Task.WhenAll(first, second).WaitAsync(TestTimeout);
+
+        // Assert
+        Assert.Equal(2, transport.SentFrames.Count(frame => FrameCodec.DecodeStrict(frame).MessageType == MessageTypes.RpcCancel));
+        Assert.Equal(session, connection.ConnectionClosedToken);
     }
 
     [Fact]

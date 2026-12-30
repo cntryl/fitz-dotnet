@@ -956,7 +956,8 @@ sealed class FitzConnection : IAsyncDisposable
         Span<byte> payload = stackalloc byte[1 + RpcWire.CorrelationIdLength];
         payload[0] = 3;
         correlationId.Span.CopyTo(payload[1..]);
-        var credit = _rpcCleanupBudget.Take(BufferBudget.FrameCharge(ValidateFramePayload(payload.Length, frameLimit)));
+        var charge = BufferBudget.FrameCharge(ValidateFramePayload(payload.Length, frameLimit));
+        var (credit, sharedAdmission) = AdmitRpcCleanup(charge, session);
         byte[] frame;
 
         try
@@ -966,6 +967,7 @@ sealed class FitzConnection : IAsyncDisposable
         catch
         {
             credit.Dispose();
+            sharedAdmission?.Dispose();
             throw;
         }
 
@@ -974,12 +976,32 @@ sealed class FitzConnection : IAsyncDisposable
         try
         {
             await SendFrameAsync(transport, frame, rpc: null, slot: default, onWriteAttempt: null, credit,
-                oneWay: null, onSession: null, session, ct: session).ConfigureAwait(false);
+                oneWay: sharedAdmission, onSession: null, session, ct: session).ConfigureAwait(false);
             _requestMetrics?.Complete(MessageTypes.RpcCancel, started, "sent");
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
             _requestMetrics?.CompleteFailure(MessageTypes.RpcCancel, started, error);
+            throw;
+        }
+    }
+
+    (BufferBudget.Credit Credit, OneWayAdmission? SharedAdmission) AdmitRpcCleanup(long charge, CancellationToken session)
+    {
+        if (_rpcCleanupBudget.TryTake(charge, control: false, out var reserved))
+        {
+            return (reserved, null);
+        }
+
+        var admission = AdmitOneWay(control: true, session);
+
+        try
+        {
+            return (_sendBudget.Take(charge, control: true), admission);
+        }
+        catch
+        {
+            admission.Dispose();
             throw;
         }
     }
