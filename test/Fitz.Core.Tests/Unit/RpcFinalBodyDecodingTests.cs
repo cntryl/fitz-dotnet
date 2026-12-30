@@ -45,7 +45,7 @@ public sealed class RpcFinalBodyDecodingTests
         malformed.Add(unknownEffect);
 
         // Act
-        var decoded = malformed.Select(RpcWire.TryDecodeTerminalError);
+        var decoded = malformed.Select(static body => RpcWire.TryDecodeTerminalError(body));
 
         // Assert
         Assert.All(decoded, static error => Assert.Null(error));

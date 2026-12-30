@@ -30,10 +30,12 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
         Func<CancellationToken, ValueTask>? overflowCleanup = null,
         Action<TNotification>? preDispatch = null,
         TimeProvider? timeProvider = null,
-        bool directReader = false
+        bool directReader = false,
+        BufferBudget? budget = null
     )
     {
         Channel = channel;
+        Buffer = new BufferedChannel<TNotification>(channel, budget);
         _time = timeProvider ?? TimeProvider.System;
         _domain = domain;
         _pattern = pattern;
@@ -48,6 +50,7 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
     }
 
     internal Channel<TNotification> Channel { get; }
+    internal BufferedChannel<TNotification> Buffer { get; }
 
     internal Action<TNotification>? PreDispatch { get; }
 
@@ -74,6 +77,13 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
 
         // Completion comes first, so that nothing done with the token can prevent it.
         Channel.Writer.TryComplete();
+
+        if (!_directReader)
+        {
+            Buffer.Discard();
+        }
+
+
         _completion.TrySetResult();
         Cancel(TakeCancellationSource());
     }
@@ -90,6 +100,13 @@ sealed class SubscriptionRegistration<TNotification> : IDisposable
         }
 
         Channel.Writer.TryComplete(error);
+
+        if (!_directReader)
+        {
+            Buffer.Discard();
+        }
+
+
         _completion.TrySetException(error);
 
         if (TakeCancellationSource() is { } cancellationSource)
@@ -197,15 +214,18 @@ static class SubscriptionPump
     {
         try
         {
-            while (await registration.Channel.Reader.WaitToReadAsync().ConfigureAwait(false))
+            while (await registration.Buffer.WaitToReadAsync().ConfigureAwait(false))
             {
-                while (registration.Channel.Reader.TryRead(out var message))
+                while (registration.Buffer.TryRead(out var message, out var reserved))
                 {
+                    using var credit = reserved;
+
                     if (registration.IsDisposed)
                     {
                         onDrop?.Invoke();
                         return;
                     }
+
 
                     try
                     {

@@ -165,7 +165,7 @@ sealed class LeaseHandle : ILease
     async Task SendReleaseAsync(CancellationToken ct)
     {
         ThrowIfClosed();
-        using var writer = new BinaryBufferWriter();
+        using var writer = _context.CreateWriter(control: true);
         writer.WriteString(Route);
         writer.WriteString(_ownerId);
         writer.WriteU64(FencingToken);
@@ -185,7 +185,7 @@ sealed class LeaseHandle : ILease
     {
         ThrowIfClosed();
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _context.CreateWriter(control: true);
         writer.WriteString(Route);
         writer.WriteString(_ownerId);
         writer.WriteU64(FencingToken);

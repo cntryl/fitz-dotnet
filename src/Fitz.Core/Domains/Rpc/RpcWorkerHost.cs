@@ -31,6 +31,7 @@ sealed class RpcWorkerHost : IDisposable
 
     readonly object _owner;
     readonly FitzConnection? _connection;
+    readonly IDisposable? _disconnectRegistration;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     readonly RpcSessionSend _send;
     readonly Func<ushort, Action<ReadOnlyMemory<byte>>, IDisposable> _registerNotificationHandler;
@@ -73,6 +74,7 @@ sealed class RpcWorkerHost : IDisposable
     )
     {
         _connection = connection;
+        _disconnectRegistration = connection?.OnDisconnect(DiscardClosedQueued);
         _observability = observability;
         _time = time;
         _owner = owner;
@@ -246,7 +248,7 @@ sealed class RpcWorkerHost : IDisposable
             }
             else if (_queued.Remove(invocationId, out discarded))
             {
-                discarded.Request = null;
+                discarded.Discard();
             }
         }
 
@@ -276,6 +278,7 @@ sealed class RpcWorkerHost : IDisposable
                 return;
 
             _disposed = true;
+            _disconnectRegistration?.Dispose();
             _requestRegistration?.Dispose();
             _requestRegistration = null;
             _reconnectRegistration?.Dispose();
@@ -287,7 +290,7 @@ sealed class RpcWorkerHost : IDisposable
             _claimed.Clear();
 
             foreach (var queued in _queued.Values)
-                queued.Request = null;
+                queued.Discard();
 
             _queued.Clear();
         }
@@ -305,48 +308,95 @@ sealed class RpcWorkerHost : IDisposable
         _requestRegistration = _registerNotificationHandler(MessageTypes.RpcRequest, OnRequest);
     }
 
+    void DiscardClosedQueued()
+    {
+        lock (_sync)
+        {
+            foreach (var (id, queued) in _queued)
+            {
+                if (queued.ConnectionClosed.IsCancellationRequested)
+                {
+                    _queued.Remove(id);
+                    queued.Discard();
+                }
+            }
+        }
+    }
+
     void OnRequest(ReadOnlyMemory<byte> payload)
     {
         var receivedAt = _time.GetTimestamp();
         var connectionClosed = CurrentConnectionClosed();
+        BufferBudget.Credit credit = default;
 
-        if (RpcWire.TryDecodeRequest(payload) is not { } request)
-            return;
-
-
-        bool matched;
-        var parent = Multiplexer.DeliveryTraceContext;
-        var queued = parent == default
-            ? new QueuedInvocation(request, receivedAt, connectionClosed)
-            : new TracedInvocation(request, receivedAt, parent, connectionClosed);
-        lock (_sync)
+        if (_connection is { } connection && !connection.ReceiveBudget.TryTake(
+                BufferBudget.FrameCharge(2 * payload.Length), false, out credit))
         {
-            if (_disposed)
+            if (RpcWire.PeekCorrelationId(payload) is { } id)
+            {
+                ReportSaturated();
+                _ = RejectBusyAsync(id, connectionClosed);
+            }
+
+            return;
+        }
+
+
+        try
+        {
+            if (RpcWire.TryDecodeRequest(payload) is not { } request)
+            {
                 return;
+            }
 
-            matched = FindWorkerLocked(request.Route, requireCapacity: false) is not null;
+            bool matched;
+            var parent = Multiplexer.DeliveryTraceContext;
+            var queued = parent == default
+                ? new QueuedInvocation(request, receivedAt, connectionClosed)
+                : new TracedInvocation(request, receivedAt, parent, connectionClosed);
+            lock (_sync)
+            {
+                if (_disposed || connectionClosed.IsCancellationRequested)
+                {
+                    return;
+                }
 
-            if (matched && !_queued.TryAdd(queued.Id, queued))
+                matched = FindWorkerLocked(request.Route, requireCapacity: false) is not null;
+
+                if (matched)
+                {
+                    if (!_queued.TryAdd(queued.Id, queued))
+                    {
+                        return;
+                    }
+
+                    queued.Credit = credit;
+                    credit = default;
+                }
+            }
+
+            if (!matched)
+            {
+                _ = RejectUnmatchedAsync(request.CorrelationId, connectionClosed);
                 return;
-        }
+            }
 
-        if (!matched)
-        {
-            _ = RejectUnmatchedAsync(request, connectionClosed);
-            return;
-        }
+            if (_dispatchAsyncHandler is null)
+            {
+                _ = DispatchAsync(queued, reject: false, CancellationToken.None);
+                return;
+            }
 
-        if (_dispatchAsyncHandler is null)
-        {
-            _ = DispatchAsync(queued, reject: false, CancellationToken.None);
-            return;
+            if (!_dispatchAsyncHandler(
+                handler: token => new ValueTask(DispatchAsync(queued, reject: false, token)),
+                onRejected: rejected => { _ = DispatchAsync(queued, reject: true, CancellationToken.None); }))
+            {
+                _ = DispatchAsync(queued, reject: true, CancellationToken.None);
+            }
         }
-
-        if (!_dispatchAsyncHandler(
-            token => new ValueTask(DispatchAsync(queued, reject: false, token)),
-            rejected => { _ = DispatchAsync(queued, reject: true, CancellationToken.None); }))
+        finally
         {
-            _ = DispatchAsync(queued, reject: true, CancellationToken.None);
+            credit.Dispose();
         }
     }
 
@@ -354,6 +404,7 @@ sealed class RpcWorkerHost : IDisposable
     async Task DispatchAsync(QueuedInvocation queued, bool reject, CancellationToken ct)
     {
         RpcInboundRequest request;
+        BufferBudget.Credit credit;
         lock (_sync)
         {
             if (!_queued.Remove(queued.Id) || queued.Request is not { } claimed)
@@ -361,6 +412,8 @@ sealed class RpcWorkerHost : IDisposable
 
             request = claimed;
             queued.Request = null;
+            credit = queued.Credit;
+            queued.Credit = default;
             _claimed.Add(queued.Id);
         }
 
@@ -373,6 +426,7 @@ sealed class RpcWorkerHost : IDisposable
         }
         finally
         {
+            credit.Dispose();
             Forget(request.InvocationId);
             await SendCleanupAckAsync(queued.CorrelationId, queued.ConnectionClosed).ConfigureAwait(false);
         }
@@ -380,7 +434,7 @@ sealed class RpcWorkerHost : IDisposable
 
     Task ProcessAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct) =>
         reject
-            ? RejectAsync(request, Busy(), queued.ConnectionClosed)
+            ? RejectAsync(request.CorrelationId, Busy(), queued.ConnectionClosed)
             : InvokeAsync(request, queued.ReceivedAt, queued.ConnectionClosed, ct);
 
     async Task ObserveProcessingAsync(RpcInboundRequest request, QueuedInvocation queued, bool reject, CancellationToken ct)
@@ -409,7 +463,7 @@ sealed class RpcWorkerHost : IDisposable
             if (connectionClosed.IsCancellationRequested)
                 return;
 
-            var writer = new RpcResponseWriter(_send, request.CorrelationId, connectionClosed);
+            var writer = new RpcResponseWriter(_send, request.CorrelationId, connectionClosed, _connection);
             await using var writerScope = writer.ConfigureAwait(false);
             var remaining = RemainingBudget(request, receivedAt);
             using var budget = remaining is { } initialBudget ? new CancellationTokenSource(initialBudget, _time) : null;
@@ -441,7 +495,7 @@ sealed class RpcWorkerHost : IDisposable
                     {
                         FitzOperation.Performing(Operations.RpcProcess)?.Fail(FitzErrorCodes.RpcBackpressure);
                         ReportSaturated();
-                        await RejectAsync(request, Busy(), connectionClosed).ConfigureAwait(false);
+                        await RejectAsync(request.CorrelationId, Busy(), connectionClosed).ConfigureAwait(false);
                         return;
                     }
 
@@ -789,7 +843,7 @@ sealed class RpcWorkerHost : IDisposable
 
     async Task SubscribeWireCoreAsync(string pattern, uint maxConcurrency, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
         writer.WriteU32(maxConcurrency);
         writer.WriteU8(1);
@@ -805,7 +859,7 @@ sealed class RpcWorkerHost : IDisposable
 
     async Task UnsubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
         var response = await session.RequestAsync(_request, MessageTypes.RpcUnsubscribeWorker, writer.WrittenMemory, ct).ConfigureAwait(false);
         _ = RpcWire.ReadSuccess(response, "UNREGISTER");
@@ -815,21 +869,28 @@ sealed class RpcWorkerHost : IDisposable
         RpcWire.EncodeTerminalError(FitzErrorCodes.RpcBackpressure, "Local RPC worker is overloaded", errorClass: 5, effect: 0);
 
     // The broker still routes here, for example while a worker is being withdrawn.
-    async Task RejectUnmatchedAsync(RpcInboundRequest request, CancellationToken connectionClosed)
+    async Task RejectUnmatchedAsync(byte[] correlationId, CancellationToken connectionClosed)
     {
         await RejectAsync(
-            request,
+            correlationId,
             RpcWire.EncodeTerminalError(FitzErrorCodes.RpcRouteNotRegistered, "No local RPC worker matches the route", errorClass: 9, effect: 0),
             connectionClosed).ConfigureAwait(false);
-        await SendCleanupAckAsync(request.CorrelationId, connectionClosed).ConfigureAwait(false);
+        await SendCleanupAckAsync(correlationId, connectionClosed).ConfigureAwait(false);
+    }
+
+    async Task RejectBusyAsync(Guid id, CancellationToken connectionClosed)
+    {
+        var correlationId = RpcWire.GuidToNetworkBytes(id);
+        await RejectAsync(correlationId, Busy(), connectionClosed).ConfigureAwait(false);
+        await SendCleanupAckAsync(correlationId, connectionClosed).ConfigureAwait(false);
     }
 
     // Ends a request that no handler ran. A lost reply only means that the caller times out.
-    async Task RejectAsync(RpcInboundRequest request, byte[] error, CancellationToken connectionClosed)
+    async Task RejectAsync(byte[] correlationId, byte[] error, CancellationToken connectionClosed)
     {
         try
         {
-            var writer = new RpcResponseWriter(_send, request.CorrelationId, connectionClosed);
+            var writer = new RpcResponseWriter(_send, correlationId, connectionClosed, _connection);
             await using var writerScope = writer.ConfigureAwait(false);
             await writer.SendAsync(error, isEnd: true, connectionClosed).ConfigureAwait(false);
         }
@@ -843,12 +904,11 @@ sealed class RpcWorkerHost : IDisposable
         if (connectionClosed.IsCancellationRequested)
             return;
 
-        using var ack = new BinaryBufferWriter();
-        ack.WriteU8(3);
-        ack.WriteBytes(correlationId);
-
         try
         {
+            using var ack = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
+            ack.WriteU8(3);
+            ack.WriteBytes(correlationId);
             await _send(MessageTypes.RpcCancel, ack.WrittenMemory, connectionClosed, connectionClosed).ConfigureAwait(false);
         }
         catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
@@ -931,6 +991,14 @@ sealed class RpcWorkerHost : IDisposable
         internal byte[] CorrelationId { get; } = request.CorrelationId;
 
         internal RpcInboundRequest? Request { get; set; } = request;
+        internal BufferBudget.Credit Credit { get; set; }
+
+        internal void Discard()
+        {
+            Request = null;
+            Credit.Dispose();
+            Credit = default;
+        }
 
         internal long ReceivedAt { get; } = receivedAt;
 

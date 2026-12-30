@@ -43,7 +43,7 @@ sealed class QueueReservedItem : QueueItem
         ArgumentOutOfRangeException.ThrowIfZero(leaseSeconds, nameof(lease));
         ThrowIfClosed();
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _context.CreateWriter(control: true);
         writer.WriteString(Route);
         writer.WriteU64(_id);
         writer.WriteU64(_token);
@@ -86,7 +86,7 @@ sealed class QueueReservedItem : QueueItem
 
         try
         {
-            using var writer = new BinaryBufferWriter();
+            using var writer = _context.CreateWriter(control: true);
             writer.WriteString(Route);
             writer.WriteU64(_id);
             writer.WriteU64(_token);
@@ -118,7 +118,7 @@ sealed class QueueReservedItem : QueueItem
 
         try
         {
-            using var writer = new BinaryBufferWriter();
+            using var writer = _context.CreateWriter(control: true);
             writer.WriteString(Route);
             writer.WriteU64(_id);
             writer.WriteU64(token);

@@ -52,7 +52,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     {
         _connection = connection;
         _observability = connection.Observability;
-        _handleContext = new HandleContext(_time, _observability);
+        _handleContext = new HandleContext(_time, _observability, Connection: connection);
         _connectionBinding = _subscriptions.AttachTo(connection, HandleReconnect);
     }
 
@@ -149,7 +149,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
 
         var ownerId = NextOwnerId();
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         writer.WriteString(ownerId);
         writer.WriteU64(ttlSecs);
@@ -343,7 +343,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
 
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         var response = _retryRequest is null
             ? await _request(MessageTypes.LeaseQuery, writer.WrittenMemory, ct).ConfigureAwait(false)
@@ -422,7 +422,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         }
 
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
         writer.WriteU8((byte)(cursor is null ? 0 : 1));
 
@@ -564,7 +564,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
 
     async Task<ulong> SubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
 
         var response = await session.RequestAsync(_request, MessageTypes.LeaseSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
@@ -594,7 +594,7 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
 
     async Task UnsubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
         writer.WriteString(route);
 
         var response = await session.RequestAsync(_request, MessageTypes.LeaseUnsubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
@@ -650,6 +650,8 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
     internal IDisposable? RegisterDisconnectListener(Action listener) => _registerOnDisconnect?.Invoke(listener);
 
     /// <inheritdoc />
+    internal BufferBudget? ReceiveBudget => _connection?.ReceiveBudget;
+
     public async Task<ILeaseInventoryObserver> ObserveAsync(
         string pattern,
         LeaseObserveOptions? options = null,
@@ -672,6 +674,9 @@ sealed class LeaseClient : ILeaseClient, IAsyncDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(options), "ReconciliationJitterRatio must be in [0, 1)");
         }
+
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxPendingRouteBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSnapshotBytes);
 
         if (options.UpdateBufferCapacity <= 0)
         {

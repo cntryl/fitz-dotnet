@@ -25,6 +25,7 @@ static class FitzRouteRules
             AddType(clients, compilation, "Cntryl.Fitz.IRpcClient");
             AddType(clients, compilation, "Cntryl.Fitz.IScheduleClient");
             AddType(clients, compilation, "Cntryl.Fitz.IStreamClient");
+            AddType(clients, compilation, "Cntryl.Fitz.ScheduleClientExtensions");
             _clients = clients.ToImmutable();
             _clientMethodNames =
             [
@@ -257,7 +258,7 @@ static class FitzRouteRules
             ("IRpcClient", "CallStreamingAsync") => new("route", "rpc", 0, false),
             ("IRpcClient", "RegisterWorkerAsync") => new("pattern", "rpc", 0, true),
             ("IScheduleClient", "CreateAsync" or "CancelAsync") => new("route", "schedule", 4, false),
-            ("IScheduleClient", "ListBySelectorAsync") => new("selector", "schedule", 4, true),
+            ("IScheduleClient", "ListBySelectorAsync") or ("ScheduleClientExtensions", "EnumerateBySelectorAsync") => new("selector", "schedule", 4, true),
             ("IScheduleClient", "SubscribeAsync") => new("pattern", "schedule", 4, true),
             ("IStreamClient", "BeginAsync" or "PeekAsync") => new("route", "stream", 3, false),
             ("IStreamClient", "ReadAsync" or "MetadataAsync") => new("route", "stream", 3, true, true),

@@ -12,9 +12,15 @@ public sealed record InMemoryKvClientOptions
 
     /// <summary>
     /// Gets the maximum buffered notifications per subscription. A value of
-    /// <see langword="null"/> uses an unbounded test channel.
+    /// <see langword="null"/> uses the default of 256.
     /// </summary>
     public int? SubscriptionBufferCapacity { get; init; }
+
+    /// <summary>Maximum retained operation records. Defaults to 4096. Zero disables recording.</summary>
+    public int OperationHistoryCapacity { get; init; } = 4096;
+
+    /// <summary>Maximum estimated bytes of retained operation records. Defaults to 16 MiB.</summary>
+    public long MaxOperationHistoryBytes { get; init; } = 16L * 1024 * 1024;
 
     /// <summary>
     /// Gets the largest encoded request frame, including the 15-byte header, that a transaction

@@ -57,6 +57,12 @@ public sealed record ClientConfig(Uri Url)
     /// </remarks>
     public int MaxFrameSize { get; init; } = FitzLimits.MaxFrameSize;
 
+    /// <summary>Maximum outstanding SDK send buffer bytes per client. Defaults to 64 MiB.</summary>
+    public long MaxBufferedSendBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>Maximum outstanding SDK receive buffer bytes per client. Defaults to 64 MiB.</summary>
+    public long MaxBufferedReceiveBytes { get; init; } = 64L * 1024 * 1024;
+
     /// <summary>Maximum registered Stream READ filters kept per client. Defaults to 256. Zero uses inline filters.</summary>
     public int MaxStreamReadFilterCacheEntries { get; init; } = 256;
 
@@ -157,6 +163,8 @@ public sealed record ClientConfig(Uri Url)
 
         ArgumentOutOfRangeException.ThrowIfNegative(MaxStreamReadFilterCacheEntries);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxStreamReadFilterCacheBytes);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxBufferedSendBytes, 6L * (MaxFrameSize + 128));
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxBufferedReceiveBytes, 4L * (MaxFrameSize + 128));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxInFlightRequests);
         ArgumentOutOfRangeException.ThrowIfNegative(MaxRequestQueueSize);
         ValidateRetry(ResolvedRetry.Enabled, ResolvedRetry.MaxAttempts, ResolvedRetry.Backoff, ResolvedRetry.MaxBackoff, nameof(Retry));

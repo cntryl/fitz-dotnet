@@ -1,3 +1,4 @@
+using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Domains.Rpc;
@@ -112,31 +113,40 @@ static class RpcWire
     }
 
     /// <summary>Encodes an outbound RPC request.</summary>
-    internal static BinaryBufferWriter EncodeRequest(byte[] correlationId, string route, ReadOnlySpan<byte> body, TimeSpan? remainingBudget)
+    internal static BinaryBufferWriter EncodeRequest(
+        byte[] correlationId,
+        string route,
+        ReadOnlySpan<byte> body,
+        TimeSpan? remainingBudget,
+        FitzConnection? connection = null
+    )
     {
-        var writer = new BinaryBufferWriter();
-        writer.WriteBytes(correlationId);
-        writer.WriteString(route);
-        writer.WriteLengthPrefixed(body);
+        var writer = connection?.CreateWriter() ?? new BinaryBufferWriter();
 
-        if (remainingBudget is { } remaining)
+        try
         {
-            writer.WriteU8(1);
-            writer.WriteU32((uint)Math.Clamp((long)remaining.TotalMilliseconds, 0L, (long)MaxCallBudget.TotalMilliseconds));
+            writer.WriteBytes(correlationId);
+            writer.WriteString(route);
+            writer.WriteLengthPrefixed(body);
+            writer.WriteU8(remainingBudget.HasValue ? (byte)1 : (byte)0);
+
+            if (remainingBudget is { } remaining)
+                writer.WriteU32((uint)Math.Clamp((long)remaining.TotalMilliseconds, 0L, (long)MaxCallBudget.TotalMilliseconds));
+
+
+            return writer;
         }
-        else
+        catch
         {
-            writer.WriteU8(0);
+            writer.Dispose();
+            throw;
         }
-
-
-        return writer;
     }
 
     /// <summary>Decodes a terminal error carried in the body of a stream-end response frame.</summary>
     /// <param name="body">The final frame's body.</param>
     /// <returns>The error, or <see langword="null"/> when the body is ordinary data.</returns>
-    internal static RpcException? TryDecodeTerminalError(byte[] body)
+    internal static RpcException? TryDecodeTerminalError(ReadOnlySpan<byte> body)
     {
         // Almost every final body is data, so this must not signal it by throwing.
         if (!ResponseError.TryRead(body, out var error))

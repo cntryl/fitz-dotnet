@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Bound SDK send and receive buffers to 64 MiB each by default, with connection options for both limits.
+- Release Stream sequence state on local withdrawal and detach paused RPC calls on disconnect. Accepted RPC replies remain readable.
+- Stream large schedule selector results with `EnumerateBySelectorAsync`. Bound collected schedule results, lease inventories, and in-memory KV test history.
+
 ## 4.7.3
 
 - Reuse negotiated Stream READ filter registrations across replay and follow. The client bounds each session cache and uses inline filters when registration is unavailable. (#175)

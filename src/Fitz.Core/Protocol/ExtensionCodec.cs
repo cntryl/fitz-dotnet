@@ -8,10 +8,12 @@ static class ExtensionCodec
     internal const byte PresentFlag = 4;
     internal static ReadOnlySpan<byte> ClientCapabilities => [0, 6, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 7];
 
+    internal static int EncodedLength(int coreLength, int valueLength) => checked(4 + coreLength + 6 + valueLength);
+
     internal static byte[] Encode(ReadOnlySpan<byte> core, ushort fieldId, ReadOnlySpan<byte> value)
     {
         ArgumentOutOfRangeException.ThrowIfZero(fieldId);
-        var size = checked(4 + core.Length + 6 + value.Length);
+        var size = EncodedLength(core.Length, value.Length);
         _ = FrameCodec.MaxEncodedSize(size);
         var result = new byte[size];
         BinaryPrimitives.WriteUInt32BigEndian(result, (uint)core.Length);

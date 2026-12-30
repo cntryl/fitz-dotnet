@@ -99,5 +99,5 @@ sealed record SentRpcFrame(ushort Type, byte[] Payload)
 
     internal ulong Sequence => BinaryPrimitives.ReadUInt64BigEndian(Payload.AsSpan(RpcWire.CorrelationIdLength));
 
-    internal RpcException? Error => RpcWire.TryDecodeTerminalError(Payload[BodyOffset..]);
+    internal RpcException? Error => RpcWire.TryDecodeTerminalError(Payload.AsSpan(BodyOffset));
 }

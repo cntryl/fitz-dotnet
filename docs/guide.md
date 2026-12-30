@@ -68,6 +68,21 @@ To control client deadlines, retries, and built-in transport timeouts, pass a `T
 The default is `TimeProvider.System`. Native socket keepalive and WebSocket heartbeats run
 in the platform transport. A custom `TransportFactory` supplies its own transport timing.
 
+### Client buffer limits
+
+Each client defaults to 64 MiB of outstanding SDK buffer capacity in each direction.
+Set `ClientConfig.MaxBufferedSendBytes` and `MaxBufferedReceiveBytes` for your workload.
+The budgets carry across reconnects and cover serialization, queued writes, staged
+notifications, and buffered replies. Each frame allowance is `MaxFrameSize + 128` bytes.
+The send limit must allow at least six and the receive limit at least four. Fixed socket scratch,
+idle pool capacity, and values an application retains after delivery contribute separately to process memory.
+
+When send admission is full, the SDK throws `RequestQueueFullException` and
+`FitzRequestOutcome.WasNotSent` is true. This includes fire-and-forget sends and
+concurrent operations on one KV transaction. A saturated subscription or RPC
+response queue reports backpressure to its consumer. An exhausted shared
+dispatch queue or an undeliverable correlated reply ends the affected session.
+
 ## Routes
 
 Every domain addresses resources by route, a URI of the form `scheme://realm/area/name`:
@@ -371,6 +386,12 @@ To add an index generation, deploy a schema containing both generations (ordinar
 the new generation in bounded batches, switch application reads, deploy a schema that no longer
 writes the old generation, and finally delete the old range.
 
+For tests using `InMemoryKvClient`, each subscription defaults to 256 buffered
+notifications. Operation history retains up to 4,096 records and 16 MiB of
+estimated storage. Configure it with `OperationHistoryCapacity` and
+`MaxOperationHistoryBytes`. `DroppedOperationCount` reports history records that
+were evicted or skipped.
+
 ### Queue — work distribution
 
 ```csharp
@@ -579,6 +600,13 @@ takes an object initializer:
 var options = new LeaseExecutionOptions { WaitForAvailability = true, Wait = TimeSpan.FromSeconds(30) };
 ```
 
+Lease observation defaults to 4 MiB of pending route storage and 64 MiB for each snapshot
+under construction or published. Tune these with `LeaseObserveOptions.MaxPendingRouteBytes`
+and `MaxSnapshotBytes`. If route tracking fills, the observer keeps the last complete
+`View` with `IsReady` false while it reconciles. An oversized initial inventory throws
+`LeaseException` with code `INVENTORY_LIMIT_EXCEEDED`. An active observer retains its
+last complete view and retries.
+
 ### Stream — ordered, offset-addressed records
 
 ```csharp
@@ -646,6 +674,11 @@ var id = await client.Schedule.CreateAsync(
 `Broadcast` delivers each firing to every current subscriber; `Once` delivers it to exactly
 one. `ListAsync(continuation, limit)` pages through schedules: pass each page's
 `Continuation` to the next call until `HasMore` is false.
+
+Use `await foreach` with `client.Schedule.EnumerateBySelectorAsync(selector, ct)`
+to read one matching page at a time. `ListBySelectorAsync` collects up to 10,000
+matches and 64 MiB of estimated result storage, then throws
+`ScheduleException` with code `LIST_RESULT_LIMIT_EXCEEDED` if more matches remain.
 
 ## Dependency injection and hosting
 

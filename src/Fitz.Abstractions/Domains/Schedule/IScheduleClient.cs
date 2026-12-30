@@ -45,11 +45,13 @@ public interface IScheduleClient
     Task<ScheduleListPage> ListAsync(string? continuation = null, ulong? limit = null, CancellationToken ct = default);
 
     /// <summary>
-    /// Reads every registered schedule whose route matches a selector.
+    /// Reads matching schedules into a bounded list.
     /// </summary>
     /// <param name="selector">An exact route or whole-segment pattern to match.</param>
     /// <param name="ct">Cancellation token for the list request.</param>
     /// <returns>The matching entries.</returns>
+    /// <remarks>The SDK implementation allows 10,000 entries and 64 MiB of estimated result storage.
+    /// Stream larger inventories with <c>EnumerateBySelectorAsync</c>.</remarks>
     Task<IReadOnlyList<ScheduleEntry>> ListBySelectorAsync(string selector, CancellationToken ct = default);
 
     /// <summary>

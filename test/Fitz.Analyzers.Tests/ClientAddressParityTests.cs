@@ -146,6 +146,7 @@ public sealed class ClientAddressParityTests
     }
 
     [Theory]
+    [InlineData("client.Schedule.EnumerateBySelectorAsync(\"schedule://a/b/c\")", FitzDiagnostics.InvalidPatternId)]
     [InlineData("client.Stream.MetadataAsync(\"stream://prod/a*b/c\")", FitzDiagnostics.InvalidPatternId)]
     [InlineData("client.Lease.SubscribeAsync(\"kv://a/b/c\")", FitzDiagnostics.InvalidPatternId)]
     [InlineData("client.Notice.PublishWithAckAsync(\"notice://a/b/*\", default)", FitzDiagnostics.InvalidRouteId)]

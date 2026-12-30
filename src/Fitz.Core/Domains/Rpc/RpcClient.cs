@@ -17,6 +17,7 @@ namespace Cntryl.Fitz.Domains.Rpc;
 /// </remarks>
 sealed class RpcClient : IRpcClient, IDisposable
 {
+    readonly FitzConnection? _connection;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask> _send;
     readonly RpcSessionSend _sendOnSession;
     readonly Func<ushort, ReadOnlyMemory<byte>, Action, CancellationToken, ValueTask<CancellationToken>> _sendInSession;
@@ -126,6 +127,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         Action<int, int>? onWorkerSaturated = null
     )
     {
+        _connection = connection;
         _observability = observability;
         _time = timeProvider ?? TimeProvider.System;
         _send = send;
@@ -270,7 +272,7 @@ sealed class RpcClient : IRpcClient, IDisposable
         var frameTimeout = timeout is null ? _responseTimeout : Timeout.InfiniteTimeSpan;
         var correlationId = Guid.NewGuid();
         var correlationBytes = RpcWire.GuidToNetworkBytes(correlationId);
-        var channel = new SubscriptionChannel<RpcResponseFrame>(_responseBufferCapacity);
+        var channel = new SubscriptionChannel<RpcResponseFrame>(_responseBufferCapacity, _connection?.ReceiveBudget);
         var call = new RpcCallState(channel, cancellation);
         Task<CancellationToken>? canceledSend = null;
         var connectionClosedToken = CancellationToken.None;
@@ -285,8 +287,24 @@ sealed class RpcClient : IRpcClient, IDisposable
                 _calls.Add(correlationId, call);
             }
 
+            if (callToken.CanBeCanceled)
+            {
+                call.AttachRegistration(callToken.UnsafeRegister((_, _) =>
+                {
+                    if (Detach(correlationId, call, terminal: false))
+                    {
+                        call.Channel.Dispose();
+
+                        if (call.WasSent)
+                        {
+                            _ = FinishCallAsync(correlationId, correlationBytes, call, deadline.CancellationReason, call.Session);
+                        }
+                    }
+                }, null));
+            }
+
             var send = SendRequestAsync(
-                route, body, correlationBytes, timeout - _time.GetElapsedTime(budgetStartedAt), call, callToken);
+                route, body, correlationId, correlationBytes, timeout - _time.GetElapsedTime(budgetStartedAt), call, callToken);
 
             if (send.IsCompleted || !callToken.CanBeCanceled)
             {
@@ -313,11 +331,10 @@ sealed class RpcClient : IRpcClient, IDisposable
             call.MarkSent();
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
-            // The first completion wins: a call that already received its final frame stays complete.
-            using var connectionClosedRegistration = connectionClosedToken.CanBeCanceled
-                ? connectionClosedToken.Register(static state => ((SubscriptionChannel<RpcResponseFrame>)state!).Complete(
-                    new ConnectionException("Connection closed or reset")), channel)
-                : default;
+            if (call.NeedsCancellation || callToken.IsCancellationRequested)
+            {
+                _ = FinishCallAsync(correlationId, correlationBytes, call, deadline.CancellationReason, connectionClosedToken);
+            }
 
             while (true)
             {
@@ -352,10 +369,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             if (call.IsTerminal)
                 FitzOperation.Performing(Operations.RpcCall)?.Succeed();
 
-            lock (_responseSync)
-            {
-                _calls.Remove(correlationId);
-            }
+            Detach(correlationId, call, terminal: false);
             channel.Dispose();
 
             if (canceledSend is not null)
@@ -378,22 +392,53 @@ sealed class RpcClient : IRpcClient, IDisposable
     async ValueTask<CancellationToken> SendRequestAsync(
         string route,
         ReadOnlyMemory<byte> body,
+        Guid id,
         byte[] correlationBytes,
         TimeSpan? remainingBudget,
         RpcCallState call,
         CancellationToken ct
     )
     {
-        using var writer = RpcWire.EncodeRequest(correlationBytes, route, body.Span, remainingBudget);
+        using var writer = RpcWire.EncodeRequest(correlationBytes, route, body.Span, remainingBudget, _connection);
 
         try
         {
-            return await _sendInSession(MessageTypes.RpcRequest, writer.WrittenMemory, call.MarkWriteAttempted, ct).ConfigureAwait(false);
+            if (_connection is not null)
+            {
+                return await _connection.SendInSessionAsync(MessageTypes.RpcRequest, writer.WrittenMemory,
+                    correlate: true, ct, onWriteAttempt: call.MarkWriteAttempted,
+                    onSession: session => BindSession(id, call, session)).ConfigureAwait(false);
+            }
+
+            var session = await _sendInSession(MessageTypes.RpcRequest, writer.WrittenMemory, call.MarkWriteAttempted, ct).ConfigureAwait(false);
+            BindSession(id, call, session);
+            return session;
         }
         catch (Exception error) when (FitzRequestOutcome.WasNotSent(error))
         {
             call.ClearWriteAttempt();
             throw;
+        }
+    }
+
+    void BindSession(Guid id, RpcCallState call, CancellationToken session)
+    {
+        call.Session = session;
+
+        if (session.CanBeCanceled)
+        {
+            call.AttachRegistration(session.UnsafeRegister((_, _) =>
+            {
+                if (Detach(id, call, terminal: false))
+                {
+                    call.Channel.Complete(new ConnectionException("Connection closed or reset"));
+
+                    if (call.WasSent || call.WriteAttempted)
+                    {
+                        call.Cancellation.TrySetResult(RpcCancellationOutcome.ConnectionClosed);
+                    }
+                }
+            }, null), session: true);
         }
     }
 
@@ -433,6 +478,11 @@ sealed class RpcClient : IRpcClient, IDisposable
         CancellationToken session
     )
     {
+        if (!call.TryFinish())
+        {
+            return Task.CompletedTask;
+        }
+
         if (call.IsTerminal)
             call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
         else if (!call.WasSent)
@@ -481,7 +531,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
             // The receive handler runs directly on the pooled frame. Copy the body
             // before the receive loop returns that frame to the pool.
-            var responseBody = reader.ReadLengthPrefixed();
+            var responseBody = reader.ReadMemory(reader.ReadU32());
 
             if (!reader.IsEof)
             {
@@ -491,26 +541,61 @@ sealed class RpcClient : IRpcClient, IDisposable
 
             var streamEnd = (flags & RpcWire.ResponseFlagStreamEnd) != 0;
 
-            if (streamEnd && RpcWire.TryDecodeTerminalError(responseBody) is { } rpcError)
+            BufferBudget.Credit credit = default;
+
+            try
             {
-                CompleteRpcCall(correlationId, call, rpcError);
-                return;
+                var bytes = BufferBudget.FrameCharge(responseBody.Length * (streamEnd ? 2 : 1));
+
+                if (!(streamEnd && responseBody.IsEmpty) && _connection is { } connection &&
+                    !connection.ReceiveBudget.TryTake(bytes, false, out credit))
+                {
+                    OverflowResponse(correlationId, call, streamEnd);
+                    return;
+                }
+
+
+                if (streamEnd && RpcWire.TryDecodeTerminalError(responseBody.Span) is { } rpcError)
+                {
+                    CompleteRpcCall(correlationId, call, rpcError);
+                    return;
+                }
+
+
+                if (!call.TryAcceptSequence(sequence))
+                {
+                    CompleteRpcCall(correlationId, call,
+                        new RpcException($"RPC response sequence {sequence} is out of order", "INVALID_SEQUENCE", domainCode: FitzErrorCodes.RpcInvalidSequence));
+                    return;
+                }
+
+                if (!streamEnd)
+                {
+                    var frame = new RpcResponseFrame(responseBody.IsEmpty ? [] : responseBody.ToArray(), sequence);
+
+                    if (!call.Channel.PostNotification(frame, isLast: false, ref credit))
+                    {
+                        OverflowResponse(correlationId, call, streamEnd: false);
+                    }
+                }
+                else if (Detach(correlationId, call, terminal: true))
+                {
+                    if (!responseBody.IsEmpty)
+                    {
+                        call.Channel.PostNotification(new RpcResponseFrame(responseBody.ToArray(), sequence), isLast: true, ref credit);
+                    }
+                    else
+                    {
+                        call.Channel.Complete();
+                    }
+
+                    call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
+                }
             }
-
-
-            if (!call.TryAcceptSequence(sequence))
+            finally
             {
-                CompleteRpcCall(correlationId, call,
-                    new RpcException($"RPC response sequence {sequence} is out of order", "INVALID_SEQUENCE", domainCode: FitzErrorCodes.RpcInvalidSequence));
-                return;
+                credit.Dispose();
             }
-
-            var frame = new RpcResponseFrame(responseBody.AsMemory(), sequence);
-
-            if (!streamEnd)
-                call.Channel.PostNotification(frame);
-            else if (EndRpcCall(correlationId, call))
-                FinishRpcCall(call, responseBody.Length > 0 ? frame : null);
         }
         catch (FitzException exception) when (RpcWire.PeekCorrelationId(payload) is { } failedId)
         {
@@ -539,36 +624,57 @@ sealed class RpcClient : IRpcClient, IDisposable
 
     void CompleteRpcCall(Guid correlationId, RpcCallState call, Exception exception)
     {
-        if (!EndRpcCall(correlationId, call))
+        if (!Detach(correlationId, call, terminal: true))
             return;
 
         call.Channel.Complete(exception);
         call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
     }
 
-    // The last frame and the end of the call are one step for the caller, so a connection that closes
-    // in between cannot turn a complete response into a failure.
-    static void FinishRpcCall(RpcCallState call, RpcResponseFrame? lastFrame)
+    void OverflowResponse(Guid id, RpcCallState call, bool streamEnd)
     {
-        if (lastFrame is { } frame)
-            call.Channel.PostNotification(frame, isLast: true);
-        else
-            call.Channel.Complete();
+        if (!Detach(id, call, terminal: streamEnd))
+        {
+            return;
+        }
 
-        call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
+        call.Channel.Complete(new SubscriptionBackpressureException("The local RPC response buffer or receive budget is full."));
+
+        if (streamEnd)
+        {
+            call.Cancellation.TrySetResult(RpcCancellationOutcome.NotRequested);
+        }
+        else
+        {
+            call.NeedsCancellation = true;
+
+            if (call.WasSent)
+            {
+                _ = FinishCallAsync(id, RpcWire.GuidToNetworkBytes(id), call, 1, call.Session);
+            }
+        }
     }
 
-    // Before the caller can see the end: a caller that has read everything must not cancel the call.
-    bool EndRpcCall(Guid correlationId, RpcCallState call)
+    // Detach from the routing map independently of the consumer draining its accepted frames.
+    bool Detach(Guid id, RpcCallState call, bool terminal)
     {
         lock (_responseSync)
         {
-            if (!_calls.TryGetValue(correlationId, out var registeredCall) || !ReferenceEquals(registeredCall, call))
+            if (!_calls.TryGetValue(id, out var registered) || !ReferenceEquals(registered, call))
+            {
                 return false;
+            }
 
-            call.MarkTerminal();
-            return _calls.Remove(correlationId);
+            if (terminal)
+            {
+                call.MarkTerminal();
+            }
+
+            _calls.Remove(id);
         }
+
+        call.ReleaseRegistrations();
+        return true;
     }
 
     async Task RequestCancellationAsync(
@@ -599,13 +705,13 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         using var budget = new CancellationTokenSource(CancellationConfirmationWindow, _time);
         using var cleanup = CancellationTokenSource.CreateLinkedTokenSource(session, budget.Token);
-        using var writer = new BinaryBufferWriter();
-        writer.WriteU8(RpcWire.CancelRequest);
-        writer.WriteBytes(correlationBytes);
-        writer.WriteU8(reason);
 
         try
         {
+            using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
+            writer.WriteU8(RpcWire.CancelRequest);
+            writer.WriteBytes(correlationBytes);
+            writer.WriteU8(reason);
             await _sendOnSession(MessageTypes.RpcCancel, writer.WrittenMemory, session, cleanup.Token).ConfigureAwait(false);
         }
         catch (Exception exception) when (ExceptionPolicy.IsRecoverable(exception))
@@ -757,6 +863,7 @@ sealed class RpcClient : IRpcClient, IDisposable
 
         foreach (var call in calls)
         {
+            call.ReleaseRegistrations();
             call.Channel.Complete(new ObjectDisposedException(nameof(RpcClient)));
             // A send still in progress settles its own outcome when the write returns.
             if (call.WasSent)
@@ -805,6 +912,51 @@ sealed class RpcClient : IRpcClient, IDisposable
         ulong _nextSequence;
         bool _terminal;
         bool _sent;
+        bool _detached;
+        bool _needsCancellation;
+        int _finished;
+        CancellationTokenRegistration _sessionRegistration;
+        CancellationTokenRegistration _callerRegistration;
+
+        internal CancellationToken Session { get; set; }
+        internal bool NeedsCancellation
+        {
+            get => Volatile.Read(ref _needsCancellation);
+            set => Volatile.Write(ref _needsCancellation, value);
+        }
+
+        internal bool TryFinish() => Interlocked.Exchange(ref _finished, 1) == 0;
+
+        internal void AttachRegistration(CancellationTokenRegistration registration, bool session = false)
+        {
+            lock (_gate)
+            {
+                if (_detached)
+                {
+                    _ = registration.Unregister();
+                }
+                else if (session)
+                {
+                    _sessionRegistration = registration;
+                }
+                else
+                {
+                    _callerRegistration = registration;
+                }
+            }
+        }
+
+        internal void ReleaseRegistrations()
+        {
+            lock (_gate)
+            {
+                _detached = true;
+                _ = _sessionRegistration.Unregister();
+                _ = _callerRegistration.Unregister();
+                _sessionRegistration = default;
+                _callerRegistration = default;
+            }
+        }
 
         internal bool WriteAttempted { get; private set; }
         internal void MarkWriteAttempted() => WriteAttempted = true;

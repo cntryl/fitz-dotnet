@@ -48,7 +48,7 @@ class StreamSession : IStreamSession
     {
         ThrowIfClosed();
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _context.CreateWriter();
         writer.WriteU64(_sessionId);
         writer.WriteU64(expectedOffset);
         writer.WriteLengthPrefixed(body.Span);
@@ -105,7 +105,7 @@ class StreamSession : IStreamSession
         try
         {
             ThrowIfClosed();
-            using var writer = new BinaryBufferWriter();
+            using var writer = _context.CreateWriter(control: true);
             writer.WriteU64(_sessionId);
             writer.WriteU8(wireMode);
             await ExpectStatusAsync(MessageTypes.StreamCommit, writer.WrittenMemory, "COMMIT", ct).ConfigureAwait(false);
@@ -172,7 +172,7 @@ class StreamSession : IStreamSession
             return;
         }
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _context.CreateWriter(control: true);
         writer.WriteU64(_sessionId);
 
         if (Operations.StreamRollback.IsEnabled)

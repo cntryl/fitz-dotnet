@@ -1,4 +1,6 @@
-using Cntryl.Fitz.Protocol;
+using System.Text;
+using Cntryl.Fitz.Connection;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Domains.Stream;
 
@@ -10,72 +12,110 @@ sealed class StreamReadFilterEncoding(byte[] registration, StreamFilterClause[] 
     internal long Bytes { get; } = bytes;
     internal int Hash { get; } = HashBytes(registration);
 
-    internal static StreamReadFilterEncoding Create(StreamFilterSet source, int payloadLimit)
+    internal static (StreamReadFilterEncoding? Encoding, BufferBudget.Credit Credit) TryCreate(
+        StreamFilterSet source,
+        FitzConnection connection,
+        int payloadLimit
+    )
     {
-        var count = source.Clauses.Count;
-        const int minimumClauseBytes = 5;
+        var clauses = source.Clauses;
+        var bytes = Measure(clauses, payloadLimit);
 
-        if (count > (payloadLimit - 10) / minimumClauseBytes)
+        if (bytes > connection.MaxStreamReadFilterCacheBytes || !connection.TryReserveSendBuffer(bytes, out var credit))
         {
-            throw ProtocolException.BeforeSend("The Stream READ filter exceeds the frame limit.");
+            return default;
         }
 
-
-        var snapshot = new StreamFilterClause[count];
-        var bytes = 256L + 64L * count;
-        var remainingOperands = payloadLimit / sizeof(uint);
-
-        for (var i = 0; i < count; i++)
+        try
         {
-            var clause = source.Clauses[i];
+            var snapshot = new StreamFilterClause[clauses.Count];
+
+            for (var i = 0; i < snapshot.Length; i++)
+            {
+                var clause = clauses[i];
+                snapshot[i] = clause.Kind == StreamFilterClauseKind.AnyOf
+                    ? new StreamFilterClause { Kind = clause.Kind, Values = clause.Values.ToArray() }
+                    : new StreamFilterClause { Kind = clause.Kind, Value = clause.Value };
+            }
+
+            var writer = connection.CreateWriter();
+
+            try
+            {
+                writer.WriteU32(0);
+                StreamWireHelpers.WriteFilterSet(ref writer, snapshot);
+                writer.FinishLengthPrefixed(0);
+                return (new StreamReadFilterEncoding(writer.Build(), snapshot, bytes), credit);
+            }
+            finally
+            {
+                writer.Dispose();
+            }
+        }
+        catch (RequestQueueFullException)
+        {
+            // A registration is optional. The inline page may still fit within the budget.
+            credit.Dispose();
+            return default;
+        }
+        catch
+        {
+            credit.Dispose();
+            throw;
+        }
+    }
+
+    static long Measure(IReadOnlyList<StreamFilterClause> clauses, int payloadLimit)
+    {
+        const int clauseHeader = 1 + sizeof(uint);
+        const int registrationHeader = sizeof(uint) + 2 + sizeof(uint);
+        long payloadBytes = registrationHeader;
+        var retainedBytes = 256L + 64L * clauses.Count;
+
+        if (clauses.Count * (long)clauseHeader > payloadLimit - payloadBytes)
+        {
+            throw FilterTooLarge();
+        }
+
+        foreach (var clause in clauses)
+        {
+            payloadBytes += clauseHeader;
 
             if (clause.Kind == StreamFilterClauseKind.AnyOf)
             {
-                remainingOperands -= clause.Values.Count;
-
-                if (remainingOperands < 0)
+                if (clause.Values.Count * (long)sizeof(uint) > payloadLimit - payloadBytes)
                 {
-                    throw ProtocolException.BeforeSend("The Stream READ filter exceeds the frame limit.");
+                    throw FilterTooLarge();
                 }
 
-
-                var values = new string[clause.Values.Count];
-
-                for (var j = 0; j < values.Length; j++)
+                foreach (var value in clause.Values)
                 {
-                    var value = clause.Values[j];
-                    ArgumentNullException.ThrowIfNull(value);
-                    values[j] = value;
-                    bytes += 32L + 2L * value.Length;
+                    payloadBytes += sizeof(uint) + (long)Encoding.UTF8.GetByteCount(value);
+                    retainedBytes += 32L + 2L * value.Length;
+
+                    if (payloadBytes > payloadLimit)
+                    {
+                        throw FilterTooLarge();
+                    }
                 }
-
-
-                snapshot[i] = new StreamFilterClause { Kind = clause.Kind, Values = values };
             }
             else
             {
                 var value = clause.Value ?? string.Empty;
-                bytes += 24L + 2L * value.Length;
-                snapshot[i] = new StreamFilterClause { Kind = clause.Kind, Value = value };
+                payloadBytes += Encoding.UTF8.GetByteCount(value);
+                retainedBytes += 24L + 2L * value.Length;
+            }
+
+            if (payloadBytes > payloadLimit)
+            {
+                throw FilterTooLarge();
             }
         }
 
-
-        var writer = new BinaryBufferWriter(payloadLimit);
-
-        try
-        {
-            writer.WriteU32(0);
-            StreamWireHelpers.WriteFilterSet(ref writer, snapshot);
-            var encoded = writer.Build();
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(encoded, (uint)(encoded.Length - sizeof(uint)));
-            return new StreamReadFilterEncoding(encoded, snapshot, bytes + encoded.Length);
-        }
-        finally
-        {
-            writer.Dispose();
-        }
+        return retainedBytes + payloadBytes;
     }
+
+    static ProtocolException FilterTooLarge() => ProtocolException.BeforeSend("The Stream READ filter exceeds the frame limit.");
 
     internal bool Matches(StreamFilterSet source)
     {

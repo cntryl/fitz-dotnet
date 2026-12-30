@@ -7,10 +7,11 @@ using Microsoft.Extensions.DependencyInjection;
 var services = new ServiceCollection();
 var config = new ClientConfig(new Uri("ws://localhost:4190/ws")) { ServiceName = "package-consumer" };
 services.AddFitzClient(config);
-await using var client = new FitzClient(config);
+var client = new FitzClient(config);
+await using var clientLifetime = client.ConfigureAwait(false);
 var call = client.Rpc.CallStreamingAsync("rpc://example/app/work", ReadOnlyMemory<byte>.Empty);
-await call.GetAsyncEnumerator().DisposeAsync();
-if (await call.Cancellation != RpcCancellationOutcome.RequestNotSent)
+await call.GetAsyncEnumerator().DisposeAsync().ConfigureAwait(false);
+if (await call.Cancellation.ConfigureAwait(false) != RpcCancellationOutcome.RequestNotSent)
     throw new InvalidOperationException("Disposing an unstarted RPC must report RequestNotSent.");
 
 Console.WriteLine(typeof(FitzClient).FullName);
@@ -30,11 +31,12 @@ foreach (var assembly in new[] { typeof(FitzClient).Assembly, typeof(IKvClient).
 }
 
 var inMemoryKv = new InMemoryKvClient(new InMemoryKvClientOptions { ScanPageSize = 1 });
-await using (var transaction = await inMemoryKv.BeginAsync(
-    "kv://consumer/package/smoke"))
+var transaction = await inMemoryKv.BeginAsync("kv://consumer/package/smoke").ConfigureAwait(false);
+
+await using (transaction.ConfigureAwait(false))
 {
-    await transaction.PutAsync("key"u8.ToArray(), "value"u8.ToArray());
-    await transaction.CommitAsync(KvDurability.Sync);
+    await transaction.PutAsync("key"u8.ToArray(), "value"u8.ToArray()).ConfigureAwait(false);
+    await transaction.CommitAsync(KvDurability.Sync).ConfigureAwait(false);
 }
 
 if (!inMemoryKv.Snapshot("kv://consumer/package/smoke").Single().Value.Span.SequenceEqual("value"u8))

@@ -24,12 +24,4 @@ readonly record struct StreamReadFilterHandle(ulong High, ulong Low)
         writer.WriteU64(High);
         writer.WriteU64(Low);
     }
-
-    internal byte[] Encode()
-    {
-        var result = new byte[16];
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(result, High);
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(result.AsSpan(8), Low);
-        return result;
-    }
 }

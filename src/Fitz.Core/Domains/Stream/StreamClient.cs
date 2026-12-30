@@ -28,12 +28,6 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     readonly HandleContext _handleContext;
     readonly SubscriptionTable<StreamCommitEvent> _subscriptions;
     readonly IDisposable? _connectionBinding;
-    readonly object _sequenceGate = new();
-    readonly Dictionary<string, StreamNotificationSequenceState> _sequenceByPattern = [with(StringComparer.Ordinal)];
-    readonly Dictionary<ulong, StreamNotificationSequenceState> _sequenceById = [];
-    readonly HashSet<string> _registeringPatterns = [with(StringComparer.Ordinal)];
-    readonly Dictionary<ulong, Queue<StreamCommitEvent>> _pendingSequenceNotifications = [];
-    long _pendingSequenceNotificationCount;
     bool _disposed;
 
     internal StreamClient(FitzConnection connection)
@@ -55,7 +49,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
 
         _observability = connection.Observability;
-        _handleContext = new HandleContext(_time, _observability);
+        _handleContext = new HandleContext(_time, _observability, Connection: connection);
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -95,11 +89,12 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             registerNotificationHandler,
             dispatchAsyncHandler,
             subscriptionBufferCapacity,
-            SubscribeWireAsync,
+            subscribe: null,
             UnsubscribeWireAsync,
             DecodeNotification,
             _time,
-            maxConcurrentChanges: MaxConcurrentSubscriptionChanges);
+            maxConcurrentChanges: MaxConcurrentSubscriptionChanges,
+            subscribeSequenced: SubscribeWireAsync);
     }
 
     /// <inheritdoc />
@@ -117,7 +112,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         if (mode is not StreamCommitMode.Buffered and not StreamCommitMode.Sync)
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown persistence policy");
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(selector);
         writer.WriteU8((byte)mode);
 
@@ -142,7 +137,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         ThrowIfDisposed();
         ValidateExactStreamRoute(route);
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
 
         if (ingestMetadata.HasValue && ingestMetadata.Value.Length > 0)
@@ -418,9 +413,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         }
 
 
-        var frameLimit = _connection?.EffectiveFrameLimit ?? FrameCodec.MaxTransportFrameSize;
-        var filterBytes = StreamWireHelpers.EncodeStreamFilterSet(options.Filter, frameLimit - FrameCodec.MaxHeaderSize);
-        using var writer = EncodePageRequest(request, filterBytes, reference: null, frameLimit);
+        using var writer = EncodePageRequest(_connection, request);
         var response = await RequestPageAsync(writer.WrittenMemory, session, ct).ConfigureAwait(false);
         return (DecodePage(response.Payload, route), response.Closed);
     }
@@ -428,7 +421,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     static StreamReadPage DecodePage(ReadOnlyMemory<byte> response, string route) =>
         StreamWireHelpers.ReadReadPage(StreamWireHelpers.ReadOptionalPayload(response, "READ"), "READ", route);
 
-    static ValueTask<(StreamReadPage Page, CancellationToken Session)> ReadFilteredPageAsync(
+    static async ValueTask<(StreamReadPage Page, CancellationToken Session)> ReadFilteredPageAsync(
         FitzConnection connection,
         StreamReadFilterCache cache,
         PageRequest request,
@@ -438,84 +431,101 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     )
     {
         StreamReadFilterEncoding? encoding = null;
-        byte[]? legacyEncoding = null;
+        BufferBudget.Credit encodingCredit = default;
+        BinaryBufferWriter inlineRequest = default;
+        var hasInlineRequest = false;
         CancellationToken? inlineOn = null;
         var repaired = false;
-        return connection.ExecuteWithRetryAsync<(StreamReadPage, CancellationToken)>(RetryOperations.StreamRead, async token =>
+
+        try
         {
-            session?.ThrowIfCancellationRequested();
-            var bound = session ?? await connection.WaitUntilReadyAsync(connection.Timeout, token).ConfigureAwait(false);
-
-            if (!connection.IsRequestSessionCurrent(bound))
+            return await connection.ExecuteWithRetryAsync<(StreamReadPage, CancellationToken)>(RetryOperations.StreamRead, async token =>
             {
-                throw ConnectionException.BeforeSend("The Stream READ session ended.");
-            }
+                session?.ThrowIfCancellationRequested();
+                var bound = session ?? await connection.WaitUntilReadyAsync(connection.Timeout, token).ConfigureAwait(false);
 
-
-            var frameLimit = connection.EffectiveFrameLimit;
-            var supportsReferences = connection.Capabilities.SupportsCapability(ServerCapabilities.StreamReadFilterReference);
-
-            if (encoding is null && legacyEncoding is null)
-            {
-                if (supportsReferences)
+                if (!connection.IsRequestSessionCurrent(bound))
                 {
-                    encoding = cache.FindEncoding(filter, bound)
-                        ?? StreamReadFilterEncoding.Create(filter, frameLimit - FrameCodec.MaxHeaderSize);
+                    throw ConnectionException.BeforeSend("The Stream READ session ended.");
                 }
-                else
+
+                var payloadLimit = connection.EffectiveFrameLimit - FrameCodec.MaxHeaderSize;
+                var supportsReferences = connection.Capabilities.SupportsCapability(ServerCapabilities.StreamReadFilterReference);
+
+                if (encoding is null && !hasInlineRequest)
                 {
-                    // An older broker needs only the inline bytes, not the cache's comparison data.
-                    legacyEncoding = StreamWireHelpers.EncodeStreamFilterSet(filter, frameLimit - FrameCodec.MaxHeaderSize);
-                }
-            }
-
-
-            if (encoding is not null && inlineOn != bound && supportsReferences &&
-                encoding.Registration.Length <= frameLimit - FrameCodec.MaxHeaderSize)
-            {
-                while (true)
-                {
-                    var borrow = await cache.BorrowAsync(encoding, filter, bound, token).ConfigureAwait(false);
-
-                    if (borrow is null)
+                    if (supportsReferences)
                     {
-                        break;
-                    }
+                        encoding = cache.FindEncoding(filter, bound);
 
-
-                    try
-                    {
-                        return await ReadWithFilterAsync(connection, request, borrow, frameLimit, bound, token, ct).ConfigureAwait(false);
-                    }
-                    catch (StreamException error) when (error is
-                    { DomainCode: FitzErrorCodes.StreamFilterReferenceInvalid, ErrorClass: 9, ErrorEffect: 0 })
-                    {
-                        borrow.Invalidate();
-
-                        if (repaired)
+                        if (encoding is null)
                         {
-                            throw;
+                            (encoding, encodingCredit) = StreamReadFilterEncoding.TryCreate(filter, connection, payloadLimit);
+                        }
+                    }
+
+                    if (encoding is null)
+                    {
+                        inlineRequest = EncodePageRequest(connection, request);
+                        hasInlineRequest = true;
+                    }
+                }
+
+                if (encoding is not null && inlineOn != bound && supportsReferences && encoding.Registration.Length <= payloadLimit)
+                {
+                    while (true)
+                    {
+                        var borrow = await cache.BorrowAsync(encoding, filter, bound, token).ConfigureAwait(false);
+
+                        if (borrow is null)
+                        {
+                            break;
                         }
 
+                        try
+                        {
+                            return await ReadWithFilterAsync(connection, request, borrow, bound, token, ct).ConfigureAwait(false);
+                        }
+                        catch (StreamException error) when (error is
+                        { DomainCode: FitzErrorCodes.StreamFilterReferenceInvalid, ErrorClass: 9, ErrorEffect: 0 })
+                        {
+                            borrow.Invalidate();
 
-                        repaired = true;
-                        token.ThrowIfCancellationRequested();
+                            if (repaired)
+                            {
+                                throw;
+                            }
+
+                            repaired = true;
+                            token.ThrowIfCancellationRequested();
+                        }
                     }
                 }
-            }
 
-            inlineOn = bound;
-            using var writer = EncodePageRequest(request, encoding is null ? legacyEncoding : encoding.Filter, reference: null, frameLimit);
-            var response = await connection.RequestOnSessionAsync(MessageTypes.StreamRead, writer.WrittenMemory, bound, token, callerToken: ct).ConfigureAwait(false);
-            return (DecodePage(response, request.Route), bound);
-        }, requireDeadline: true, ct);
+                inlineOn = bound;
+
+                if (!hasInlineRequest)
+                {
+                    inlineRequest = EncodePageRequest(connection, request, encoding!.Filter);
+                    hasInlineRequest = true;
+                }
+
+                var response = await connection.RequestOnSessionAsync(MessageTypes.StreamRead, inlineRequest.WrittenMemory,
+                    bound, token, callerToken: ct).ConfigureAwait(false);
+                return (DecodePage(response, request.Route), bound);
+            }, requireDeadline: true, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            inlineRequest.Dispose();
+            encodingCredit.Dispose();
+        }
     }
 
     static async ValueTask<(StreamReadPage Page, CancellationToken Session)> ReadWithFilterAsync(
         FitzConnection connection,
         PageRequest request,
         StreamReadFilterCache.Borrow borrow,
-        int frameLimit,
         CancellationToken session,
         CancellationToken ct,
         CancellationToken callerToken
@@ -525,7 +535,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
         try
         {
-            using var writer = EncodePageRequest(request, [], borrow.Handle, frameLimit);
+            using var writer = EncodePageRequest(connection, request, reference: borrow.Handle);
             var settlement = new RequestSettlement(_ => borrow.Dispose());
             handedOff = true;
             var response = await connection.RequestOnSessionTrackedAsync(MessageTypes.StreamReadWithFilter,
@@ -543,13 +553,13 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
     }
 
     static BinaryBufferWriter EncodePageRequest(
+        FitzConnection? connection,
         PageRequest request,
-        ReadOnlySpan<byte> filter,
-        StreamReadFilterHandle? reference,
-        int frameLimit
+        ReadOnlySpan<byte> filter = default,
+        StreamReadFilterHandle? reference = null
     )
     {
-        var writer = new BinaryBufferWriter(frameLimit - FrameCodec.MaxHeaderSize);
+        var writer = connection?.CreateWriter() ?? new BinaryBufferWriter(FrameCodec.MaxTransportFrameSize - FrameCodec.MaxHeaderSize);
 
         try
         {
@@ -562,14 +572,22 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             {
                 handle.Write(ref writer);
             }
+            else if (!filter.IsEmpty)
+            {
+                writer.WriteU8(1);
+                writer.WriteLengthPrefixed(filter);
+            }
+            else if (request.Options.Filter is { Clauses.Count: > 0 } inline)
+            {
+                writer.WriteU8(1);
+                var prefix = writer.WrittenCount;
+                writer.WriteU32(0);
+                StreamWireHelpers.WriteFilterSet(ref writer, inline.Clauses);
+                writer.FinishLengthPrefixed(prefix);
+            }
             else
             {
-                writer.WriteU8(filter.IsEmpty ? (byte)0 : (byte)1);
-
-                if (!filter.IsEmpty)
-                {
-                    writer.WriteLengthPrefixed(filter);
-                }
+                writer.WriteU8(0);
             }
 
 
@@ -632,7 +650,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         ThrowIfDisposed();
         ValidateExactStreamRoute(route);
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
 
         var response = await RequestWithRetryAsync(
@@ -668,7 +686,7 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         var patternScope = MetadataPatternScope(route);
         var isPattern = route.Contains('*', StringComparison.Ordinal);
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         var response = await RequestWithRetryAsync(
             RetryOperations.StreamMetadata,
@@ -795,104 +813,21 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
         return StreamMetadataScope.Unknown;
     }
 
-    Task<ulong> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
+    Task<SubscriptionAck> SubscribeWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
         Operations.StreamSubscribe.IsEnabled
             ? FitzOperation.RunAsync(Operations.StreamSubscribe, _observability, pattern, (this, pattern, session, ct),
                 static s => s.Item1.SubscribeWireCoreAsync(s.pattern, s.session, s.ct))
             : SubscribeWireCoreAsync(pattern, session, ct);
 
-    async Task<ulong> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
+    async Task<SubscriptionAck> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
 
         var trackSequence = _connection?.Capabilities.SupportsCapability(4) == true;
-
-        if (trackSequence)
-        {
-            BeginSequenceRegistration(pattern);
-        }
-
-        try
-        {
-            var response = await session.RequestAsync(_request, MessageTypes.StreamSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
-            var ack = StreamWireHelpers.ReadSubscriptionAck(response, trackSequence);
-
-            if (trackSequence)
-            {
-                CompleteSequenceRegistration(pattern, ack);
-            }
-
-            return ack.SubscriptionId;
-        }
-        finally
-        {
-            if (trackSequence)
-            {
-                EndSequenceRegistration(pattern);
-            }
-        }
-    }
-
-    void BeginSequenceRegistration(string pattern)
-    {
-        lock (_sequenceGate)
-        {
-            if (_sequenceByPattern.TryGetValue(pattern, out var state))
-            {
-                RemoveSequenceIdUnsafe(state);
-            }
-
-            _registeringPatterns.Add(pattern);
-        }
-    }
-
-    // A restarted broker numbers subscriptions from the beginning, so a pattern restored earlier
-    // can already own the id this one had on the previous session.
-    void RemoveSequenceIdUnsafe(StreamNotificationSequenceState state)
-    {
-        if (state.SubscriptionId is { } id && _sequenceById.TryGetValue(id, out var owner) && ReferenceEquals(owner, state))
-        {
-            _sequenceById.Remove(id);
-        }
-    }
-
-    void CompleteSequenceRegistration(string pattern, StreamSubscriptionAck ack)
-    {
-        lock (_sequenceGate)
-        {
-            var restored = _sequenceByPattern.TryGetValue(pattern, out var state);
-            state ??= new StreamNotificationSequenceState();
-            state.Register(ack.NextSequence, enabled: true, restored);
-            state.SubscriptionId = ack.SubscriptionId;
-            _sequenceByPattern[pattern] = state;
-            _sequenceById[ack.SubscriptionId] = state;
-
-            if (_pendingSequenceNotifications.Remove(ack.SubscriptionId, out var notifications))
-            {
-                _pendingSequenceNotificationCount -= notifications.Count;
-
-                foreach (var notification in notifications)
-                {
-                    notification.NotificationGap = state.Observe(notification.Sequence);
-                }
-            }
-        }
-    }
-
-    void EndSequenceRegistration(string pattern)
-    {
-        lock (_sequenceGate)
-        {
-            _registeringPatterns.Remove(pattern);
-
-            if (_registeringPatterns.Count == 0)
-            {
-                _pendingSequenceNotifications.Clear();
-                _pendingSequenceNotificationCount = 0;
-            }
-
-        }
+        var response = await session.RequestAsync(_request, MessageTypes.StreamSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
+        var ack = StreamWireHelpers.ReadSubscriptionAck(response, trackSequence);
+        return new SubscriptionAck(ack.SubscriptionId, trackSequence, ack.NextSequence);
     }
 
     Task UnsubscribeWireAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct) =>
@@ -903,20 +838,12 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
 
     async Task UnsubscribeWireCoreAsync(string pattern, ulong subscriptionId, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
 
         var response = await session.RequestAsync(_request, MessageTypes.StreamUnsubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
         StreamWireHelpers.EnsureSuccessStatusOnly(response, "UNSUBSCRIBE");
 
-        lock (_sequenceGate)
-        {
-            if (_sequenceByPattern.TryGetValue(pattern, out var state) && state.SubscriptionId == subscriptionId)
-            {
-                _sequenceByPattern.Remove(pattern);
-                RemoveSequenceIdUnsafe(state);
-            }
-        }
     }
 
     DecodedNotification<StreamCommitEvent>? DecodeNotification(ReadOnlyMemory<byte> payload)
@@ -946,109 +873,10 @@ sealed class StreamClient : IStreamClient, IAsyncDisposable
             Sequence = sequenceNegotiated ? metadata.Sequence : null,
         };
 
-        if (sequenceNegotiated)
-        {
-            lock (_sequenceGate)
-            {
-                if (_sequenceById.TryGetValue(subscriptionId, out var state))
-                {
-                    notification.NotificationGap = state.Observe(metadata.Sequence);
-                }
-                else if (IsRegisteringRoute(route))
-                {
-                    BufferPendingSequenceNotification(subscriptionId, notification);
-                }
-            }
-        }
-
         return new DecodedNotification<StreamCommitEvent>(subscriptionId, route, notification);
     }
 
-    bool IsRegisteringRoute(string route)
-    {
-        foreach (var pattern in _registeringPatterns)
-        {
-            if (RouteValidation.MatchesPattern(route, pattern))
-            {
-                return true;
-            }
 
-        }
-
-        return false;
-    }
-
-    void BufferPendingSequenceNotification(ulong subscriptionId, StreamCommitEvent notification)
-    {
-        var limit = (long)_subscriptions.BufferCapacity * MaxConcurrentSubscriptionChanges;
-
-        if (_pendingSequenceNotificationCount >= limit)
-        {
-            // The subscription activation buffer has the same bound and will fail the
-            // activation rather than deliver an event whose sequence could not be tracked.
-            return;
-        }
-
-        if (!_pendingSequenceNotifications.TryGetValue(subscriptionId, out var notifications))
-        {
-            notifications = new Queue<StreamCommitEvent>();
-            _pendingSequenceNotifications.Add(subscriptionId, notifications);
-        }
-
-        notifications.Enqueue(notification);
-        _pendingSequenceNotificationCount++;
-    }
-
-    sealed class StreamNotificationSequenceState
-    {
-        ulong? _expected;
-        ulong? _previousExpected;
-        bool _enabled;
-        bool _reconnected;
-
-        internal ulong? SubscriptionId { get; set; }
-
-        internal void Register(ulong? nextSequence, bool enabled, bool restored)
-        {
-            _previousExpected = _expected;
-            _enabled = enabled;
-            _expected = enabled ? nextSequence : null;
-            _reconnected = enabled && restored;
-        }
-
-        internal StreamNotificationGap? Observe(ulong? received)
-        {
-            if (!_enabled)
-                return null;
-
-            if (received is not { } sequence)
-            {
-                var reason = _reconnected
-                    ? StreamNotificationGapReason.Reconnected
-                    : StreamNotificationGapReason.MissingSequence;
-                var expected = _reconnected ? _previousExpected : _expected;
-                _reconnected = false;
-                return new StreamNotificationGap(reason, expected, null);
-            }
-
-            if (_reconnected)
-            {
-                _reconnected = false;
-                SetNext(sequence);
-                return new StreamNotificationGap(StreamNotificationGapReason.Reconnected, _previousExpected, sequence);
-            }
-
-            StreamNotificationGap? gap = null;
-
-            if (_expected is { } expectedSequence && expectedSequence != sequence)
-                gap = new StreamNotificationGap(StreamNotificationGapReason.SequenceDiscontinuity, expectedSequence, sequence);
-
-            SetNext(sequence);
-            return gap;
-        }
-
-        void SetNext(ulong sequence) => _expected = sequence == ulong.MaxValue ? null : sequence + 1;
-    }
 
     static void ValidateExactStreamRoute(string route)
     {

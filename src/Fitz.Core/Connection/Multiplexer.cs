@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Threading.Channels;
 using Cntryl.Fitz.Observability;
+using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Connection;
@@ -48,6 +49,7 @@ sealed class Multiplexer : IDisposable
     readonly Action<Exception> _onSessionReset;
     readonly Action<Exception, ITransport> _onAbandonedSendFailed;
     readonly Channel<NotificationDispatch> _notificationQueue;
+    readonly BufferBudget? _receiveBudget;
     readonly Task _notificationPump;
     readonly TimeProvider _time;
     readonly RequestMetrics? _metrics;
@@ -70,17 +72,20 @@ sealed class Multiplexer : IDisposable
     /// Receives the transport failure of a send whose request has already ended, so no caller is
     /// left to report it. Must not throw.
     /// </param>
+    /// <param name="receiveBudget">The connection-wide receive buffer allowance.</param>
     public Multiplexer(
         Action<Exception, NotificationSession>? onDispatchError = null,
         Action<Exception>? onSessionReset = null,
         int maxCorrelationTombstones = DefaultMaxCorrelationTombstones,
         TimeProvider? timeProvider = null,
         RequestMetrics? metrics = null,
-        Action<Exception, ITransport>? onAbandonedSendFailed = null
+        Action<Exception, ITransport>? onAbandonedSendFailed = null,
+        BufferBudget? receiveBudget = null
     )
     {
         _time = timeProvider ?? TimeProvider.System;
         _metrics = metrics;
+        _receiveBudget = receiveBudget;
         ArgumentOutOfRangeException.ThrowIfNegative(maxCorrelationTombstones);
         _maxCorrelationTombstones = maxCorrelationTombstones;
         _onDispatchError = onDispatchError ?? (static (_, _) => { });
@@ -246,6 +251,7 @@ sealed class Multiplexer : IDisposable
         PendingRequest? pending;
         RequestGate.Releaser slot;
         RequestSettlement? settlement;
+        NotificationSession owningSession;
         lock (_gate)
         {
             if (ct.IsCancellationRequested)
@@ -262,6 +268,8 @@ sealed class Multiplexer : IDisposable
             {
                 return;
             }
+
+            owningSession = session;
 
             if (!_correlated.TryGetValue(correlationId, out pending))
             {
@@ -298,9 +306,32 @@ sealed class Multiplexer : IDisposable
         settlement?.End(payload);
 
         if (pending is null)
+        {
             _metrics?.AdmissionChanged();
+        }
         else
-            pending.CompleteResponse(payload.IsEmpty ? [] : payload.ToArray());
+        {
+            BufferBudget.Credit credit = default;
+
+            if (_receiveBudget is not null && !_receiveBudget.TryTake(BufferBudget.FrameCharge(payload.Length), true, out credit))
+            {
+                var error = new ConnectionException("The Fitz receive budget could not retain a correlated reply.");
+                pending.FailConnection(error);
+                _onDispatchError(error, owningSession);
+                return;
+            }
+
+
+            try
+            {
+                if (pending.CompleteResponse(new BufferedReply(payload.IsEmpty ? [] : payload.ToArray(), credit)))
+                    credit = default;
+            }
+            finally
+            {
+                credit.Dispose();
+            }
+        }
     }
 
     /// <summary>
@@ -430,22 +461,42 @@ sealed class Multiplexer : IDisposable
 
         // The receive loop owns the frame until this method returns. Copy it without
         // making request admission and correlated responses wait for the payload.
-        var owned = payload.IsEmpty ? [] : payload.ToArray();
-        lock (_gate)
+        BufferBudget.Credit credit = default;
+        var control = messageType is MessageTypes.RpcLifecycle or MessageTypes.RpcCancel;
+        var bytes = BufferBudget.FrameCharge(payload.Length) + 2L * (traceContext.TraceState?.Length ?? 0);
+        var admitted = _receiveBudget is null || _receiveBudget.TryTake(bytes, control, out credit);
+
+        try
         {
-            if (!session.IsCurrent)
-                return "session_ended";
+            var owned = admitted ? payload.IsEmpty ? [] : payload.ToArray() : null;
+            lock (_gate)
+            {
+                if (!session.IsCurrent)
+                    return "session_ended";
 
-            // A failed restore must not publish a frame that was being copied when it ended.
-            if (restore is not null && restore != _notificationRestore && !restore.Completion.Task.Result)
-                return "restore_failed";
+                if (restore is not null && restore != _notificationRestore && !restore.Completion.Task.Result)
+                    return "restore_failed";
 
-            if (TryEnqueueUnsafe(messageType, handlers, owned, traceContext, session, out var dropReason))
-                return dropReason;
+                if (owned is not null && TryEnqueueUnsafe(messageType, handlers, owned, traceContext, session, credit, out var dropReason))
+                {
+                    if (dropReason is null)
+                        credit = default;
+
+                    return dropReason;
+                }
+
+                if (!admitted && _notificationRestore is { } restoring)
+                    return restoring.Overflow();
+            }
+        }
+        finally
+        {
+            credit.Dispose();
         }
 
+
         _onDispatchError(new SubscriptionBackpressureException(
-            "The multiplexer notification dispatch queue is full."), session);
+            "The multiplexer notification dispatch queue or byte budget is full."), session);
         return "dispatch_overflow";
     }
 
@@ -456,6 +507,7 @@ sealed class Multiplexer : IDisposable
         byte[] payload,
         ActivityContext traceContext,
         NotificationSession session,
+        BufferBudget.Credit credit,
         out string? dropReason
     )
     {
@@ -466,7 +518,7 @@ sealed class Multiplexer : IDisposable
         // pump waits for the attempt's outcome, so a failed restore publishes no prefix.
         if (restore is null || !restore.IsFull)
         {
-            var dispatch = new NotificationDispatch(messageType, handlers, payload, session, restore, traceContext);
+            var dispatch = new NotificationDispatch(messageType, handlers, payload, session, restore, traceContext, credit);
 
             if (_notificationQueue.Writer.TryWrite(dispatch))
             {
@@ -511,7 +563,7 @@ sealed class Multiplexer : IDisposable
         ArgumentNullException.ThrowIfNull(send);
         var deadline = new RequestDeadline(timeout, TimeSpan.Zero, TimeSpan.Zero, ct);
         return RequestCoreAsync(
-            new PendingRequest(this, messageType, correlationId, deadline, null, default, null, null, ct), frameData, send, deadline, expectedSession, ct);
+            new PendingRequest(this, messageType, correlationId, deadline, null, default, null, null, ct), frameData, send, deadline, expectedSession, default, ct);
     }
 
     /// <summary>Sends a correlated request frame on a transport and awaits its response.</summary>
@@ -530,6 +582,7 @@ sealed class Multiplexer : IDisposable
     /// <param name="onWriteStarted">Runs when the frame starts to write, on any thread. Must not throw.</param>
     /// <param name="settlement">An optional observer of final wire settlement.</param>
     /// <param name="session">The session that owns <paramref name="transport"/>.</param>
+    /// <param name="frameCredit">The allowance held until the transport settles the frame.</param>
     /// <param name="ct">Cancellation token for the request.</param>
     /// <returns>The response payload.</returns>
     internal Task<byte[]> RequestAsync(
@@ -541,11 +594,12 @@ sealed class Multiplexer : IDisposable
         ulong correlationId,
         Action? onWriteStarted,
         RequestSettlement? settlement,
+        BufferBudget.Credit frameCredit,
         CancellationToken session,
         CancellationToken ct
     ) =>
         RequestCoreAsync(
-            new PendingRequest(this, messageType, correlationId, deadline, transport, slot, onWriteStarted, settlement, ct), frameData, null, deadline, session, ct);
+            new PendingRequest(this, messageType, correlationId, deadline, transport, slot, onWriteStarted, settlement, ct), frameData, null, deadline, session, frameCredit, ct);
 
     async Task<byte[]> RequestCoreAsync(
         PendingRequest request,
@@ -553,9 +607,12 @@ sealed class Multiplexer : IDisposable
         Func<ReadOnlyMemory<byte>, CancellationToken, Task>? send,
         RequestDeadline deadline,
         CancellationToken? expectedSession,
+        BufferBudget.Credit frameCredit,
         CancellationToken ct
     )
     {
+        var response = request.Response;
+
         try
         {
             Register(request, expectedSession);
@@ -563,8 +620,10 @@ sealed class Multiplexer : IDisposable
         catch
         {
             request.Slot.Dispose();
+            frameCredit.Dispose();
             throw;
         }
+
 
         using var timer = StartTimer(deadline, ct);
         request.Timer = timer;
@@ -575,8 +634,10 @@ sealed class Multiplexer : IDisposable
 
         // The request ends without waiting for its send, because a caller that gives up must not
         // wait for a stalled write that others still need to finish.
-        _ = SendAsync(request, frameData, send, expectedSession ?? CancellationToken.None, timer?.Token ?? ct);
-        return await request.Response.ConfigureAwait(false);
+        _ = SendAsync(request, frameData, send, frameCredit, expectedSession ?? CancellationToken.None, timer?.Token ?? ct);
+        var reply = await response.ConfigureAwait(false);
+        reply.Credit.Dispose();
+        return reply.Payload;
     }
 
     CancellationTokenSource? StartTimer(RequestDeadline deadline, CancellationToken ct)
@@ -614,10 +675,13 @@ sealed class Multiplexer : IDisposable
         PendingRequest request,
         byte[] frameData,
         Func<ReadOnlyMemory<byte>, CancellationToken, Task>? send,
+        BufferBudget.Credit frameCredit,
         CancellationToken session,
         CancellationToken admission
     )
     {
+        using var credit = frameCredit;
+
         try
         {
             admission.ThrowIfCancellationRequested();
@@ -654,11 +718,14 @@ sealed class Multiplexer : IDisposable
     {
         await foreach (var notification in _notificationQueue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
+            using var credit = notification.Credit;
+
             if (notification.Restore is { } restore && !await restore.Completion.Task.ConfigureAwait(false))
             {
                 _metrics?.NotificationDropped(notification.MessageType, "restore_failed");
                 continue;
             }
+
 
             foreach (var handler in notification.Handlers)
             {
@@ -752,6 +819,8 @@ sealed class Multiplexer : IDisposable
 
         while (_notificationQueue.Reader.TryRead(out var frame))
         {
+            frame.Credit.Dispose();
+
             if (_metrics is not null)
             {
                 dropped ??= [];
@@ -861,7 +930,7 @@ sealed class Multiplexer : IDisposable
         readonly CancellationToken _cancellationToken;
         readonly CancellationToken _caller;
         readonly TimeSpan _timeout;
-        readonly TaskCompletionSource<byte[]> _promise = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<BufferedReply>? _promise = new(TaskCreationOptions.RunContinuationsAsynchronously);
         CompletionKind _completionKind;
         SendPhase _sendPhase;
         bool _acknowledged;
@@ -905,7 +974,9 @@ sealed class Multiplexer : IDisposable
         /// <summary>Given back by whoever removes the request, or its remembered identifier, from the session.</summary>
         internal RequestGate.Releaser Slot { get; }
 
-        internal Task<byte[]> Response => _promise.Task;
+        internal Task<BufferedReply> Response => _promise!.Task;
+
+        TaskCompletionSource<BufferedReply> TakePromise() => Interlocked.Exchange(ref _promise, null)!;
 
         /// <summary>Whether neither the caller nor the send needs the request any more.</summary>
         internal bool HasEnded
@@ -986,7 +1057,7 @@ sealed class Multiplexer : IDisposable
             if (TryComplete(CompletionKind.Canceled))
             {
                 _owner.ForgetRequest(this);
-                _promise.TrySetCanceled(_cancellationToken);
+                TakePromise().TrySetCanceled(_cancellationToken);
             }
 
             Timer?.Cancel();
@@ -1025,16 +1096,11 @@ sealed class Multiplexer : IDisposable
 
             _owner.ForgetRequest(this);
             var message = $"Request timeout for message type {_messageType} after {_timeout.TotalMilliseconds}ms";
-            _promise.TrySetException(sent ? new RequestTimeoutException(message) : RequestTimeoutException.BeforeSend(message));
+            TakePromise().TrySetException(sent ? new RequestTimeoutException(message) : RequestTimeoutException.BeforeSend(message));
         }
 
-        internal void CompleteResponse(byte[] payload)
-        {
-            if (TryComplete(CompletionKind.Response))
-            {
-                _promise.TrySetResult(payload);
-            }
-        }
+        internal bool CompleteResponse(BufferedReply reply) =>
+            TryComplete(CompletionKind.Response) && TakePromise().TrySetResult(reply);
 
         internal void FailSend(Exception error)
         {
@@ -1055,7 +1121,7 @@ sealed class Multiplexer : IDisposable
             _owner.ForgetRequest(this);
 
             if (callerWaits)
-                _promise.TrySetException(error);
+                TakePromise().TrySetException(error);
             else if (_transport is not null && !withdrawn)
                 _owner._onAbandonedSendFailed(error, _transport);
         }
@@ -1064,7 +1130,7 @@ sealed class Multiplexer : IDisposable
         {
             if (TryComplete(CompletionKind.ConnectionFailed))
             {
-                _promise.TrySetException(failure);
+                TakePromise().TrySetException(failure);
             }
         }
 
@@ -1097,7 +1163,9 @@ sealed class Multiplexer : IDisposable
     /// subscribers does not consume capacity proportional to the subscriber count.
     /// </summary>
     readonly record struct NotificationDispatch(
-        ushort MessageType, Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore, ActivityContext TraceContext);
+        ushort MessageType, Action<ReadOnlyMemory<byte>, NotificationSession>[] Handlers, byte[] Payload, NotificationSession Session, NotificationRestore? Restore, ActivityContext TraceContext, BufferBudget.Credit Credit);
+
+    readonly record struct BufferedReply(byte[] Payload, BufferBudget.Credit Credit);
 
     /// <summary>A slot that only an answer from the broker, or the end of the session, gives back.</summary>
     /// <param name="Slot">The slot.</param>

@@ -52,6 +52,40 @@ public sealed class StreamSequenceRestoreTests
         Assert.Equal(new StreamNotificationGap(StreamNotificationGapReason.Reconnected, 1, 5), received.NotificationGap);
     }
 
+    [Fact]
+    public async Task ShouldStartFreshSequenceGivenLocalDisposalAfterDisconnectWhenSubscribingAgain()
+    {
+        // Arrange
+        await using var before = Broker();
+        await using var after = Broker();
+        QueueAck(before, 1);
+        QueueAck(after, 1);
+        after.QueueResponse(MessageTypes.StreamUnsubscribe, new byte[] { 0 });
+        var attempts = 0;
+        await using var connection = new FitzConnection(
+            new ClientConfig(before.Url) { Reconnect = new ReconnectOptions(false) },
+            () => ++attempts == 1 ? before : after);
+        await using var stream = new StreamClient(connection);
+        await connection.ConnectAsync();
+        await using var first = await stream.SubscribeAsync(FirstPattern);
+        var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = connection.OnDisconnect(() => lost.TrySetResult());
+
+        // Act
+        before.QueueClosed();
+        await lost.Task.WaitAsync(Deadline);
+        await first.DisposeAsync();
+        await connection.ConnectAsync();
+        await using var fresh = await stream.SubscribeAsync(FirstPattern);
+        after.QueueIncomingFrame(Commit(1, FirstPattern, sequence: 1));
+        await using var commits = fresh.GetAsyncEnumerator();
+        var received = await commits.MoveNextAsync().AsTask().WaitAsync(Deadline);
+
+        // Assert
+        Assert.True(received);
+        Assert.Null(commits.Current.NotificationGap);
+    }
+
     static TestQueuedTransport Broker()
     {
         var transport = new TestQueuedTransport { AutoHello = false };
