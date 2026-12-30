@@ -7,7 +7,7 @@
 - Stream large schedule selector results with `EnumerateBySelectorAsync`. Bound collected schedule results, lease inventories, and in-memory KV test history.
 - When the receive buffer is full, discard the unread messages of the consumers that hold the most instead of failing healthy subscriptions.
 - Lease observers become ready again while leases keep changing after route tracking filled, and `Updates` reports what changed meanwhile. It ends with `SubscriptionBackpressureException` if the latest change cannot be buffered.
-- An RPC worker's final error waits for room in a full send queue instead of being dropped.
+- An RPC worker's final error waits for room in a full send queue. Broker cancellation ends the wait so cleanup can be acknowledged.
 
 ## 4.7.3
 

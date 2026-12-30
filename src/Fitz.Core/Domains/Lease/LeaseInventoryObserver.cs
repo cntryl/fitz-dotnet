@@ -370,6 +370,9 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
     // that does not fit the stream ends rather than hide the change.
     void Publish(string route, LeaseListItem? item)
     {
+        if (_updates.IsEnded)
+            return;
+
         var bytes = RouteBytes(route) + (item is null ? 0 : SnapshotItemBytes(item));
 
         if (!_updates.TryWriteDroppingOldest(new LeaseInventoryUpdate(route, item), bytes))

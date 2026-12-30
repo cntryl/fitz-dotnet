@@ -549,8 +549,7 @@ sealed class RpcClient : IRpcClient, IDisposable
             {
                 var bytes = BufferBudget.FrameCharge(responseBody.Length * (streamEnd ? 2 : 1));
 
-                if (!(streamEnd && responseBody.IsEmpty) && _connection is { } connection &&
-                    !connection.ReceiveBudget.TryTake(bytes, false, out credit))
+                if (!(streamEnd && responseBody.IsEmpty) && !call.Channel.TryReserve(bytes, out credit))
                 {
                     OverflowResponse(correlationId, call, streamEnd);
                     return;

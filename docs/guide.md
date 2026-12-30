@@ -89,6 +89,7 @@ messages are discarded and their readers get `SubscriptionBackpressureException`
 consumer does not starve the rest of the connection.
 
 The final error of an RPC worker call waits for room in a full send queue, for at most `Timeout`.
+Broker cancellation ends this wait so the worker can acknowledge cleanup.
 
 ## Routes
 
@@ -613,8 +614,9 @@ and `MaxSnapshotBytes`. If route tracking fills, the observer keeps the last com
 `View` with `IsReady` false while it reconciles. An oversized initial inventory throws
 `LeaseException` with code `INVENTORY_LIMIT_EXCEEDED`. An active observer retains its
 last complete view and retries. After route tracking filled, `Updates` reports every difference
-between the old and the new view. If the receive budget cannot hold even the latest change,
-`Updates` ends with `SubscriptionBackpressureException`, while `View` stays current.
+between the old and the new view. `Updates` drops older entries first when it runs short of room.
+If shared receive pressure takes the latest pending change, `Updates` ends with
+`SubscriptionBackpressureException` and `View` stays current.
 
 ### Stream — ordered, offset-addressed records
 

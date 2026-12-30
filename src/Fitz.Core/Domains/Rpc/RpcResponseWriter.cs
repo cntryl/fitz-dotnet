@@ -63,15 +63,22 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
 
     // Ends the response unless the handler already did. Sends the handler left running go first.
     // Without this frame the caller waits for its own timeout, so retry if send admission is full.
-    internal async ValueTask<bool> TryEndAsync(ReadOnlyMemory<byte> body)
+    internal async ValueTask<bool> TryEndAsync(ReadOnlyMemory<byte> body, CancellationToken brokerCancellation = default)
     {
+        using var admissionScope = brokerCancellation.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(_connectionClosed, brokerCancellation) : null;
+        var admissionToken = admissionScope?.Token ?? _connectionClosed;
+
         try
         {
-            return await TryEndOnceAsync(body, _connectionClosed).ConfigureAwait(false);
+            return await TryEndOnceAsync(body, admissionToken, brokerCancellation).ConfigureAwait(false);
         }
         catch (RequestQueueFullException) when (_connection is not null)
         {
         }
+
+        if (brokerCancellation.IsCancellationRequested)
+            return false;
 
         var time = _connection.Time;
         var started = time.GetTimestamp();
@@ -82,14 +89,18 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
         using var credit = waiting;
         var timeout = _connection.Timeout;
         using var deadline = timeout == Timeout.InfiniteTimeSpan ? null : new CancellationTokenSource(timeout, time);
-        using var linked = deadline is null ? null : CancellationTokenSource.CreateLinkedTokenSource(_connectionClosed, deadline.Token);
-        var retryToken = linked?.Token ?? _connectionClosed;
+        using var linked = deadline is null ? null : CancellationTokenSource.CreateLinkedTokenSource(admissionToken, deadline.Token);
+        var retryToken = linked?.Token ?? admissionToken;
 
         for (var delay = FirstRetryDelay; ; delay = delay * 2 < LongestRetryDelay ? delay * 2 : LongestRetryDelay)
         {
             try
             {
                 await Task.Delay(delay, time, retryToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (brokerCancellation.IsCancellationRequested)
+            {
+                return false;
             }
             catch (OperationCanceledException error) when (deadline?.IsCancellationRequested == true && !_connectionClosed.IsCancellationRequested)
             {
@@ -101,7 +112,11 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
 
             try
             {
-                return await TryEndOnceAsync(body, retryToken, deadline is null ? null : started).ConfigureAwait(false);
+                return await TryEndOnceAsync(body, retryToken, brokerCancellation, deadline is null ? null : started).ConfigureAwait(false);
+            }
+            catch (RequestQueueFullException) when (brokerCancellation.IsCancellationRequested)
+            {
+                return false;
             }
             catch (RequestQueueFullException) when (!retryToken.IsCancellationRequested &&
                 (deadline is null || time.GetElapsedTime(started) < timeout))
@@ -110,13 +125,25 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
         }
     }
 
-    async ValueTask<bool> TryEndOnceAsync(ReadOnlyMemory<byte> body, CancellationToken admissionToken, long? retryStarted = null)
+    async ValueTask<bool> TryEndOnceAsync(
+        ReadOnlyMemory<byte> body,
+        CancellationToken admissionToken,
+        CancellationToken brokerCancellation,
+        long? retryStarted = null
+    )
     {
+        if (brokerCancellation.IsCancellationRequested)
+            return false;
+
         using var admission = _connection?.AdmitOneWay(control: true, _connectionClosed);
 
         try
         {
             await _sendGate.EnterAsync(this, _closingToken, admissionToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (brokerCancellation.IsCancellationRequested)
+        {
+            return false;
         }
         catch (OperationCanceledException error) when (retryStarted.HasValue && admissionToken.IsCancellationRequested &&
             !_connectionClosed.IsCancellationRequested)
@@ -126,15 +153,22 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
 
         try
         {
-            if (_ended)
+            if (_ended || brokerCancellation.IsCancellationRequested)
                 return false;
 
             if (retryStarted is { } started && _connection!.Time.GetElapsedTime(started) >= _connection.Timeout)
                 throw new RequestQueueFullException(RetryTimeoutMessage);
 
-            // The retry deadline bounds admission. The owning session governs the write after that.
-            await SendFrameAsync(body, isEnd: true, admission, _connectionClosed).ConfigureAwait(false);
+            await SendFrameAsync(body, isEnd: true, admission, admissionToken, cancelBeforeWriteOnly: true).ConfigureAwait(false);
             return true;
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == admissionToken && admissionToken.IsCancellationRequested &&
+            !_connectionClosed.IsCancellationRequested)
+        {
+            if (brokerCancellation.IsCancellationRequested)
+                return false;
+
+            throw new RequestQueueFullException(RetryTimeoutMessage, error);
         }
         finally
         {
@@ -143,7 +177,13 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
     }
 
     // Callers hold the send gate.
-    async ValueTask SendFrameAsync(ReadOnlyMemory<byte> body, bool isEnd, FitzConnection.OneWayAdmission? admission, CancellationToken ct)
+    async ValueTask SendFrameAsync(
+        ReadOnlyMemory<byte> body,
+        bool isEnd,
+        FitzConnection.OneWayAdmission? admission,
+        CancellationToken ct,
+        bool cancelBeforeWriteOnly = false
+    )
     {
         using var writer = _connection?.CreateWriter(isEnd) ?? new BinaryBufferWriter();
         writer.WriteBytes(_correlationId);
@@ -153,12 +193,14 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
 
         if (_connection is null)
         {
-            await _send(MessageTypes.RpcResponse, writer.WrittenMemory, _connectionClosed, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            await _send(MessageTypes.RpcResponse, writer.WrittenMemory, _connectionClosed, cancelBeforeWriteOnly ? _connectionClosed : ct)
+                .ConfigureAwait(false);
         }
         else
         {
             await _connection.SendInSessionAsync(MessageTypes.RpcResponse, writer.WrittenMemory, correlate: false, ct,
-                _connectionClosed, oneWay: admission).ConfigureAwait(false);
+                _connectionClosed, oneWay: admission, cancelBeforeWriteOnly: cancelBeforeWriteOnly).ConfigureAwait(false);
         }
 
         _sequence++;

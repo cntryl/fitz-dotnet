@@ -11,8 +11,8 @@ interface IReclaimableBuffer
     /// <summary>Whether nothing more will be written, so that only unread entries would be lost.</summary>
     bool IsEnded { get; }
 
-    /// <summary>Gives the bytes back. Runs under the budget's lock, so it must not call back into the budget.</summary>
-    void Reclaim();
+    /// <summary>Gives bytes back without calling into reclamation again.</summary>
+    void Reclaim(long bytesNeeded);
 }
 
 // Nonblocking admission. An ordinary reservation must also fit below the control allowance.
@@ -45,6 +45,8 @@ sealed class BufferBudget(long capacity, long reserved = 0)
             (TryReclaim(bytes, limit, requester) && TryReserve(bytes, limit, out credit));
     }
 
+    internal bool TryTakeWithoutReclaim(long bytes, out Credit credit) => TryReserve(bytes, capacity - reserved, out credit);
+
     // One consumer that stopped reading must not starve everything else on the connection. Queues
     // that have ended go first, because emptying one of those ends nothing that still works.
     bool TryReclaim(long bytes, long limit, IReclaimableBuffer? requester)
@@ -61,19 +63,31 @@ sealed class BufferBudget(long capacity, long reserved = 0)
                 .ThenByDescending(static holder => holder.Held)
                 .ToList();
 
-            // Emptying queues is worthless when even all of them would not make enough room.
-            if (bytes > limit - Used + holders.Sum(static holder => holder.Held))
+            // Only queues ahead of the requester are eligible. Check them before discarding anything.
+            var available = limit - Used;
+
+            foreach (var (buffer, held) in holders)
+            {
+                if (available >= bytes || ReferenceEquals(buffer, requester))
+                    break;
+
+                available += held;
+            }
+
+            if (available < bytes)
                 return false;
 
             foreach (var (buffer, _) in holders)
             {
-                if (bytes <= limit - Used)
+                var bytesNeeded = bytes - (limit - Used);
+
+                if (bytesNeeded <= 0)
                     return true;
 
                 if (ReferenceEquals(buffer, requester))
                     return false;
 
-                buffer.Reclaim();
+                buffer.Reclaim(bytesNeeded);
             }
 
             return bytes <= limit - Used;

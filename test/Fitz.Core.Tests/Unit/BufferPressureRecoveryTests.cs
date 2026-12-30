@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Threading.Channels;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Domains.Lease;
 using Cntryl.Fitz.Domains.Notice;
@@ -121,6 +122,149 @@ public sealed class BufferPressureRecoveryTests
 
         // The broker answers no unsubscribe here, so close first rather than wait for one.
         await connection.CloseAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShouldRetainUnrelatedSubscriptionGivenLeaseUpdatesCannotAcceptAnotherItem(bool ended)
+    {
+        // Arrange
+        var budget = new BufferBudget(100);
+        var updates = new BufferedChannel<int>(Channel.CreateBounded<int>(1), budget, lossy: true);
+        var reliable = new BufferedChannel<int>(Channel.CreateBounded<int>(4), budget);
+        BufferBudget.Credit credit = default;
+
+        if (ended)
+            updates.Complete(new SubscriptionBackpressureException("updates ended"));
+        else
+            Assert.True(updates.TryWriteDroppingOldest(1, 30));
+
+        Assert.True(reliable.TryWrite(2, ended ? 80 : 60, ref credit));
+
+        // Act
+        var accepted = updates.TryWriteDroppingOldest(3, 30);
+        var retained = reliable.TryRead(out _, out var receivedCredit);
+        using var received = receivedCredit;
+
+        // Assert
+        Assert.Equal(!ended, accepted);
+        Assert.True(retained);
+    }
+
+    [Fact]
+    public async Task ShouldReportLostLeaseUpdateGivenSharedPressureTakesTheLatestItem()
+    {
+        // Arrange
+        var budget = new BufferBudget(10);
+        var updates = new BufferedChannel<int>(Channel.CreateBounded<int>(4), budget, lossy: true);
+        Assert.True(updates.TryWriteDroppingOldest(1, 6));
+
+        // Act
+        Assert.True(budget.TryTake(6, control: false, out var held));
+        using var credit = held;
+
+        // Assert
+        await using var reader = updates.ReadAllAsync().GetAsyncEnumerator();
+        await Assert.ThrowsAsync<SubscriptionBackpressureException>(() => reader.MoveNextAsync().AsTask().WaitAsync(Deadline));
+    }
+
+    [Fact]
+    public async Task ShouldKeepLatestLeaseUpdateGivenOlderItemCoversSharedPressure()
+    {
+        // Arrange
+        var budget = new BufferBudget(100);
+        var updates = new BufferedChannel<int>(Channel.CreateBounded<int>(4), budget, lossy: true);
+        Assert.True(updates.TryWriteDroppingOldest(1, 30));
+        Assert.True(updates.TryWriteDroppingOldest(2, 30));
+
+        // Act
+        Assert.True(budget.TryTake(70, control: false, out var held));
+        using var credit = held;
+        updates.Complete();
+
+        // Assert
+        await using var reader = updates.ReadAllAsync().GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        Assert.Equal(2, reader.Current);
+        Assert.False(await reader.MoveNextAsync());
+    }
+
+    [Fact]
+    public async Task ShouldRecoverReceiveBudgetGivenCompletedRpcStreamHoldsOnlyOneUnreadFrame()
+    {
+        // Arrange
+        var budget = new BufferBudget(2048, reserved: 512);
+        using var first = new SubscriptionChannel<int>(budget: budget);
+        using var second = new SubscriptionChannel<int>(budget: budget);
+        Assert.True(budget.TryTake(600, control: false, out var firstCredit));
+        Assert.True(first.PostNotification(1, isLast: true, ref firstCredit));
+        Assert.True(budget.TryTake(600, control: false, out var secondCredit));
+        Assert.True(second.PostNotification(2, isLast: true, ref secondCredit));
+
+        // Act
+        var admitted = budget.TryTake(600, control: false, out var healthy);
+        using var credit = healthy;
+
+        // Assert
+        Assert.True(admitted);
+        var error = await Record.ExceptionAsync(async () => await first.ReadAsync());
+        var otherError = await Record.ExceptionAsync(async () => await second.ReadAsync());
+        Assert.IsType<SubscriptionBackpressureException>(error ?? otherError);
+        Assert.Equal(600, budget.Used);
+    }
+
+    [Fact]
+    public async Task ShouldRecoverReceiveBudgetGivenCompletedRpcStreamsHoldOnlyTerminalErrors()
+    {
+        // Arrange
+        var budget = new BufferBudget(2048, reserved: 512);
+        using var first = new SubscriptionChannel<int>(budget: budget);
+        using var second = new SubscriptionChannel<int>(budget: budget);
+        Assert.True(budget.TryTake(600, control: false, out var firstCredit));
+        first.Complete(new RpcException("first failed", "BACKEND_ERROR"), ref firstCredit);
+        Assert.True(budget.TryTake(600, control: false, out var secondCredit));
+        second.Complete(new RpcException("second failed", "BACKEND_ERROR"), ref secondCredit);
+
+        // Act
+        var admitted = budget.TryTake(600, control: false, out var healthy);
+        using var credit = healthy;
+
+        // Assert
+        Assert.True(admitted);
+        var errors = new[]
+        {
+            await Record.ExceptionAsync(async () => await first.ReadAsync()),
+            await Record.ExceptionAsync(async () => await second.ReadAsync()),
+        };
+        Assert.Single(errors.OfType<SubscriptionBackpressureException>());
+        Assert.Single(errors.OfType<RpcException>());
+        Assert.Equal(600, budget.Used);
+    }
+
+    [Fact]
+    public async Task ShouldRetainOtherReadersGivenRequestCannotFitAfterEligibleReclamation()
+    {
+        // Arrange
+        var budget = new BufferBudget(100);
+        var requester = new BufferedChannel<int>(Channel.CreateBounded<int>(4), budget);
+        var ended = new BufferedChannel<int>(Channel.CreateBounded<int>(4), budget);
+        BufferBudget.Credit credit = default;
+        Assert.True(requester.TryWrite(1, 60, ref credit));
+        Assert.True(ended.TryWrite(2, 25, ref credit));
+        ended.Complete();
+        Assert.True(budget.TryTake(10, control: false, out var held));
+        using var unrelated = held;
+
+        // Act
+        var admitted = requester.TryReserve(40, out var attempt);
+        using var attemptedCredit = attempt;
+
+        // Assert
+        Assert.False(admitted);
+        await using var reader = ended.ReadAllAsync().GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        Assert.Equal(2, reader.Current);
     }
 
     [Theory]
@@ -258,6 +402,156 @@ public sealed class BufferPressureRecoveryTests
 
         // The broker answers no unsubscribe here, so close first rather than wait for one.
         await connection.CloseAsync();
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task ShouldAcknowledgeBrokerCancellationGivenTerminalReplyWaitsForAdmission(
+        bool handlerThrows,
+        bool unmatched,
+        bool receiveFull
+    )
+    {
+        // Arrange
+        var time = new ManualTimeProvider();
+        await using var transport = new HeldSendTransport(MessageTypes.RpcCancel);
+        await using var connection = Connect(transport, time, Timeout.InfiniteTimeSpan);
+        using var rpc = new RpcClient(connection);
+        await connection.ConnectAsync();
+        transport.QueueResponse(MessageTypes.RpcSubscribeWorker, [0, 0, 0, 0, 0]);
+        await using var worker = await rpc.RegisterWorkerAsync(RpcWorkerHarness.Route, (_, _, _) => handlerThrows
+            ? throw new InvalidOperationException("handler failed")
+            : ValueTask.CompletedTask);
+        var correlation = new byte[RpcWire.CorrelationIdLength];
+        var route = unmatched ? "rpc://prod/app/unmatched" : RpcWorkerHarness.Route;
+        using var request = RpcWire.EncodeRequest(correlation, route, "work"u8, null);
+        BufferBudget.Credit receiveCredit = default;
+
+        if (receiveFull)
+            Assert.True(connection.ReceiveBudget.TryTake(1920 - BufferBudget.FrameCharge(request.WrittenCount), control: false, out receiveCredit));
+
+        using var received = receiveCredit;
+        using var first = connection.AdmitOneWay(control: true, CancellationToken.None);
+        using var second = connection.AdmitOneWay(control: true, CancellationToken.None);
+        transport.QueueIncomingFrame(FrameCodec.Encode(MessageTypes.RpcRequest, request.WrittenMemory.Span));
+
+        try
+        {
+            await time.WaitForTimerAsync(TimeSpan.FromMilliseconds(10));
+            Assert.Equal(1, connection.TerminalReplyWaits.Used);
+
+            // Act
+            await DeliverAsync(connection, transport, FrameCodec.Encode(MessageTypes.RpcLifecycle, [2, .. correlation, 1]));
+
+            // Assert
+            await transport.Written.Task.WaitAsync(Deadline);
+            Assert.Equal(0, connection.TerminalReplyWaits.Used);
+            Assert.DoesNotContain(transport.SentFrames, IsRpcResponse);
+        }
+        finally
+        {
+            await connection.CloseAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ShouldAcknowledgeBrokerCancellationGivenTerminalReplyWaitsForTransportTurn()
+    {
+        // Arrange
+        var turn = HeldSendTransport.Signal();
+        var acknowledged = HeldSendTransport.Signal();
+        await using var transport = new HeldSendTransport(MessageTypes.RpcResponse) { Turn = turn };
+        await using var connection = Connect(transport);
+        using var rpc = new RpcClient(connection);
+        await connection.ConnectAsync();
+        transport.QueueResponse(MessageTypes.RpcSubscribeWorker, [0, 0, 0, 0, 0]);
+        await using var worker = await rpc.RegisterWorkerAsync(
+            RpcWorkerHarness.Route, static (_, _, _) => ValueTask.CompletedTask);
+        transport.AfterSend = count =>
+        {
+            var sent = FrameCodec.DecodeStrict(transport.SentFrames[count - 1]);
+
+            if (sent.MessageType == MessageTypes.RpcCancel && sent.Payload.Span[0] == 3)
+                acknowledged.TrySetResult();
+        };
+        var correlation = new byte[RpcWire.CorrelationIdLength];
+        using var request = RpcWire.EncodeRequest(correlation, RpcWorkerHarness.Route, "work"u8, null);
+        transport.QueueIncomingFrame(FrameCodec.Encode(MessageTypes.RpcRequest, request.WrittenMemory.Span));
+
+        try
+        {
+            await transport.Reached.Task.WaitAsync(Deadline);
+
+            // Act
+            await DeliverAsync(connection, transport, FrameCodec.Encode(MessageTypes.RpcLifecycle, [2, .. correlation, 1]));
+
+            // Assert
+            await acknowledged.Task.WaitAsync(Deadline);
+            Assert.False(transport.Written.Task.IsCompleted);
+            Assert.False(connection.ConnectionClosedToken.IsCancellationRequested);
+        }
+        finally
+        {
+            turn.TrySetResult();
+            await connection.CloseAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ShouldResetSessionGivenCustomTransportFailsWritingAfterBrokerCancels()
+    {
+        // Arrange
+        await using var transport = new FaultingReplyTransport();
+        await using var connection = Connect(transport);
+        using var rpc = new RpcClient(connection);
+        await connection.ConnectAsync();
+        var session = connection.ConnectionClosedToken;
+        var closed = HeldSendTransport.Signal();
+        using var registration = session.Register(() => closed.TrySetResult());
+        transport.QueueResponse(MessageTypes.RpcSubscribeWorker, [0, 0, 0, 0, 0]);
+        await using var worker = await rpc.RegisterWorkerAsync(
+            RpcWorkerHarness.Route, static (_, _, _) => ValueTask.CompletedTask);
+        var correlation = new byte[RpcWire.CorrelationIdLength];
+        using var request = RpcWire.EncodeRequest(correlation, RpcWorkerHarness.Route, "work"u8, null);
+        transport.QueueIncomingFrame(FrameCodec.Encode(MessageTypes.RpcRequest, request.WrittenMemory.Span));
+
+        try
+        {
+            await transport.Writing.Task.WaitAsync(Deadline);
+
+            // Act
+            await DeliverAsync(connection, transport, FrameCodec.Encode(MessageTypes.RpcLifecycle, [2, .. correlation, 1]));
+            transport.FailWrite.TrySetResult();
+
+            // Assert
+            await closed.Task.WaitAsync(Deadline);
+        }
+        finally
+        {
+            transport.FailWrite.TrySetResult();
+            await connection.CloseAsync();
+        }
+    }
+
+    sealed class FaultingReplyTransport : TestQueuedTransport, ITransport
+    {
+        internal TaskCompletionSource Writing { get; } = HeldSendTransport.Signal();
+        internal TaskCompletionSource FailWrite { get; } = HeldSendTransport.Signal();
+
+        async Task ITransport.SendAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+        {
+            if (FrameCodec.DecodeStrict(data).MessageType == MessageTypes.RpcResponse)
+            {
+                Writing.TrySetResult();
+                await FailWrite.Task.WaitAsync(ct);
+                throw new OperationCanceledException("custom write failed");
+            }
+
+            await SendAsync(data, ct);
+        }
     }
 
     static bool IsRpcResponse(byte[] frame) => FrameCodec.DecodeStrict(frame).MessageType == MessageTypes.RpcResponse;

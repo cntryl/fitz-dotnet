@@ -235,6 +235,75 @@ public sealed class RpcWorkerTerminalResponseTests
     }
 
     [Fact]
+    public async Task ShouldKeepOneCleanupAcknowledgmentGivenBrokerCancelsWhileItIsBeingSent()
+    {
+        // Arrange
+        var sending = Signal();
+        var release = Signal();
+        var attempts = 0;
+        using var harness = new RpcWorkerHarness(beforeSend: type =>
+        {
+            if (type != MessageTypes.RpcCancel)
+                return Task.CompletedTask;
+
+            Interlocked.Increment(ref attempts);
+            sending.TrySetResult();
+            return release.Task;
+        });
+        await using var worker = await harness.Client.RegisterWorkerAsync(RpcWorkerHarness.Route, static (_, _, _) => ValueTask.CompletedTask);
+        harness.Deliver(1);
+        await sending.Task.WaitAsync(RpcWorkerHarness.Patience);
+
+        // Act
+        harness.Cancel(1);
+        var observed = Volatile.Read(ref attempts);
+        release.SetResult();
+        var frames = await harness.FramesUntilCleanupAsync();
+
+        // Assert
+        Assert.Equal(1, observed);
+        Assert.Equal(2, frames.Count);
+        Assert.True(frames[0].IsTerminalResponse);
+    }
+
+    [Fact]
+    public async Task ShouldAcknowledgeAgainGivenBrokerCancelsAfterEarlyCleanupWriteStarts()
+    {
+        // Arrange
+        var sending = Signal();
+        var release = Signal();
+        var resent = Signal();
+        var attempts = 0;
+        using var harness = new RpcWorkerHarness(beforeSend: type =>
+        {
+            if (type != MessageTypes.RpcCancel)
+                return Task.CompletedTask;
+
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                sending.TrySetResult();
+                return release.Task;
+            }
+
+            resent.TrySetResult();
+            return Task.CompletedTask;
+        });
+        await using var worker = await harness.Client.RegisterWorkerAsync(RpcWorkerHarness.Route, static (_, _, _) => ValueTask.CompletedTask);
+        harness.Deliver(1);
+        await sending.Task.WaitAsync(RpcWorkerHarness.Patience);
+
+        // Act
+        harness.Cancel(1);
+        var resentBeforeFirstWriteSettled = resent.Task.IsCompleted;
+        release.SetResult();
+
+        // Assert
+        await resent.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.False(resentBeforeFirstWriteSettled);
+        Assert.Equal(2, Volatile.Read(ref attempts));
+    }
+
+    [Fact]
     public async Task ShouldAcknowledgeCleanupGivenUnknownInvocationWhenBrokerCancels()
     {
         // Arrange
