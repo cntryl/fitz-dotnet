@@ -1,3 +1,5 @@
+using Cntryl.Fitz.Abstractions;
+
 namespace Cntryl.Fitz;
 
 /// <summary>
@@ -18,6 +20,7 @@ public abstract class SubscriptionHandle : IAsyncDisposable
     readonly CancellationTokenSource _closing = new();
     readonly CancellationToken _closingToken;
     readonly TimeProvider _time;
+    Action? _discardBufferedNotifications;
     bool _unsubscribed;
     bool _disposed;
 
@@ -55,6 +58,8 @@ public abstract class SubscriptionHandle : IAsyncDisposable
             Completion = completion;
         }
     }
+
+    internal void SetBufferedNotificationCleanup(Action discard) => _discardBufferedNotifications = discard;
 
     /// <summary>The route or pattern this subscription was registered with.</summary>
     public string Pattern { get; }
@@ -120,6 +125,10 @@ public abstract class SubscriptionHandle : IAsyncDisposable
         {
             // Best-effort cleanup must not replace an exception leaving an await-using scope.
             await AbandonAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _discardBufferedNotifications, null)?.Invoke();
         }
     }
 

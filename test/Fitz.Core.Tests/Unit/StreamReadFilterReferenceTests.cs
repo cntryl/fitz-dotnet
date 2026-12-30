@@ -515,6 +515,38 @@ public sealed class StreamReadFilterReferenceTests
         Assert.Equal(HandleA, broker.Frames[^1].Payload.Span[^18..^2].ToArray());
     }
 
+    [Fact]
+    public async Task ShouldUseInlineReadGivenTooLittleSendBudgetForFilterRegistration()
+    {
+        // Arrange
+        using var deadline = new CancellationTokenSource(Deadline);
+        await using var broker = new FilterBroker(7);
+        await using var connection = new FitzConnection(new ClientConfig(broker.Url)
+        {
+            MaxFrameSize = 512,
+            MaxBufferedSendBytes = 3840,
+        }, () => broker);
+        await using var stream = new StreamClient(connection);
+        await connection.ConnectAsync(deadline.Token);
+        var options = Options(Filter("skip"));
+        Assert.True(connection.TryReserveSendBuffer(2220, out var credit));
+        broker.QueueResponse(MessageTypes.StreamRead, EmptyPage);
+
+        // Act
+        using (credit)
+        {
+            await stream.ReadAsync(Global, 0, StreamReadMode.Replay, options, deadline.Token).FirstAsync(deadline.Token);
+        }
+
+        broker.QueueResponse(MessageTypes.StreamRegisterReadFilter, Success(HandleA));
+        broker.QueueResponse(MessageTypes.StreamReadWithFilter, EmptyPage);
+        await stream.ReadAsync(Global, 0, StreamReadMode.Replay, options, deadline.Token).FirstAsync(deadline.Token);
+
+        // Assert
+        Assert.Equal([MessageTypes.Connect, MessageTypes.StreamRead, MessageTypes.StreamRegisterReadFilter,
+            MessageTypes.StreamReadWithFilter], broker.Frames.Select(static frame => frame.MessageType));
+    }
+
     static void AssertVector(Frame actual, string name)
     {
         var fixture = Path.Combine(AppContext.BaseDirectory, "Fixtures", "wire3_vectors.txt");

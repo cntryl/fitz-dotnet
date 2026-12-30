@@ -23,7 +23,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
     readonly TimeProvider _time;
     readonly Lock _gate = new();
     readonly SemaphoreSlim _refreshGate = new(1, 1);
-    readonly Channel<LeaseInventoryUpdate> _updates;
+    readonly BufferedChannel<LeaseInventoryUpdate> _updates;
     readonly CancellationTokenSource _lifetimeCts = new();
 
     // Captured once: the source is cancelled before it is disposed, so this token stays
@@ -46,6 +46,15 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
     // Routes with a notification that no completed LIST covers yet.
     readonly HashSet<string> _pendingRoutes = [with(StringComparer.Ordinal)];
 
+    readonly HashSet<string> _affectedRoutes = [with(StringComparer.Ordinal)];
+    long _routeBytes;
+
+    // Too many routes changed to remember them, so none are tracked until the next LIST starts.
+    bool _untracked;
+
+    // The rebuild makes up for untracked routes, so what it changes must be reported.
+    bool _reportRebuild;
+
     // Whether the view must be built again before it can be trusted.
     bool _rebuild = true;
     bool _replaceSubscription;
@@ -65,20 +74,20 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         _options = options;
         _time = time;
         _lifetime = _lifetimeCts.Token;
-        _updates = Channel.CreateBounded<LeaseInventoryUpdate>(new BoundedChannelOptions(
+        _updates = new BufferedChannel<LeaseInventoryUpdate>(Channel.CreateBounded<LeaseInventoryUpdate>(new BoundedChannelOptions(
             Math.Max(1, options.UpdateBufferCapacity))
         {
-            FullMode = BoundedChannelFullMode.DropOldest,
+            FullMode = BoundedChannelFullMode.Wait,
             SingleReader = false,
             SingleWriter = false,
-        });
+        }), client.ReceiveBudget, lossy: true);
     }
 
     public IReadOnlyDictionary<string, LeaseListItem> View => _view;
 
     public bool IsReady => _isReady;
 
-    public IAsyncEnumerable<LeaseInventoryUpdate> Updates => _updates.Reader.ReadAllAsync();
+    public IAsyncEnumerable<LeaseInventoryUpdate> Updates => _updates.ReadAllAsync();
 
     // Callers hold _gate.
     bool HasWork => !Volatile.Read(ref _disposed) && !_lifetime.IsCancellationRequested &&
@@ -122,8 +131,11 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
             // Until the first refresh ends, a caller is waiting for the view it builds.
             _rebuild = rebuild || !_started;
+            _reportRebuild = false;
+            _untracked = false;
             _replaceSubscription |= replaceSubscription;
             _generation++;
+            ClearTrackedRoutes();
             _refreshAttempt = 0;
             StartRefreshLoop();
         }
@@ -178,10 +190,9 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
                     {
                         _refreshAttempt++;
 
-                        // The wire subscription may still be healthy, but a request that failed
-                        // while the view was being rebuilt leaves that in doubt. Replacing it
-                        // settles the question.
-                        _replaceSubscription |= _rebuild;
+                        // A coalesced refresh keeps its healthy subscription. A failed
+                        // reconnect bootstrap may still need to replace its registration.
+                        _replaceSubscription |= _rebuild && !_reportRebuild;
                     }
                 }
             }
@@ -246,12 +257,10 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
     // complete snapshot is installed anyway, and the routes still pending cause another refresh.
     async Task RelistAsync(CancellationToken ct)
     {
-        var affectedRoutes = new HashSet<string>(StringComparer.Ordinal);
         bool rebuilding;
         long generation;
         lock (_gate)
         {
-            // The new subscription can already have failed, and then a LIST would hide that.
             if (!HasWork || _replaceSubscription)
                 return;
 
@@ -263,8 +272,27 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         {
             lock (_gate)
             {
-                affectedRoutes.UnionWith(_pendingRoutes);
-                _pendingRoutes.Clear();
+                if (_generation != generation)
+                    return;
+
+                // This LIST covers every earlier change, so tracking can start over.
+                _untracked = false;
+
+                if (rebuilding)
+                {
+                    // A rebuild does not report single routes, so they must not take up the allowance.
+                    ClearTrackedRoutes();
+                }
+                else
+                {
+                    foreach (var route in _pendingRoutes)
+                    {
+                        if (!_affectedRoutes.Add(route))
+                            _routeBytes -= RouteBytes(route);
+                    }
+
+                    _pendingRoutes.Clear();
+                }
             }
 
             Dictionary<string, LeaseListItem> refreshed;
@@ -273,50 +301,138 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
             {
                 refreshed = await ListAllAsync(ct).ConfigureAwait(false);
             }
-            catch
+            catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
             {
                 lock (_gate)
-                    _pendingRoutes.UnionWith(affectedRoutes);
+                {
+                    if (_generation == generation)
+                    {
+                        if (error is LeaseException { Code: "INVENTORY_LIMIT_EXCEEDED" })
+                            MarkUntracked();
+                        else
+                            RequeueAffectedRoutes();
+                    }
+                }
 
                 throw;
             }
 
+
             lock (_gate)
             {
-                // The view was invalidated or the observer disposed while LIST was in flight. This
-                // result may predate that, so leave the view to the refresh that follows.
                 if (Volatile.Read(ref _disposed) || _generation != generation)
                     return;
 
                 if (_pendingRoutes.Count > 0 && pass < MaxImmediateConvergencePasses)
                     continue;
 
+                var previous = _view;
                 _view = refreshed;
                 _isReady = true;
                 _rebuild = false;
                 _refreshAttempt = _pendingRoutes.Count == 0 ? 0 : _refreshAttempt + 1;
+
+                foreach (var route in _affectedRoutes)
+                {
+                    Publish(route, refreshed.GetValueOrDefault(route));
+                    _routeBytes -= RouteBytes(route);
+                }
+
+                if (_reportRebuild)
+                {
+                    _reportRebuild = false;
+                    PublishDifferences(previous, refreshed);
+                }
+
+                _affectedRoutes.Clear();
+                return;
             }
-
-            if (!rebuilding)
-                Publish(affectedRoutes, refreshed);
-
-            return;
         }
     }
 
-    // The buffer drops its oldest entry when full, so writing never waits.
-    void Publish(HashSet<string> routes, Dictionary<string, LeaseListItem> view)
+    // Callers hold _gate.
+    void PublishDifferences(IReadOnlyDictionary<string, LeaseListItem> previous, Dictionary<string, LeaseListItem> current)
     {
-        foreach (var route in routes)
-            _updates.Writer.TryWrite(new LeaseInventoryUpdate(route, view.GetValueOrDefault(route)));
+        foreach (var route in previous.Keys)
+        {
+            if (!current.ContainsKey(route))
+                Publish(route, null);
+        }
+
+        foreach (var (route, item) in current)
+        {
+            if (item != previous.GetValueOrDefault(route))
+                Publish(route, item);
+        }
     }
 
-    // Runs on the receive path, ahead of delivery, so a LIST in progress already knows about the
-    // change when its result arrives.
+    // Callers hold _gate. The stream may drop its oldest entries but never the latest one, so if
+    // that does not fit the stream ends rather than hide the change.
+    void Publish(string route, LeaseListItem? item)
+    {
+        var bytes = RouteBytes(route) + (item is null ? 0 : SnapshotItemBytes(item));
+
+        if (!_updates.TryWriteDroppingOldest(new LeaseInventoryUpdate(route, item), bytes))
+        {
+            _updates.Complete(new SubscriptionBackpressureException(
+                "A lease change was lost because the shared Fitz receive buffer is full."));
+        }
+    }
+
+    void RequeueAffectedRoutes()
+    {
+        foreach (var route in _affectedRoutes)
+        {
+            if (!_pendingRoutes.Add(route))
+                _routeBytes -= RouteBytes(route);
+        }
+
+        _affectedRoutes.Clear();
+    }
+
+    static long RouteBytes(string route) => 64L + 2L * route.Length;
+
+    void ClearTrackedRoutes()
+    {
+        _pendingRoutes.Clear();
+        _affectedRoutes.Clear();
+        _routeBytes = 0;
+    }
+
+    // Callers hold _gate. A rebuild that is due for another reason is not reported.
+    void MarkUntracked()
+    {
+        ClearTrackedRoutes();
+        _untracked = true;
+        _reportRebuild |= !_rebuild;
+        _rebuild = true;
+        _isReady = false;
+    }
+
+    // Runs ahead of delivery, so a LIST in flight can detect concurrent changes.
     void RecordNotification(LeaseChangeEvent change)
     {
         lock (_gate)
+        {
+            if (_untracked || _pendingRoutes.Contains(change.Route))
+                return;
+
+
+            var bytes = RouteBytes(change.Route);
+
+            if (bytes > _options.MaxPendingRouteBytes - _routeBytes)
+            {
+                MarkUntracked();
+                _generation++;
+                _refreshAttempt++;
+                StartRefreshLoop();
+                return;
+            }
+
+
             _pendingRoutes.Add(change.Route);
+            _routeBytes += bytes;
+        }
     }
 
     async Task ConsumeNotificationsAsync(LeaseSubscription subscription, CancellationToken ct)
@@ -362,7 +478,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
             // DisposeAsync won the race.
         }
 
-        _updates.Writer.TryComplete();
+        _updates.Complete();
     }
 
     static TimeSpan NextRefreshDelay(int attempt)
@@ -429,7 +545,28 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
                 generation = _generation;
             }
 
-            var relisted = await ListAllAsync(ct, traced: false).ConfigureAwait(false);
+            Dictionary<string, LeaseListItem> relisted;
+
+            try
+            {
+                relisted = await ListAllAsync(ct, traced: false).ConfigureAwait(false);
+            }
+            catch (LeaseException error) when (error.Code == "INVENTORY_LIMIT_EXCEEDED")
+            {
+                lock (_gate)
+                {
+                    if (_generation == generation)
+                    {
+                        MarkUntracked();
+                        _refreshAttempt++;
+                        StartRefreshLoop();
+                    }
+                }
+
+                throw;
+            }
+
+
             lock (_gate)
             {
                 if (_generation == generation && _pendingRoutes.Count == 0)
@@ -457,6 +594,7 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         var result = new Dictionary<string, LeaseListItem>(StringComparer.Ordinal);
         LeaseListCursor? cursor = null;
         var pageCount = 0;
+        var retainedBytes = 0L;
 
         try
         {
@@ -482,7 +620,19 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
                 foreach (var item in page.Items)
                 {
-                    result[item.Route] = item;
+                    var bytes = SnapshotItemBytes(item);
+
+                    if (result.TryGetValue(item.Route, out var prior))
+                        retainedBytes -= SnapshotItemBytes(prior);
+
+
+                    if (bytes > _options.MaxSnapshotBytes - retainedBytes)
+                        throw new LeaseException("The lease inventory exceeds its snapshot memory limit.", "INVENTORY_LIMIT_EXCEEDED");
+
+                    // Replace the key too so replacements keep just one route string.
+                    result.Remove(item.Route);
+                    result.Add(item.Route, item);
+                    retainedBytes += bytes;
                 }
 
 
@@ -502,6 +652,8 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
 
         return result;
     }
+
+    static long SnapshotItemBytes(LeaseListItem item) => 128L + 2L * (item.Route.Length + (long)item.OwnerId.Length);
 
     async Task StopConsumerLoopAsync()
     {
@@ -597,7 +749,12 @@ sealed class LeaseInventoryObserver : ILeaseInventoryObserver
         }
 
 
-        _updates.Writer.TryComplete();
+        _updates.Complete();
+        _updates.Discard();
+        lock (_gate)
+        {
+            ClearTrackedRoutes();
+        }
         _lifetimeCts.Dispose();
         _refreshGate.Dispose();
     }

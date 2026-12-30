@@ -5,9 +5,13 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageId>Cntryl.Fitz.Abstractions</PackageId>
     <AssemblyName>Cntryl.Fitz.Abstractions</AssemblyName>
+    <DefineConstants>$(DefineConstants);FITZ_ABSTRACTIONS</DefineConstants>
     <RootNamespace>Cntryl.Fitz.Abstractions</RootNamespace>
     <Description>Public contracts for Fitz .NET client abstractions.</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Cntryl.Fitz.Core" />
+  </ItemGroup>
   <!-- Internal helpers shared by the runtime assemblies; each compiles its own internal copy. -->
   <ItemGroup>
     <Compile Include="..\Shared\ExceptionPolicy.cs" Link="Shared\ExceptionPolicy.cs" />

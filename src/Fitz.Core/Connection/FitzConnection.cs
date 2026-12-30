@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using Cntryl.Fitz.Domains.Rpc;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
 using Cntryl.Fitz.Runtime;
@@ -24,6 +25,13 @@ sealed class FitzConnection : IAsyncDisposable
     readonly ClientConfig _config;
     readonly Func<ITransport> _transportFactory;
     readonly Multiplexer _multiplexer;
+    readonly BufferBudget _sendBudget;
+    readonly BufferBudget _rpcCleanupBudget;
+    readonly BufferBudget _oneWayBudget;
+    internal BufferBudget ReceiveBudget { get; }
+
+    /// <summary>Bounds how many RPC workers' final replies wait for room in the send queue at once.</summary>
+    internal BufferBudget TerminalReplyWaits { get; } = new(1024);
     readonly ConnectionTelemetry _telemetry;
     readonly RequestMetrics? _requestMetrics;
     readonly ListenerRegistry<Func<CancellationToken, ValueTask>> _reconnectListeners = new();
@@ -91,12 +99,19 @@ sealed class FitzConnection : IAsyncDisposable
         if (_config.Observability?.Meter is { } meter)
             _requestMetrics = new RequestMetrics(meter, Time, ReadAdmission);
 
+        var frameAllowance = BufferBudget.FrameCharge(config.MaxFrameSize);
+        var cleanupAllowance = Math.Max(BufferBudget.FrameCharge(FrameCodec.MaxHeaderSize + 1 + RpcWire.CorrelationIdLength),
+            frameAllowance / 4);
+        _rpcCleanupBudget = new BufferBudget(cleanupAllowance);
+        _sendBudget = new BufferBudget(config.MaxBufferedSendBytes - cleanupAllowance, 2 * frameAllowance - cleanupAllowance);
+        ReceiveBudget = new BufferBudget(config.MaxBufferedReceiveBytes, frameAllowance);
+        _oneWayBudget = new BufferBudget(2L + config.MaxRequestQueueSize, reserved: 1);
         _multiplexer = new Multiplexer(
             OnMultiplexerError,
             exception => ScheduleConnectionLoss(exception),
             timeProvider: time,
             metrics: _requestMetrics,
-            onAbandonedSendFailed: ScheduleConnectionLoss);
+            onAbandonedSendFailed: ScheduleConnectionLoss, receiveBudget: ReceiveBudget);
         _requestGate = CreateRequestGate();
         _connectionClosedCts = new CancellationTokenSource();
         _connectionClosedToken = _connectionClosedCts.Token;
@@ -231,6 +246,9 @@ sealed class FitzConnection : IAsyncDisposable
 
     internal void InvalidateSubscriptionSession(Exception cause, CancellationToken session) =>
         ScheduleConnectionLossForSession(new ConnectionException("The broker subscription state could not be confirmed.", cause), session);
+
+    internal void InvalidateRpcCleanupSession(Exception cause, CancellationToken session) =>
+        ScheduleConnectionLossForSession(new ConnectionException("The RPC worker could not acknowledge cleanup.", cause), session);
 
     void ScheduleConnectionLossForSession(Exception cause, CancellationToken session)
     {
@@ -727,13 +745,15 @@ sealed class FitzConnection : IAsyncDisposable
         ITransport requestTransport;
         CancellationToken session;
         ulong correlationId;
+        int frameLimit;
         byte[] frame;
+        BufferBudget.Credit frameCredit;
 
         try
         {
-            (requestTransport, session) = CaptureTransportSession(expectedSession);
+            (requestTransport, session, frameLimit) = CaptureTransportSession(expectedSession);
             correlationId = NextCorrelationId();
-            frame = EncodeRequestFrame(messageType, payload.Span, flags, correlationId);
+            (frame, frameCredit) = EncodeRequestFrame(messageType, payload.Span, flags, correlationId, frameLimit, UsesControlBudget(messageType));
         }
         catch
         {
@@ -752,6 +772,7 @@ sealed class FitzConnection : IAsyncDisposable
                 correlationId,
                 onWriteAttempt,
                 settlement,
+                frameCredit,
                 session,
                 ct).ConfigureAwait(false);
 
@@ -801,11 +822,13 @@ sealed class FitzConnection : IAsyncDisposable
         bool correlate,
         CancellationToken ct,
         CancellationToken? expectedSession = null,
-        Action? onWriteAttempt = null
+        Action? onWriteAttempt = null,
+        OneWayAdmission? oneWay = null,
+        Action<CancellationToken>? onSession = null
     )
         => _requestMetrics is { } metrics
-            ? MeasureSendAsync(metrics, messageType, payload, correlate, expectedSession, onWriteAttempt, ct)
-            : ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, ct);
+            ? MeasureSendAsync(metrics, messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, ct)
+            : ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, ct);
 
     async ValueTask<CancellationToken> MeasureSendAsync(
         RequestMetrics metrics,
@@ -814,6 +837,8 @@ sealed class FitzConnection : IAsyncDisposable
         bool correlate,
         CancellationToken? expectedSession,
         Action? onWriteAttempt,
+        OneWayAdmission? oneWay,
+        Action<CancellationToken>? onSession,
         CancellationToken ct
     )
     {
@@ -821,7 +846,7 @@ sealed class FitzConnection : IAsyncDisposable
 
         try
         {
-            var session = await ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, ct).ConfigureAwait(false);
+            var session = await ExecuteSendAsync(messageType, payload, correlate, expectedSession, onWriteAttempt, oneWay, onSession, ct).ConfigureAwait(false);
             metrics.Complete(messageType, started, "sent");
             return session;
         }
@@ -842,67 +867,143 @@ sealed class FitzConnection : IAsyncDisposable
         bool correlate,
         CancellationToken? expectedSession,
         Action? onWriteAttempt,
+        OneWayAdmission? oneWay,
+        Action<CancellationToken>? onSession,
         CancellationToken ct
     )
     {
-        if (expectedSession.HasValue)
-            _ = CaptureTransportSession(expectedSession);
-        else
-            await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
-
-        // The broker counts only requests it answers, so a one-way frame never waits for one of them.
-        var slot = correlate
-            ? (await AcquireRequestSlotAsync(messageType, SlotTimeout(TimeSpan.Zero), ct).ConfigureAwait(false)).Slot
-            : default;
-        var (transport, session, frame, rpc) = PrepareSend(messageType, payload.Span, correlate, expectedSession, slot);
-        var send = SendFrameAsync(transport, frame, rpc, slot, onWriteAttempt, session, ct);
+        var acquired = !correlate && oneWay is null ? AdmitOneWay(UsesControlBudget(messageType), ct) : null;
 
         try
         {
-            // An RPC call reports whether its frame went out, so it waits for a started write.
-            await (onWriteAttempt is null ? send.WaitAsync(ct) : send).ConfigureAwait(false);
-            return session;
+            oneWay ??= acquired;
+
+            if (expectedSession.HasValue)
+                _ = CaptureTransportSession(expectedSession);
+            else
+                await WaitForRequestReadyAsync(LaneOf(messageType) == RequestLane.Renewal, ct).ConfigureAwait(false);
+
+            // The broker counts only requests it answers, so a one-way frame never waits for one of them.
+
+            var slot = correlate
+                ? (await AcquireRequestSlotAsync(messageType, SlotTimeout(TimeSpan.Zero), ct).ConfigureAwait(false)).Slot
+                : default;
+            var (transport, session, frame, rpc, credit) = PrepareSend(messageType, payload, correlate, expectedSession, slot, oneWay);
+            oneWay?.Retain();
+            var send = SendFrameAsync(transport, frame, rpc, slot, onWriteAttempt, credit, oneWay, onSession, session, ct);
+
+            try
+            {
+                // An RPC call reports whether its frame went out, so it waits for a started write.
+                await (onWriteAttempt is null ? send.WaitAsync(ct) : send).ConfigureAwait(false);
+                return session;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The write may outlive this caller. SendFrameAsync reports its failure to the connection.
+                _ = send.ContinueWith(
+                    static abandoned => _ = abandoned.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                throw;
+            }
+            catch (OperationCanceledException error) when (session.IsCancellationRequested)
+            {
+                throw new ConnectionException("The owning connection session has ended.", error);
+            }
+            catch (Exception error) when (error is not FitzException and not OperationCanceledException &&
+                !FitzRequestOutcome.WasNotSent(error) && ExceptionPolicy.IsRecoverable(error))
+            {
+                // Reported like a failed request. Part of the frame may have gone out.
+                throw new ConnectionException($"Sending message type {messageType} failed: {error.Message}", error);
+            }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        finally
         {
-            // The write may outlive this caller. SendFrameAsync reports its failure to the connection.
-            _ = send.ContinueWith(
-                static abandoned => _ = abandoned.Exception,
-                CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-            throw;
-        }
-        catch (OperationCanceledException error) when (session.IsCancellationRequested)
-        {
-            throw new ConnectionException("The owning connection session has ended.", error);
-        }
-        catch (Exception error) when (error is not FitzException and not OperationCanceledException &&
-            !FitzRequestOutcome.WasNotSent(error) && ExceptionPolicy.IsRecoverable(error))
-        {
-            // Reported like a failed request. Part of the frame may have gone out.
-            throw new ConnectionException($"Sending message type {messageType} failed: {error.Message}", error);
+            acquired?.Dispose();
         }
     }
 
     // Gives the slot back if there is nothing to send.
-    (ITransport Transport, CancellationToken Session, byte[] Frame, RpcSlot? Rpc) PrepareSend(
+    (ITransport Transport, CancellationToken Session, byte[] Frame, RpcSlot? Rpc, BufferBudget.Credit Credit) PrepareSend(
         ushort messageType,
-        ReadOnlySpan<byte> payload,
+        ReadOnlyMemory<byte> payload,
         bool correlate,
         CancellationToken? expectedSession,
-        RequestGate.Releaser slot
+        RequestGate.Releaser slot,
+        OneWayAdmission? oneWay
     )
     {
         try
         {
-            var (transport, session) = CaptureTransportSession(expectedSession);
-            var frame = EncodeRequestFrame(messageType, payload, 0, correlate ? NextCorrelationId() : 0UL);
-            return (transport, session, frame, correlate ? RpcSlot.TakenBy(messageType, payload) : null);
+            var (transport, session, frameLimit) = CaptureTransportSession(expectedSession);
+            var span = payload.Span;
+            RpcSlot? rpc = correlate ? RpcSlot.TakenBy(messageType, span) : null;
+            var (frame, credit) = EncodeRequestFrame(messageType, span, 0, correlate ? NextCorrelationId() : 0UL, frameLimit,
+                oneWay?.Control == true || UsesControlBudget(messageType));
+            return (transport, session, frame, rpc, credit);
         }
         catch
         {
             slot.Dispose();
+            throw;
+        }
+    }
+
+    // A cleanup acknowledgment is owed to the broker even when the one-way send queue is full.
+    internal async Task SendRpcCleanupAckAsync(ReadOnlyMemory<byte> correlationId, CancellationToken session)
+    {
+        ArgumentOutOfRangeException.ThrowIfNotEqual(correlationId.Length, RpcWire.CorrelationIdLength);
+        var started = _requestMetrics?.Start() ?? 0;
+        var (transport, _, frameLimit) = CaptureTransportSession(session);
+        Span<byte> payload = stackalloc byte[1 + RpcWire.CorrelationIdLength];
+        payload[0] = 3;
+        correlationId.Span.CopyTo(payload[1..]);
+        var charge = BufferBudget.FrameCharge(ValidateFramePayload(payload.Length, frameLimit));
+        var (credit, sharedAdmission) = AdmitRpcCleanup(charge, session);
+        byte[] frame;
+
+        try
+        {
+            frame = FrameCodec.Encode(MessageTypes.RpcCancel, payload, flags: 0, correlationId: 0, frameLimit);
+        }
+        catch
+        {
+            credit.Dispose();
+            sharedAdmission?.Dispose();
+            throw;
+        }
+
+        try
+        {
+            await SendFrameAsync(transport, frame, rpc: null, slot: default, onWriteAttempt: null, credit,
+                oneWay: sharedAdmission, onSession: null, session, ct: session).ConfigureAwait(false);
+            _requestMetrics?.Complete(MessageTypes.RpcCancel, started, "sent");
+        }
+        catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
+        {
+            _requestMetrics?.CompleteFailure(MessageTypes.RpcCancel, started, error);
+            throw;
+        }
+    }
+
+    (BufferBudget.Credit Credit, OneWayAdmission? SharedAdmission) AdmitRpcCleanup(long charge, CancellationToken session)
+    {
+        if (_rpcCleanupBudget.TryTake(charge, control: false, out var reserved))
+        {
+            return (reserved, null);
+        }
+
+        var admission = AdmitOneWay(control: true, session);
+
+        try
+        {
+            return (_sendBudget.Take(charge, control: true), admission);
+        }
+        catch
+        {
+            admission.Dispose();
             throw;
         }
     }
@@ -914,16 +1015,23 @@ sealed class FitzConnection : IAsyncDisposable
         RpcSlot? rpc,
         RequestGate.Releaser slot,
         Action? onWriteAttempt,
+        BufferBudget.Credit credit,
+        OneWayAdmission? oneWay,
+        Action<CancellationToken>? onSession,
         CancellationToken session,
         CancellationToken ct
     )
     {
+        using var frameCredit = credit;
+        using var admission = oneWay;
         // Before the write, because the answer can arrive before the write returns.
         if (rpc is { } held)
             _multiplexer.HoldRpcSlot(held, slot, session);
 
         try
         {
+            onSession?.Invoke(session);
+
             if (transport is ITrackedTransport tracked)
             {
                 var observer = onWriteAttempt is null ? WriteObserver.None : new WriteObserver(onWriteAttempt);
@@ -953,17 +1061,90 @@ sealed class FitzConnection : IAsyncDisposable
 
     // Adds the caller's trace context when the broker negotiated trace_context. A context that does
     // not fit is left off rather than failing the request.
-    byte[] EncodeRequestFrame(ushort messageType, ReadOnlySpan<byte> payload, byte flags, ulong correlationId)
+    (byte[] Frame, BufferBudget.Credit Credit) EncodeRequestFrame(
+        ushort messageType,
+        ReadOnlySpan<byte> payload,
+        byte flags,
+        ulong correlationId,
+        int frameLimit,
+        bool control
+    )
     {
-        if (Capabilities.SupportsCapability(TraceContextWire.Capability) &&
-            Activity.Current is { } activity &&
-            TraceContextWire.TryEncodeFrame(messageType, payload, flags, correlationId, activity, EffectiveFrameLimit) is { } traced)
+        var length = ValidateFramePayload(payload.Length, frameLimit);
+
+        if (Capabilities.SupportsCapability(TraceContextWire.Capability) && Activity.Current is { } activity &&
+            TraceContextWire.TryEncodeFrame(messageType, payload, flags, correlationId, activity, frameLimit,
+                _sendBudget, control, out var traceCredit) is { } traced)
         {
-            return traced;
+            return (traced, traceCredit);
         }
 
-        return FrameCodec.Encode(messageType, payload, flags, correlationId, EffectiveFrameLimit);
+
+        var credit = _sendBudget.Take(BufferBudget.FrameCharge(length), control);
+
+        try
+        {
+            return (FrameCodec.Encode(messageType, payload, flags, correlationId, frameLimit), credit);
+        }
+        catch
+        {
+            credit.Dispose();
+            throw;
+        }
     }
+
+    internal BinaryBufferWriter CreateWriter(bool control = false) =>
+        new(OutboundFrameLimit - FrameCodec.MaxHeaderSize, _sendBudget, control);
+
+    int OutboundFrameLimit => IsRequestSessionReady && !_connectionClosedToken.IsCancellationRequested
+        ? EffectiveFrameLimit : _config.MaxFrameSize;
+
+    internal bool TryReserveSendBuffer(long bytes, out BufferBudget.Credit credit) =>
+        _sendBudget.TryTake(bytes, control: false, out credit);
+
+    internal BufferBudget.Credit ReserveSendCopy(int payloadBytes, bool control = false)
+    {
+        ValidateFramePayload(payloadBytes, OutboundFrameLimit);
+        return _sendBudget.Take(payloadBytes, control);
+    }
+
+    static int ValidateFramePayload(int payloadBytes, int frameLimit)
+    {
+        var length = FrameCodec.MaxEncodedSize(payloadBytes);
+
+        if (length > frameLimit)
+            throw ProtocolException.BeforeSend($"Encoded frame length {length} exceeds the configured or negotiated frame limit.");
+
+
+        return length;
+    }
+
+    internal OneWayAdmission AdmitOneWay(bool control, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return new OneWayAdmission(_oneWayBudget.Take(1, control), control);
+    }
+
+    internal sealed class OneWayAdmission(BufferBudget.Credit credit, bool control) : IDisposable
+    {
+        int _owners = 1;
+        internal bool Control => control;
+
+        internal void Retain() => Interlocked.Increment(ref _owners);
+
+        public void Dispose()
+        {
+            if (Interlocked.Decrement(ref _owners) == 0)
+                credit.Dispose();
+        }
+    }
+
+    static bool UsesControlBudget(ushort messageType) =>
+        LaneOf(messageType) is RequestLane.Renewal or RequestLane.Cancellation or RequestLane.Settlement ||
+        messageType is MessageTypes.KvCommit or MessageTypes.KvRollback or MessageTypes.StreamCommit or MessageTypes.StreamRollback
+            or MessageTypes.RpcUnsubscribeWorker or MessageTypes.StreamUnsubscribe or MessageTypes.StreamReleaseReadFilter
+             or MessageTypes.KvUnsubscribe or MessageTypes.LeaseUnsubscribe
+            or MessageTypes.ScheduleUnsubscribe or MessageTypes.NoticeUnsubscribe or MessageTypes.NoticeUnsubscribeAll or MessageTypes.QueueUnsubscribe;
 
     internal int EffectiveFrameLimit
     {
@@ -1304,28 +1485,49 @@ sealed class FitzConnection : IAsyncDisposable
             Interlocked.Exchange(ref _nextCorrelationId, 0);
             SetState(ConnectionState.Authenticating);
             var receiveLoop = StartReceiveLoop(transport);
-            byte[] connectPayload;
-            using (var writer = new BinaryBufferWriter())
             {
-                writer.WriteU16(3);
-                writer.WriteU16(3);
-                writer.WriteU32(0);
-                writer.WriteString(token);
-                writer.WriteString(_config.ServiceName?.Trim() ?? string.Empty);
-                writer.WriteString("fitz-dotnet/" + FitzBuild.Version);
-                connectPayload = writer.Build();
-            }
-            connectPayload = ExtensionCodec.Encode(connectPayload, 1, ExtensionCodec.ClientCapabilities);
-            var connectFrame = FrameCodec.Encode(MessageTypes.Connect, connectPayload, ExtensionCodec.PresentFlag, 0, EffectiveFrameLimit);
+                var writer = CreateWriter(control: true);
+                byte[] frame;
+                BufferBudget.Credit frameCredit;
 
-            try
-            {
-                await transport.SendAsync(connectFrame, ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(connectPayload);
-                CryptographicOperations.ZeroMemory(connectFrame);
+                try
+                {
+                    writer.WriteU32(0); // Extension envelope's core length.
+                    writer.WriteU16(3);
+                    writer.WriteU16(3);
+                    writer.WriteU32(0);
+                    writer.WriteString(token);
+                    writer.WriteString(_config.ServiceName?.Trim() ?? string.Empty);
+                    writer.WriteString("fitz-dotnet/" + FitzBuild.Version);
+                    writer.FinishLengthPrefixed(0);
+                    writer.WriteU16(1);
+                    writer.WriteLengthPrefixed(ExtensionCodec.ClientCapabilities);
+                    (frame, frameCredit) = EncodeRequestFrame(
+                        MessageTypes.Connect, writer.WrittenSpan, ExtensionCodec.PresentFlag, 0, _config.MaxFrameSize, control: true);
+                }
+                finally
+                {
+                    writer.Dispose();
+                }
+
+
+                using var credit = frameCredit;
+
+                try
+                {
+                    if (transport is ITrackedTransport tracked)
+                    {
+                        await tracked.SendAsync(frame, WriteObserver.None, ct, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await transport.SendAsync(frame, ct).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(frame);
+                }
             }
 
 
@@ -1932,7 +2134,7 @@ sealed class FitzConnection : IAsyncDisposable
     bool TryDetachTransport(ITransport transport) =>
         ReferenceEquals(Interlocked.CompareExchange(ref _transport, null, transport), transport);
 
-    (ITransport Transport, CancellationToken Session) CaptureTransportSession(CancellationToken? expectedSession)
+    (ITransport Transport, CancellationToken Session, int FrameLimit) CaptureTransportSession(CancellationToken? expectedSession)
     {
         lock (_gate)
         {
@@ -1943,7 +2145,7 @@ sealed class FitzConnection : IAsyncDisposable
             if (session.IsCancellationRequested || (expectedSession is { } expected && expected != session))
                 throw ConnectionException.BeforeSend("The owning connection session has ended.");
 
-            return (transport, session);
+            return (transport, session, EffectiveFrameLimit);
         }
     }
 

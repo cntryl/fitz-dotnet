@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Unicode;
 using Cntryl.Fitz.Protocol;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Observability;
 
@@ -27,10 +28,25 @@ static class TraceContextWire
         ulong correlationId,
         Activity activity,
         int frameLimit
+    ) => TryEncodeFrame(messageType, payload, flags, correlationId, activity, frameLimit, null, false, out _);
+
+    internal static byte[]? TryEncodeFrame(
+        ushort messageType,
+        ReadOnlySpan<byte> payload,
+        byte flags,
+        ulong correlationId,
+        Activity activity,
+        int frameLimit,
+        BufferBudget? budget,
+        bool control,
+        out BufferBudget.Credit credit
     )
     {
+        credit = default;
+
         if (activity.IdFormat != ActivityIdFormat.W3C || activity.Id is not { } traceParent)
             return null;
+
 
         var traceState = activity.TraceStateString ?? string.Empty;
         var parentBytes = Encoding.UTF8.GetByteCount(traceParent);
@@ -46,6 +62,38 @@ static class TraceContextWire
         if ((long)FrameCodec.MaxHeaderSize + bodyLength > frameLimit)
             return null;
 
+        var length = FrameCodec.MaxHeaderSize + bodyLength;
+
+        if (budget is not null && !budget.TryTake(BufferBudget.FrameCharge(length), control, out credit))
+            return null;
+
+
+        try
+        {
+            return Encode(messageType, payload, flags, correlationId, traceParent, traceState, parentBytes, stateBytes,
+                (int)valueLength, hasExtensions, bodyLength);
+        }
+        catch
+        {
+            credit.Dispose();
+            throw;
+        }
+    }
+
+    static byte[] Encode(
+        ushort messageType,
+        ReadOnlySpan<byte> payload,
+        byte flags,
+        ulong correlationId,
+        string traceParent,
+        string traceState,
+        int parentBytes,
+        int stateBytes,
+        int valueLength,
+        bool hasExtensions,
+        int bodyLength
+    )
+    {
         var frame = GC.AllocateUninitializedArray<byte>(FrameCodec.MaxHeaderSize + bodyLength);
         BinaryPrimitives.WriteUInt16BigEndian(frame, messageType);
         frame[2] = (byte)(flags | ExtensionCodec.PresentFlag);

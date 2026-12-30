@@ -145,6 +145,35 @@ public sealed class RpcResponseAfterConnectionLossTests
         Assert.Empty(failures);
     }
 
+    [Fact]
+    public async Task ShouldSettleCancellationGivenPausedConsumerWhenConnectionCloses()
+    {
+        // Arrange
+        using var harness = new RpcCallHarness();
+        harness.OnRequest = () =>
+        {
+            harness.Respond(0, "one"u8);
+            harness.Respond(1, "two"u8);
+            return Task.CompletedTask;
+        };
+        var call = harness.Call();
+        await using var frames = call.GetAsyncEnumerator();
+        Assert.True(await frames.MoveNextAsync());
+
+        // Act
+        await harness.CloseConnectionAsync();
+        var outcome = await call.Cancellation.WaitAsync(TimeSpan.FromSeconds(5));
+        var hasSecond = await frames.MoveNextAsync();
+        var second = Encoding.UTF8.GetString(frames.Current.Body.Span);
+        var error = await Record.ExceptionAsync(async () => await frames.MoveNextAsync());
+
+        // Assert
+        Assert.Equal(RpcCancellationOutcome.ConnectionClosed, outcome);
+        Assert.True(hasSecond);
+        Assert.Equal("two", second);
+        Assert.IsType<ConnectionException>(error);
+    }
+
     static void AnswerThenClose(TestQueuedTransport transport)
     {
         var request = FrameCodec.DecodeStrict(transport.SentFrames[^1]);

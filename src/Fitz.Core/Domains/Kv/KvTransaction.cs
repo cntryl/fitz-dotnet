@@ -25,6 +25,8 @@ sealed class KvTransaction : IKvTransaction
     readonly ulong _txId;
     readonly SessionLatch _session;
     readonly SemaphoreSlim _finalizationGate = new(1, 1);
+    readonly BufferBudget _operationAdmission;
+    readonly BufferBudget _finalizationAdmission;
     readonly SemaphoreSlim _operationGate = new(1, 1);
     readonly CancellationTokenSource _closing = new();
     readonly CancellationToken _closingToken;
@@ -43,6 +45,9 @@ sealed class KvTransaction : IKvTransaction
     {
         _request = request;
         _context = context ?? HandleContext.Default;
+        var capacity = 1L + (_context.Connection?.MaxRequestQueueSize ?? ClientConfig.DefaultRequestQueueSize);
+        _operationAdmission = new BufferBudget(capacity);
+        _finalizationAdmission = new BufferBudget(capacity);
         _closingToken = _closing.Token;
         _route = route;
         _txId = txId;
@@ -68,6 +73,7 @@ sealed class KvTransaction : IKvTransaction
     async Task<KvGetResult> GetCoreAsync(ReadOnlyMemory<byte> key, CancellationToken ct)
     {
         ThrowIfClosed();
+        using var gate = await EnterOperationAsync(ct).ConfigureAwait(false);
         using var writer = Payload();
         writer.WriteLengthPrefixed(key.Span);
 
@@ -162,9 +168,10 @@ sealed class KvTransaction : IKvTransaction
     async Task DeleteCoreAsync(ReadOnlyMemory<byte> key, CancellationToken ct)
     {
         ThrowIfClosed();
+        using var gate = await EnterOperationAsync(ct).ConfigureAwait(false);
         using var writer = Payload();
         writer.WriteLengthPrefixed(key.Span);
-        await ExpectStatusAsync(MessageTypes.KvDelete, writer.WrittenMemory, "DELETE", ct).ConfigureAwait(false);
+        await SendStatusAsync(MessageTypes.KvDelete, writer.WrittenMemory, "DELETE", ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -177,10 +184,11 @@ sealed class KvTransaction : IKvTransaction
     async Task DeleteRangeCoreAsync(ReadOnlyMemory<byte> startKey, ReadOnlyMemory<byte> endKey, CancellationToken ct)
     {
         ThrowIfClosed();
+        using var gate = await EnterOperationAsync(ct).ConfigureAwait(false);
         using var writer = Payload();
         writer.WriteLengthPrefixed(startKey.Span);
         writer.WriteLengthPrefixed(endKey.Span);
-        await ExpectStatusAsync(MessageTypes.KvDeleteRange, writer.WrittenMemory, "DELETE_RANGE", ct).ConfigureAwait(false);
+        await SendStatusAsync(MessageTypes.KvDeleteRange, writer.WrittenMemory, "DELETE_RANGE", ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -194,6 +202,7 @@ sealed class KvTransaction : IKvTransaction
     {
         ArgumentNullException.ThrowIfNull(query);
         ThrowIfClosed();
+        using var gate = await EnterOperationAsync(ct).ConfigureAwait(false);
         using var writer = Payload();
         writer.WriteOptionalLengthPrefixed(query.StartKey);
         writer.WriteOptionalLengthPrefixed(query.EndKey);
@@ -333,14 +342,17 @@ sealed class KvTransaction : IKvTransaction
 
     async Task WriteAsync(ushort messageType, ReadOnlyMemory<byte> key, ReadOnlyMemory<byte> value, string operation, CancellationToken ct)
     {
+        using var gate = await EnterOperationAsync(ct).ConfigureAwait(false);
         using var writer = Payload();
         writer.WriteLengthPrefixed(key.Span);
         writer.WriteLengthPrefixed(value.Span);
-        await ExpectStatusAsync(messageType, writer.WrittenMemory, operation, ct).ConfigureAwait(false);
+        await SendStatusAsync(messageType, writer.WrittenMemory, operation, ct).ConfigureAwait(false);
     }
 
     async Task FinalizeAsync(ushort messageType, string operation, CancellationToken ct, KvDurability? durability = null)
     {
+        using var admission = _finalizationAdmission.Take(1);
+
         if (!await _finalizationGate.TryEnterAsync(_closingToken, ct).ConfigureAwait(false))
         {
             // Disposal is rolling the transaction back, which is what a rollback asked for.
@@ -350,11 +362,13 @@ sealed class KvTransaction : IKvTransaction
             throw ClosedException();
         }
 
+
         try
         {
             ThrowIfClosed();
+            using var gate = await EnterOperationAsync(ct, finalizing: true).ConfigureAwait(false);
             using var writer = FinalizationPayload(durability);
-            await ExpectStatusAsync(messageType, writer.WrittenMemory, operation, ct, ensureOpen: false).ConfigureAwait(false);
+            await SendStatusAsync(messageType, writer.WrittenMemory, operation, ct).ConfigureAwait(false);
             MarkClosed();
         }
         finally
@@ -363,36 +377,7 @@ sealed class KvTransaction : IKvTransaction
         }
     }
 
-    BinaryBufferWriter FinalizationPayload(KvDurability? durability)
-    {
-        var writer = Payload();
-
-        if (durability is { } persistence)
-        {
-            writer.WriteU8((byte)persistence);
-        }
-
-        return writer;
-    }
-
-    async Task ExpectStatusAsync(ushort messageType, ReadOnlyMemory<byte> payload, string operation, CancellationToken ct, bool ensureOpen = true)
-    {
-        await EnterOperationAsync(ct).ConfigureAwait(false);
-
-        try
-        {
-            if (ensureOpen)
-            {
-                ThrowIfClosed();
-            }
-
-            await SendStatusAsync(messageType, payload, operation, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _operationGate.Release();
-        }
-    }
+    BinaryBufferWriter FinalizationPayload(KvDurability? durability) => Payload(control: true, durability);
 
     // Callers hold the operation gate, or have drained it during disposal.
     async Task SendStatusAsync(ushort messageType, ReadOnlyMemory<byte> payload, string operation, CancellationToken ct)
@@ -406,46 +391,69 @@ sealed class KvTransaction : IKvTransaction
         }
     }
 
-    async Task EnterOperationAsync(CancellationToken ct)
+    async ValueTask<OperationSlot> EnterOperationAsync(CancellationToken ct, bool finalizing = false)
     {
-        if (!await _operationGate.TryEnterAsync(_closingToken, ct).ConfigureAwait(false))
-            throw ClosedException();
+        ThrowIfClosed();
+        ct.ThrowIfCancellationRequested();
+        var credit = finalizing ? default : _operationAdmission.Take(1);
+
+        try
+        {
+            if (!await _operationGate.TryEnterAsync(_closingToken, ct).ConfigureAwait(false))
+                throw ClosedException();
+
+            if (_session.IsClosed)
+            {
+                _operationGate.Release();
+                throw ClosedException();
+            }
+
+            return new OperationSlot(_operationGate, credit);
+        }
+        catch
+        {
+            credit.Dispose();
+            throw;
+        }
     }
 
-    async ValueTask<ReadOnlyMemory<byte>> RequestWithRetryAsync(
+    ValueTask<ReadOnlyMemory<byte>> RequestWithRetryAsync(
         RetryOperation operation,
         ushort messageType,
         ReadOnlyMemory<byte> payload,
         CancellationToken ct
-    )
+    ) =>
+        _retryRequest is null ? _request(messageType, payload, ct) : _retryRequest(operation, messageType, payload, ct);
+
+    BinaryBufferWriter Payload(bool control = false, KvDurability? durability = null)
     {
-        await EnterOperationAsync(ct).ConfigureAwait(false);
+        var writer = _context.CreateWriter(control);
 
         try
         {
-            ThrowIfClosed();
+            writer.WriteU64(_txId);
+            writer.WriteString(_route);
 
-            if (_retryRequest is null)
-            {
-                return await _request(messageType, payload, ct).ConfigureAwait(false);
-            }
+            if (durability is { } persistence)
+                writer.WriteU8((byte)persistence);
 
 
-            return await _retryRequest(operation, messageType, payload, ct).ConfigureAwait(false);
+            return writer;
         }
-        finally
+        catch
         {
-            _operationGate.Release();
+            writer.Dispose();
+            throw;
         }
     }
 
-    // Every transaction request starts with the transaction id and route.
-    BinaryBufferWriter Payload()
+    readonly struct OperationSlot(SemaphoreSlim gate, BufferBudget.Credit credit) : IDisposable
     {
-        var writer = new BinaryBufferWriter();
-        writer.WriteU64(_txId);
-        writer.WriteString(_route);
-        return writer;
+        public void Dispose()
+        {
+            credit.Dispose();
+            gate.Release();
+        }
     }
 
     void ThrowIfClosed()

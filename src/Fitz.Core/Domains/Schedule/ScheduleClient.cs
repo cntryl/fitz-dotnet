@@ -1,4 +1,3 @@
-using System.Text;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Observability;
 using Cntryl.Fitz.Protocol;
@@ -15,6 +14,7 @@ namespace Cntryl.Fitz.Domains.Schedule;
 /// </remarks>
 sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
 {
+    readonly FitzConnection? _connection;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>> _request;
     bool _disposed;
     readonly FitzObservabilityOptions? _observability;
@@ -29,6 +29,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
             connection.SubscriptionBufferCapacity,
             connection.Time)
     {
+        _connection = connection;
         _observability = connection.Observability;
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
@@ -87,7 +88,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
         }
 
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         writer.WriteString(cron);
         writer.WriteU8((byte)deliveryMode);
@@ -140,7 +141,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(entries);
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteU32(checked((uint)entries.Count));
 
         foreach (var entry in entries)
@@ -174,7 +175,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
     async Task<ScheduleListPage> ListCoreAsync(string? continuation, ulong? limit, CancellationToken ct)
     {
         ThrowIfDisposed();
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteU8(continuation is null ? (byte)0 : (byte)1);
 
         if (continuation is not null)
@@ -254,7 +255,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
         ThrowIfDisposed();
         ValidateScheduleRoute(route, nameof(route));
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         var reader = await RequestSuccessAsync(MessageTypes.ScheduleCancel, writer.WrittenMemory, "CANCEL", ct).ConfigureAwait(false);
 
@@ -269,57 +270,25 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
     {
         ThrowIfDisposed();
 
-        if (!RouteValidation.IsRegistrationPattern(selector, "schedule", 4))
-        {
-            throw new ArgumentException($"pattern '{selector}' must use whole-segment wildcards and match a four-segment schedule route", nameof(selector));
-        }
-
-        // The broker has no selector filter on LIST, so this pages in route order and filters
-        // locally until no later route can match. Every cursor must be new: a repeated one would
-        // page forever.
-
-        const ulong pageSize = 1000;
+        const int maxEntries = 10_000;
+        const long maxBytes = 64L * 1024 * 1024;
         var entries = new List<ScheduleEntry>();
-        var seenCursors = new HashSet<string>(StringComparer.Ordinal);
-        string? continuation = null;
+        var retained = 0L;
 
-        while (true)
+        await foreach (var entry in this.EnumerateBySelectorAsync(selector, ct).ConfigureAwait(false))
         {
-            var page = await ListAsync(continuation, pageSize, ct).ConfigureAwait(false);
-            entries.AddRange(page.Entries.Where(entry => RouteValidation.MatchesPattern(entry.Route, selector)));
+            retained += 128L + entry.Payload.Length + 2L * (entry.Route.Length + (long)entry.Cron.Length + (entry.Id?.Length ?? 0));
 
-            if (!page.HasMore || (page.Entries.Count > 0 && IsPastSelector(page.Entries[page.Entries.Count - 1].Route, selector)))
-            {
-                return entries;
-            }
+            if (entries.Count == maxEntries || retained > maxBytes)
+                throw new ScheduleException("Selector results exceeded the list limit. Use EnumerateBySelectorAsync to stream them.", "LIST_RESULT_LIMIT_EXCEEDED");
 
-            if (page.Entries.Count == 0)
-                throw new ScheduleException("LIST returned an empty page with another cursor", "LIST_INVALID_RESPONSE");
 
-            if (page.Continuation is not { } next || !seenCursors.Add(next))
-                throw new ScheduleException("LIST returned a missing or repeated cursor", "LIST_INVALID_RESPONSE");
-
-            continuation = next;
+            entries.Add(entry);
         }
+
+
+        return entries;
     }
-
-    // LIST orders entries by the bytes of their route. Every match starts with the text before the
-    // first wildcard, so nothing after the routes with that prefix can match.
-    static bool IsPastSelector(string route, string selector)
-    {
-        var wildcard = selector.IndexOf('*', StringComparison.Ordinal);
-
-        if (wildcard < 0)
-            return CompareRoutes(route, selector) >= 0;
-
-        var prefix = selector[..wildcard];
-        return !route.StartsWith(prefix, StringComparison.Ordinal) && CompareRoutes(route, prefix) > 0;
-    }
-
-    // Ordinal string comparison orders UTF-16 code units, which differs from the broker's order for
-    // characters outside the basic plane.
-    static int CompareRoutes(string left, string right) =>
-        Encoding.UTF8.GetBytes(left).AsSpan().SequenceCompareTo(Encoding.UTF8.GetBytes(right));
 
     /// <inheritdoc />
     public Task<ScheduleSubscription> SubscribeAsync(
@@ -363,7 +332,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
 
     async Task<ulong> SubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
 
         var response = await session.RequestAsync(_request, MessageTypes.ScheduleSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
@@ -394,7 +363,7 @@ sealed class ScheduleClient : IScheduleClient, IAsyncDisposable
 
     async Task UnsubscribeWireCoreAsync(string route, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
         writer.WriteString(route);
 
         var response = await session.RequestAsync(_request, MessageTypes.ScheduleUnsubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);

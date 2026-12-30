@@ -93,11 +93,15 @@ public sealed class InMemoryKvClient : IKvClient
     readonly Dictionary<string, RouteState> _routes = [with(StringComparer.Ordinal)];
     readonly Dictionary<string, InMemoryKvTransaction> _writers = [with(StringComparer.Ordinal)];
     readonly HashSet<InMemoryKvTransaction> _openTransactions = [with(ReferenceEqualityComparer.Instance)];
-    readonly List<OperationEntry> _operations = [];
+    readonly Queue<(OperationEntry Entry, long Bytes)> _operations = new();
+    readonly int _operationHistoryCapacity;
+    readonly long _maxOperationHistoryBytes;
+    long _operationHistoryBytes;
+    long _droppedOperationCount;
     readonly List<FaultEntry> _faults = [];
     readonly Dictionary<long, SubscriptionEntry> _subscriptions = [];
     readonly int? _scanPageSize;
-    readonly int? _subscriptionBufferCapacity;
+    readonly int _subscriptionBufferCapacity;
     readonly int _maxFrameSize;
     long _nextSubscriptionId;
     long _nextTransactionId;
@@ -137,7 +141,11 @@ public sealed class InMemoryKvClient : IKvClient
 
 
         _scanPageSize = options.ScanPageSize;
-        _subscriptionBufferCapacity = options.SubscriptionBufferCapacity;
+        ArgumentOutOfRangeException.ThrowIfNegative(options.OperationHistoryCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxOperationHistoryBytes);
+        _subscriptionBufferCapacity = options.SubscriptionBufferCapacity ?? 256;
+        _operationHistoryCapacity = options.OperationHistoryCapacity;
+        _maxOperationHistoryBytes = options.MaxOperationHistoryBytes;
         _maxFrameSize = options.MaxFrameSize;
     }
 
@@ -148,8 +156,18 @@ public sealed class InMemoryKvClient : IKvClient
         {
             lock (_gate)
             {
-                return _operations.Select(static operation => operation.ToPublic()).ToArray();
+                return _operations.Select(static operation => operation.Entry.ToPublic()).ToArray();
             }
+        }
+    }
+
+    /// <summary>Operation records evicted or skipped since the history was last cleared.</summary>
+    public long DroppedOperationCount
+    {
+        get
+        {
+            lock (_gate)
+                return _droppedOperationCount;
         }
     }
 
@@ -266,26 +284,42 @@ public sealed class InMemoryKvClient : IKvClient
         }
 
         ct.ThrowIfCancellationRequested();
-        var batch = CloneBatch([.. requests]);
+        // Validate each broker-sized request before cloning any data into history.
+        var historyBytes = 128L + 2L * requests[0].Route.Length;
+        var frameBytes = (long)sizeof(uint);
 
-        // The real client sends a larger batch as several requests, each limited to one frame.
-        foreach (var page in batch.Chunk(BrokerMaxBatchItems))
+        for (var i = 0; i < requests.Count; i++)
         {
-            ValidateFrame(sizeof(uint) + page.Sum(static request =>
-                (long)sizeof(int) + Encoding.UTF8.GetByteCount(request.Route) + sizeof(int) + request.Key.Length));
+            var request = requests[i];
+            historyBytes += 64L + 2L * request.Route.Length + request.Key.Length;
+            frameBytes += 2L * sizeof(uint) + Encoding.UTF8.GetByteCount(request.Route) + request.Key.Length;
+            ValidateFrame(frameBytes);
+
+            if ((i + 1) % BrokerMaxBatchItems == 0)
+                frameBytes = sizeof(uint);
         }
+
 
         lock (_gate)
         {
-            _operations.Add(new OperationEntry(
-                null, KvTestOperation.GetBatch, batch[0].Route, null, null, null, null, null, null, batch));
-
-            if (TakeFault(KvTestOperation.GetBatch, [.. batch.Select(static request => request.Route)]) is { } fault)
+            if (ReserveHistory(historyBytes))
             {
-                throw fault;
+                _operations.Enqueue((new OperationEntry(
+                    null, KvTestOperation.GetBatch, requests[0].Route, null, null, null, null, null, null,
+                    CloneBatch(requests)), historyBytes));
+                _operationHistoryBytes += historyBytes;
             }
 
-            return Array.AsReadOnly(Array.ConvertAll(batch, request => Read(request.Route, request.Key)));
+            if (TakeFault(KvTestOperation.GetBatch, requests.Select(static request => request.Route)) is { } fault)
+                throw fault;
+
+            var results = new KvGetResult[requests.Count];
+
+            for (var i = 0; i < results.Length; i++)
+                results[i] = Read(requests[i].Route, requests[i].Key);
+
+
+            return Array.AsReadOnly(results);
         }
     }
 
@@ -328,6 +362,8 @@ public sealed class InMemoryKvClient : IKvClient
         lock (_gate)
         {
             _operations.Clear();
+            _operationHistoryBytes = 0;
+            _droppedOperationCount = 0;
         }
     }
 
@@ -351,6 +387,8 @@ public sealed class InMemoryKvClient : IKvClient
         {
             _routes.Clear();
             _operations.Clear();
+            _operationHistoryBytes = 0;
+            _droppedOperationCount = 0;
             _faults.Clear();
             _writers.Clear();
             _openTransactions.Clear();
@@ -558,18 +596,12 @@ public sealed class InMemoryKvClient : IKvClient
         operation();
     }
 
-    Channel<KvNotification> CreateSubscriptionChannel() => _subscriptionBufferCapacity is { } capacity
-        ? Channel.CreateBounded<KvNotification>(new BoundedChannelOptions(capacity)
+    Channel<KvNotification> CreateSubscriptionChannel() =>
+        Channel.CreateBounded<KvNotification>(new BoundedChannelOptions(_subscriptionBufferCapacity)
         {
             SingleReader = false,
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.Wait,
-            AllowSynchronousContinuations = false,
-        })
-        : Channel.CreateUnbounded<KvNotification>(new UnboundedChannelOptions
-        {
-            SingleReader = false,
-            SingleWriter = false,
             AllowSynchronousContinuations = false,
         });
 
@@ -658,22 +690,39 @@ public sealed class InMemoryKvClient : IKvClient
         KvDurability? durability
     )
     {
-        _operations.Add(new OperationEntry(
-            transactionId,
-            operation,
-            route,
-            durability,
-            mode,
-            key?.ToArray(),
-            value?.ToArray(),
-            endKey?.ToArray(),
-            CloneQuery(scanQuery),
-            null));
+        var bytes = 128L + 2L * route.Length + (key?.Length ?? 0) + (value?.Length ?? 0) +
+            (endKey?.Length ?? 0) + (scanQuery?.StartKey?.Length ?? 0) + (scanQuery?.EndKey?.Length ?? 0);
+
+        if (ReserveHistory(bytes))
+        {
+            _operations.Enqueue((new OperationEntry(transactionId, operation, route, durability, mode,
+                key?.ToArray(), value?.ToArray(), endKey?.ToArray(), CloneQuery(scanQuery), null), bytes));
+            _operationHistoryBytes += bytes;
+        }
+
+
         return TakeFault(operation, [route]);
     }
 
+    bool ReserveHistory(long bytes)
+    {
+        if (_operationHistoryCapacity == 0 || bytes > _maxOperationHistoryBytes)
+        {
+            _droppedOperationCount++;
+            return false;
+        }
+
+        while (_operations.Count == _operationHistoryCapacity || bytes > _maxOperationHistoryBytes - _operationHistoryBytes)
+        {
+            _operationHistoryBytes -= _operations.Dequeue().Bytes;
+            _droppedOperationCount++;
+        }
+
+        return true;
+    }
+
     // Removes the first queued fault for this operation on any of these routes. The caller holds _gate.
-    Exception? TakeFault(KvTestOperation operation, string[] routes)
+    Exception? TakeFault(KvTestOperation operation, IEnumerable<string> routes)
     {
         var index = _faults.FindIndex(fault =>
             fault.Operation == operation &&
@@ -876,8 +925,15 @@ public sealed class InMemoryKvClient : IKvClient
             EndKey = CloneMemory(query.EndKey),
         };
 
-    static KvGetBatchRequest[] CloneBatch(KvGetBatchRequest[] requests) =>
-        Array.ConvertAll(requests, static request => new KvGetBatchRequest(request.Route, request.Key.ToArray()));
+    static KvGetBatchRequest[] CloneBatch(IReadOnlyList<KvGetBatchRequest> requests)
+    {
+        var copy = new KvGetBatchRequest[requests.Count];
+
+        for (var i = 0; i < copy.Length; i++)
+            copy[i] = new KvGetBatchRequest(requests[i].Route, requests[i].Key.ToArray());
+
+        return copy;
+    }
 
     static ReadOnlyMemory<byte>? CloneMemory(ReadOnlyMemory<byte>? value) =>
         value.HasValue ? new ReadOnlyMemory<byte>(value.Value.ToArray()) : null;

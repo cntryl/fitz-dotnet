@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Bound SDK send and receive buffers to 64 MiB each by default, with connection options for both limits.
+- Release Stream sequence state on local withdrawal and detach paused RPC calls on disconnect. Accepted RPC replies remain readable.
+- Stream large schedule selector results with `EnumerateBySelectorAsync`. Bound collected schedule results, lease inventories, and in-memory KV test history.
+- When the receive buffer is full, discard the unread messages of the consumers that hold the most instead of failing healthy subscriptions.
+- Lease observers become ready again while leases keep changing after route tracking filled, and `Updates` reports what changed meanwhile. It ends with `SubscriptionBackpressureException` if the latest change cannot be buffered.
+- An RPC worker's final error waits for room in a full send queue instead of being dropped.
+
 ## 4.7.3
 
 - Reuse negotiated Stream READ filter registrations across replay and follow. The client bounds each session cache and uses inline filters when registration is unavailable. (#175)

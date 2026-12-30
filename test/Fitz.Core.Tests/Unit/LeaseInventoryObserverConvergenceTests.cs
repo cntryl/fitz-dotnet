@@ -162,6 +162,107 @@ public sealed class LeaseInventoryObserverConvergenceTests
         }
     }
 
+    [Fact]
+    public async Task ShouldRebuildGivenRouteBudgetOverflowDuringListWithoutResubscribing()
+    {
+        // Arrange
+        const string added = "lease://acme/renderers/new";
+        var broker = new InventoryBroker();
+        var time = new ManualTimeProvider();
+        await using var client = broker.CreateClient(time);
+        await using var observer = await client.ObserveAsync(Pattern, Options with { MaxPendingRouteBytes = 64 + 2L * Route.Length });
+        broker.AfterSnapshot = list =>
+        {
+            if (list == 2)
+            {
+                broker.Held = [Route, added];
+                broker.Notify(added);
+            }
+        };
+
+        // Act
+        broker.Notify(Route);
+        await AdvanceUntilAsync(time, () => observer.IsReady && observer.View.ContainsKey(added));
+
+        // Assert
+        Assert.Equal(2, observer.View.Count);
+        Assert.Equal(1, broker.Subscribes);
+        Assert.Equal(3, broker.Lists);
+    }
+
+    [Fact]
+    public async Task ShouldBecomeReadyGivenChangeDuringEveryListAfterRouteBudgetOverflow()
+    {
+        // Arrange
+        const string added = "lease://acme/renderers/new";
+        var broker = new InventoryBroker();
+        var time = new ManualTimeProvider();
+        await using var client = broker.CreateClient(time);
+        await using var observer = await client.ObserveAsync(Pattern, Options with { MaxPendingRouteBytes = 64 + 2L * Route.Length });
+        broker.AfterSnapshot = list =>
+        {
+            broker.Held = [Route, added];
+            broker.Notify(list == 2 ? added : Route);
+        };
+
+        // Act
+        broker.Notify(Route);
+        await AdvanceUntilAsync(time, () => observer.IsReady && observer.View.ContainsKey(added));
+
+        // Assert
+        Assert.Equal(2, observer.View.Count);
+        Assert.Equal(1, broker.Subscribes);
+    }
+
+    [Fact]
+    public async Task ShouldReportEveryDifferenceGivenRouteBudgetOverflowWhenRebuilt()
+    {
+        // Arrange
+        const string added = "lease://acme/renderers/new";
+        const string released = "lease://acme/renderers/old";
+        const string unchanged = "lease://acme/renderers/same";
+        var broker = new InventoryBroker { Held = [released, unchanged] };
+        var time = new ManualTimeProvider();
+        await using var client = broker.CreateClient(time);
+        await using var observer = await client.ObserveAsync(Pattern, Options with { MaxPendingRouteBytes = 64 + 2L * Route.Length });
+        var updates = Collect(observer);
+        broker.AfterSnapshot = list =>
+        {
+            if (list == 2)
+            {
+                broker.Held = [Route, added, unchanged];
+                broker.Notify(added);
+                broker.Notify(released);
+            }
+        };
+
+        // Act
+        broker.Notify(Route);
+        await AdvanceUntilAsync(time, () => updates.Count >= 3);
+
+        // Assert
+        Assert.Equal([Route, added, released], updates.Select(static update => update.Route).Order(StringComparer.Ordinal));
+        Assert.Null(updates.Single(static update => update.Route == released).Item);
+        Assert.All(updates.Where(static update => update.Route != released), static update => Assert.NotNull(update.Item));
+    }
+
+    [Fact]
+    public async Task ShouldRejectBootstrapGivenInventoryOverSnapshotBudget()
+    {
+        // Arrange
+        var broker = new InventoryBroker { Held = [Route] };
+        await using var client = broker.CreateClient(new ManualTimeProvider());
+
+        // Act
+        var error = await Record.ExceptionAsync(async () =>
+        {
+            await using var observer = await client.ObserveAsync(Pattern, new LeaseObserveOptions { MaxSnapshotBytes = 1 });
+        });
+
+        // Assert
+        Assert.Equal("INVENTORY_LIMIT_EXCEEDED", Assert.IsType<LeaseException>(error).Code);
+    }
+
     sealed class InventoryBroker
     {
         const ulong SubscriptionId = 5;

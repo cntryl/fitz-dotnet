@@ -13,7 +13,7 @@ public sealed class SubscriptionChannelTests
         // Act
         for (var i = 0; i < 20_000; i++)
         {
-            var channel = new SubscriptionChannel<int>(capacity: 8);
+            using var channel = new SubscriptionChannel<int>(capacity: 8);
             using var start = new Barrier(2);
             var closing = Task.Run(() =>
             {
@@ -36,7 +36,7 @@ public sealed class SubscriptionChannelTests
     public async Task ShouldReportBackpressureGivenFullBufferWhenPosting()
     {
         // Arrange
-        var channel = new SubscriptionChannel<int>(capacity: 1);
+        using var channel = new SubscriptionChannel<int>(capacity: 1);
         channel.PostNotification(1);
 
         // Act

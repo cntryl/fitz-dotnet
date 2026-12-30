@@ -25,6 +25,7 @@ sealed class AbandonableRequest
     readonly FitzConnection _connection;
     readonly ushort _messageType;
     readonly byte[] _payload;
+    readonly BufferBudget.Credit _credit;
     readonly TimeSpan _extraResponseTime;
     readonly Func<ReadOnlyMemory<byte>, SessionResponse, Task> _release;
     readonly TaskCompletionSource<SessionResponse> _reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -40,17 +41,20 @@ sealed class AbandonableRequest
     /// <param name="payload">Request payload, which must stay unchanged after the caller has left.</param>
     /// <param name="extraResponseTime">How long the broker may deliberately hold the request.</param>
     /// <param name="release">Undoes what the reply opened. Receives the request payload and the reply.</param>
+    /// <param name="credit">The reservation for the payload copy.</param>
     internal AbandonableRequest(
         FitzConnection connection,
         ushort messageType,
         byte[] payload,
         TimeSpan extraResponseTime,
+        BufferBudget.Credit credit,
         Func<ReadOnlyMemory<byte>, SessionResponse, Task> release
     )
     {
         _connection = connection;
         _messageType = messageType;
         _payload = payload;
+        _credit = credit;
         _extraResponseTime = extraResponseTime;
         _release = release;
     }
@@ -69,7 +73,12 @@ sealed class AbandonableRequest
 
     async Task<SessionResponse> SendCancelableAsync(CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
+        if (ct.IsCancellationRequested)
+        {
+            _credit.Dispose();
+            ct.ThrowIfCancellationRequested();
+        }
+
         _ = RunAsync();
         using var cancellation = ct.UnsafeRegister(static (state, token) => ((AbandonableRequest)state!).Cancel(token), this);
         return await _reply.Task.ConfigureAwait(false);
@@ -77,6 +86,7 @@ sealed class AbandonableRequest
 
     async Task RunAsync()
     {
+        using var credit = _credit;
         var time = _connection.Time;
         using var payload = new SendSignal(this);
         using var lifetime = new CancellationTokenSource(Timeout.InfiniteTimeSpan, time);

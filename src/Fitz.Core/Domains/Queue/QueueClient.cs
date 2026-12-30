@@ -44,7 +44,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         _requestWithFlags = connection.RequestWithFlagsAsync;
         _connection = connection;
         _observability = connection.Observability;
-        _handleContext = new HandleContext(connection.Time, _observability, id => connection.Capabilities.SupportsCapability(id));
+        _handleContext = new HandleContext(connection.Time, _observability, id => connection.Capabilities.SupportsCapability(id), connection);
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -138,7 +138,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         }
 
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         writer.WriteLengthPrefixed(body.Span);
 
@@ -163,6 +163,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
             var ttl = new byte[4];
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(ttl, ttlHours);
+            using var extendedCredit = _connection?.ReserveSendCopy(ExtensionCodec.EncodedLength(writer.WrittenCount, ttl.Length));
             var extended = ExtensionCodec.Encode(writer.WrittenMemory.Span, 1, ttl);
             response = await _requestWithFlags(MessageTypes.QueueEnqueue, extended, ExtensionCodec.PresentFlag, ct).ConfigureAwait(false);
         }
@@ -257,7 +258,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
         CancellationToken ct
     )
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         writer.WriteU64(leaseSeconds);
         writer.WriteU8((byte)(batchSize > 0 ? 1 : 0));
@@ -423,7 +424,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
     async Task<ulong> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
 
         var response = await session.RequestAsync(_request, MessageTypes.QueueSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
@@ -453,7 +454,7 @@ sealed class QueueClient : IQueueClient, IAsyncDisposable
 
     async Task UnsubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
 
         var response = await session.RequestAsync(_request, MessageTypes.QueueUnsubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);

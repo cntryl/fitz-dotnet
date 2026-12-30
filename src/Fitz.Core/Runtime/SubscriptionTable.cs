@@ -1,9 +1,13 @@
+using System.Buffers.Binary;
 using System.Runtime.ExceptionServices;
-using System.Threading.Channels;
 using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Observability;
 
 namespace Cntryl.Fitz.Runtime;
+
+readonly record struct SubscriptionAck(ulong Id, bool TrackSequence = false, ulong? NextSequence = null);
+
+delegate Task<SubscriptionAck> SubscribeSequencedWire(string pattern, SubscriptionSession session, CancellationToken ct);
 
 /// <summary>Registers a pattern with the broker and returns its subscription identifier.</summary>
 /// <param name="pattern">The route or pattern to subscribe.</param>
@@ -142,7 +146,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     readonly Func<ushort, Action<ReadOnlyMemory<byte>>, IDisposable>? _registerNotificationHandler;
     readonly AsyncHandlerDispatch? _dispatchAsyncHandler;
     readonly TimeProvider _time;
-    readonly SubscribeWire _subscribe;
+    readonly SubscribeWire? _subscribe;
+    readonly SubscribeSequencedWire? _subscribeSequenced;
     readonly UnsubscribeWire _unsubscribe;
     readonly NotificationDecoder<TNotification> _decode;
     readonly NotificationActivationBuffer<TNotification> _activationBuffer;
@@ -178,6 +183,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
     /// <param name="decode">Decodes NOTIFY frames.</param>
     /// <param name="timeProvider">The clock for overflow cleanup budgets; the system clock by default.</param>
     /// <param name="maxConcurrentChanges">Upper bound for distinct patterns changing concurrently.</param>
+    /// <param name="subscribeSequenced">Subscribes and returns optional sequence information.</param>
     internal SubscriptionTable(
         object owner,
         string domain,
@@ -185,11 +191,12 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         Func<ushort, Action<ReadOnlyMemory<byte>>, IDisposable>? registerNotificationHandler,
         AsyncHandlerDispatch? dispatchAsyncHandler,
         int bufferCapacity,
-        SubscribeWire subscribe,
+        SubscribeWire? subscribe,
         UnsubscribeWire unsubscribe,
         NotificationDecoder<TNotification> decode,
         TimeProvider? timeProvider = null,
-        int maxConcurrentChanges = 1
+        int maxConcurrentChanges = 1,
+        SubscribeSequencedWire? subscribeSequenced = null
     )
     {
         _owner = owner;
@@ -200,6 +207,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         _dispatchAsyncHandler = dispatchAsyncHandler;
         BufferCapacity = bufferCapacity;
         _subscribe = subscribe;
+        _subscribeSequenced = subscribeSequenced;
         _unsubscribe = unsubscribe;
         _decode = decode;
         _maxConcurrentChanges = maxConcurrentChanges;
@@ -245,10 +253,12 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
         Action<TNotification>? preDispatch,
         CancellationToken ct
-    )
+    ) where TSubscription : SubscriptionHandle
     {
         var (binding, reader) = await SubscribeCoreAsync(pattern, handler: null, preDispatch, bestEffort: false, ct).ConfigureAwait(false);
-        return create(pattern, reader.ReadAllAsync(CancellationToken.None), binding.Unsubscribe, binding.Completion, _time);
+        var handle = create(pattern, reader.ReadAllAsync(CancellationToken.None), binding.Unsubscribe, binding.Completion, _time);
+        handle.SetBufferedNotificationCleanup(reader.Discard);
+        return handle;
     }
 
     /// <summary>The clock that bounds subscription cleanup, for handles built outside the table.</summary>
@@ -258,7 +268,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         string pattern,
         BufferedSubscriptionFactory<TNotification, TSubscription> create,
         CancellationToken ct
-    ) =>
+    ) where TSubscription : SubscriptionHandle =>
         SubscribeBufferedAsync(pattern, create, preDispatch: null, ct);
 
     /// <summary>Subscribes a callback to a pattern.</summary>
@@ -284,7 +294,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         return binding;
     }
 
-    async Task<(SubscriptionBinding Binding, ChannelReader<TNotification> Reader)> SubscribeCoreAsync(
+    async Task<(SubscriptionBinding Binding, BufferedChannel<TNotification> Reader)> SubscribeCoreAsync(
         string pattern,
         Func<TNotification, CancellationToken, ValueTask>? handler,
         Action<TNotification>? preDispatch,
@@ -302,7 +312,8 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             token => UnsubscribeAndDropAsync(pattern, handleId, token),
             preDispatch,
             _time,
-            directReader: handler is null);
+            directReader: handler is null,
+            budget: _connection?.ReceiveBudget);
         ValueTask Unsubscribe(CancellationToken token) => bestEffort || token == Abandoned
             ? UnsubscribeAndDropAsync(pattern, handleId, token)
             : UnsubscribeAsync(pattern, handleId, token);
@@ -322,7 +333,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 SubscriptionPump.Start(registration, handler, _dispatchAsyncHandler, onDrop, isClosing);
             }
 
-            var reader = registration.Channel.Reader;
+            var reader = registration.Buffer;
             registration = null;
             return (binding, reader);
         }
@@ -487,12 +498,13 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                     started = true;
                 }
 
-                id = await _subscribe(pattern, session, _closingToken).ConfigureAwait(false);
+                var ack = await SubscribeOnWireAsync(pattern, session, _closingToken).ConfigureAwait(false);
+                id = ack.Id;
 
                 lock (_gate)
                 {
                     EnsureActivationCurrent(group, session);
-                    group.Publish(id, session.Closed);
+                    group.Publish(ack, session.Closed);
                     var error = _activationBuffer.Take(id, out var frames);
 
                     if (group.Count > 0)
@@ -503,14 +515,34 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                         if (error is not null)
                         {
                             activationDrops += frames?.Count ?? 0;
+                            NotificationActivationBuffer<TNotification>.Discard(frames);
 
                             foreach (var handle in handles)
                                 _ = handle.FailAsync(error);
                         }
                         else if (frames is not null)
                         {
-                            foreach (var frame in frames)
-                                deliveryDrops += Deliver(handles, frame);
+                            try
+                            {
+                                while (frames.TryDequeue(out var frame))
+                                {
+                                    var credit = frame.Credit;
+
+                                    try
+                                    {
+                                        group.ObserveSequence(frame.Value);
+                                        deliveryDrops += Deliver(handles, frame.Value, frame.Bytes, ref credit);
+                                    }
+                                    finally
+                                    {
+                                        credit.Dispose();
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                NotificationActivationBuffer<TNotification>.Discard(frames);
+                            }
                         }
 
                         activationDrops += _activationBuffer.End(pattern);
@@ -520,6 +552,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
                     // Nobody wants these frames, so they must not take buffer space from other patterns.
                     activationDrops += (frames?.Count ?? 0) + _activationBuffer.End(pattern);
+                    NotificationActivationBuffer<TNotification>.Discard(frames);
                     started = false;
                 }
             }
@@ -605,6 +638,10 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         }
     }
 
+    async Task<SubscriptionAck> SubscribeOnWireAsync(string pattern, SubscriptionSession session, CancellationToken ct) =>
+        _subscribeSequenced is { } subscribe ? await subscribe(pattern, session, ct).ConfigureAwait(false)
+            : new SubscriptionAck(await _subscribe!(pattern, session, ct).ConfigureAwait(false));
+
     /// <summary>
     /// Re-establishes every broker subscription on a new session. On failure, rolls back the
     /// subscriptions it re-created and keeps the previous state so a later reconnect can retry.
@@ -626,10 +663,10 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 snapshot = [.. _byPattern.Where(static entry => entry.Value.Count > 0)];
             }
 
-            var restored = new ulong?[snapshot.Length];
+            var restored = new SubscriptionAck?[snapshot.Length];
             var degree = RestoreConcurrency(session);
             async ValueTask RestoreOneAsync(int index, CancellationToken token) =>
-                restored[index] = await _subscribe(snapshot[index].Key, session, token).ConfigureAwait(false);
+                restored[index] = await SubscribeOnWireAsync(snapshot[index].Key, session, token).ConfigureAwait(false);
 
             try
             {
@@ -653,7 +690,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                     for (var i = 0; i < snapshot.Length; i++)
                     {
                         if (restored[i] is { } id)
-                            await WithdrawAbandonedAsync(snapshot[i].Key, id, session).ConfigureAwait(false);
+                            await WithdrawAbandonedAsync(snapshot[i].Key, id.Id, session).ConfigureAwait(false);
                     }
                 }
 
@@ -671,11 +708,12 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 for (var i = 0; i < snapshot.Length; i++)
                 {
                     var (pattern, group) = snapshot[i];
-                    var id = restored[i].GetValueOrDefault();
+                    var ack = restored[i].GetValueOrDefault();
+                    var id = ack.Id;
 
                     if (group.Count > 0 && _byPattern.TryGetValue(pattern, out var current) && ReferenceEquals(current, group))
                     {
-                        group.Publish(id, session.Closed);
+                        group.Publish(ack, session.Closed);
                         _byId.Add(id, group);
                     }
                     else
@@ -1044,6 +1082,63 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
 
     void HandleNotification(ReadOnlyMemory<byte> payload, NotificationSession? session)
     {
+        var bytes = BufferBudget.FrameCharge(2 * payload.Length);
+        BufferBudget.Credit credit = default;
+
+        if (_connection is { } connection && !connection.ReceiveBudget.TryTake(bytes, false, out credit))
+        {
+            if (payload.Length >= sizeof(ulong))
+            {
+                FailBudgetedDelivery(BinaryPrimitives.ReadUInt64BigEndian(payload.Span), session);
+            }
+
+            return;
+        }
+
+
+        try
+        {
+            DecodeAndDeliver(payload, session, bytes, ref credit);
+        }
+        finally
+        {
+            credit.Dispose();
+        }
+    }
+
+    void FailBudgetedDelivery(ulong id, NotificationSession? session)
+    {
+        SubscriptionRegistration<TNotification>[]? handles = null;
+        long dropped = 1;
+
+        lock (_gate)
+        {
+            if (session is not { IsCurrent: false })
+            {
+                if (_byId.TryGetValue(id, out var group))
+                {
+                    handles = group.Snapshot;
+                }
+                else
+                {
+                    dropped = _activationBuffer.Overflow(id);
+                }
+            }
+        }
+
+        if (handles is not null)
+        {
+            foreach (var handle in handles)
+            {
+                _ = handle.FailOverflowAsync();
+            }
+        }
+
+        RecordNotificationDrop("local_delivery", dropped);
+    }
+
+    void DecodeAndDeliver(ReadOnlyMemory<byte> payload, NotificationSession? session, long bytes, ref BufferBudget.Credit credit)
+    {
         DecodedNotification<TNotification> decoded;
 
         try
@@ -1076,18 +1171,19 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             }
             else if (_byId.TryGetValue(decoded.SubscriptionId, out var group))
             {
+                group.ObserveSequence(decoded.Value);
                 registrations = group.Snapshot;
             }
             else
             {
-                dropped = _activationBuffer.Buffer(decoded);
+                dropped = _activationBuffer.Buffer(decoded, bytes, ref credit);
             }
         }
 
         if (registrations is null)
             RecordNotificationDrop(dropReason, dropped);
         else
-            RecordNotificationDrop("local_delivery", Deliver(registrations, decoded.Value));
+            RecordNotificationDrop("local_delivery", Deliver(registrations, decoded.Value, bytes, ref credit));
     }
 
     void RecordMalformedNotification()
@@ -1102,7 +1198,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
             _connection?.RecordNotificationDrop(_notifyMessageType, reason, count);
     }
 
-    static int Deliver(SubscriptionRegistration<TNotification>[] registrations, TNotification value)
+    static int Deliver(SubscriptionRegistration<TNotification>[] registrations, TNotification value, long bytes, ref BufferBudget.Credit credit)
     {
         var dropped = 0;
 
@@ -1125,7 +1221,7 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
                 continue;
             }
 
-            if (!registration.Channel.Writer.TryWrite(value))
+            if (!registration.Buffer.TryWrite(value, bytes, ref credit))
             {
                 _ = registration.FailOverflowAsync();
                 dropped++;
@@ -1221,11 +1317,28 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         internal int Count => _handles.Count;
         internal SubscriptionRegistration<TNotification>[] Snapshot => _snapshot ??= [.. _handles.Values];
 
-        internal void Publish(ulong subscriptionId, CancellationToken session)
+        StreamNotificationSequenceState? _sequence;
+        bool _tracksSequence;
+
+        internal void Publish(SubscriptionAck ack, CancellationToken session)
         {
-            SubscriptionId = subscriptionId;
+            _tracksSequence = ack.TrackSequence;
+
+            if (_tracksSequence)
+            {
+                var restored = _sequence is not null;
+                (_sequence ??= new StreamNotificationSequenceState()).Register(ack.NextSequence, enabled: true, restored);
+            }
+
+            SubscriptionId = ack.Id;
             Session = session;
             WithdrawalFailure = null;
+        }
+
+        internal void ObserveSequence(TNotification value)
+        {
+            if (_tracksSequence && _sequence is { } sequence && value is StreamCommitEvent commit)
+                commit.NotificationGap = sequence.Observe(commit.Sequence);
         }
 
         internal bool Contains(long handleId) => _handles.ContainsKey(handleId);
@@ -1239,7 +1352,14 @@ sealed class SubscriptionTable<TNotification> : IAsyncDisposable
         internal bool Remove(long handleId, out SubscriptionRegistration<TNotification>? registration)
         {
             _snapshot = null;
-            return _handles.Remove(handleId, out registration);
+            var removed = _handles.Remove(handleId, out registration);
+
+            if (_handles.Count == 0)
+            {
+                _sequence = null;
+            }
+
+            return removed;
         }
     }
 }

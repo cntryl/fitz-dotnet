@@ -230,8 +230,8 @@ sealed class StreamReadFilterCache : IDisposable
     async Task RegisterAsync(Entry entry)
     {
         var completion = entry.Registration;
-        var wire = new TaskCompletionSource<ReadOnlyMemory<byte>?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var settlement = new RequestSettlement(reply => wire.TrySetResult(reply is { } data ? new ReadOnlyMemory<byte>(data.ToArray()) : (ReadOnlyMemory<byte>?)null));
+        var wire = new TaskCompletionSource<RegistrationResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settlement = new RequestSettlement(reply => wire.TrySetResult(reply is { } data ? DecodeRegistration(data) : null));
         Exception? failure = null;
 
         try
@@ -260,27 +260,13 @@ sealed class StreamReadFilterCache : IDisposable
         }
 
         var response = await wire.Task.ConfigureAwait(false);
-        StreamReadFilterHandle? handle = null;
-        var knownAbsent = !response.HasValue;
+        var handle = response?.Handle;
+        var knownAbsent = response?.KnownAbsent ?? true;
 
-        if (response is { } reply)
+        if (response is { } decoded)
         {
-            try
-            {
-                handle = StreamReadFilterHandle.Read(reply);
-                failure = null;
-            }
-            catch (StreamException error) when (error.ErrorEffect == 0)
-            {
-                knownAbsent = true;
-                failure = error is { DomainCode: FitzErrorCodes.StreamFilterRegistrationLimit, ErrorClass: 4 } ? null : error;
-            }
-            catch (FitzException error)
-            {
-                failure = error;
-            }
+            failure = decoded.Error;
         }
-
 
         lock (_gate)
         {
@@ -315,6 +301,25 @@ sealed class StreamReadFilterCache : IDisposable
 
         completion.TrySetResult(new Registration(handle.HasValue, failure));
     }
+
+    static RegistrationResponse DecodeRegistration(ReadOnlyMemory<byte> response)
+    {
+        try
+        {
+            return new RegistrationResponse(StreamReadFilterHandle.Read(response), false, null);
+        }
+        catch (StreamException error) when (error.ErrorEffect == 0)
+        {
+            return new RegistrationResponse(null, true,
+                error is { DomainCode: FitzErrorCodes.StreamFilterRegistrationLimit, ErrorClass: 4 } ? null : error);
+        }
+        catch (FitzException error)
+        {
+            return new RegistrationResponse(null, false, error);
+        }
+    }
+
+    readonly record struct RegistrationResponse(StreamReadFilterHandle? Handle, bool KnownAbsent, Exception? Error);
 
     async Task EvictAsync(List<Entry> victims, TaskCompletionSource<bool> completion)
     {
@@ -363,16 +368,27 @@ sealed class StreamReadFilterCache : IDisposable
             return true;
         }
 
-        var wire = new TaskCompletionSource<ReadOnlyMemory<byte>?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var settlement = new RequestSettlement(reply => wire.TrySetResult(reply is { } data ? new ReadOnlyMemory<byte>(data.ToArray()) : (ReadOnlyMemory<byte>?)null));
+        var wire = new TaskCompletionSource<ReleaseResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settlement = new RequestSettlement(reply => wire.TrySetResult(DecodeRelease(reply)));
 
         try
         {
-            await _connection.RequestOnSessionTrackedAsync(MessageTypes.StreamReleaseReadFilter, entry.Handle.Encode(),
-                settlement, entry.Session, entry.Session).ConfigureAwait(false);
+            var writer = _connection.CreateWriter(control: true);
+
+            try
+            {
+                entry.Handle.Write(ref writer);
+                await _connection.RequestOnSessionTrackedAsync(MessageTypes.StreamReleaseReadFilter, writer.WrittenMemory,
+                    settlement, entry.Session, entry.Session).ConfigureAwait(false);
+            }
+            finally
+            {
+                writer.Dispose();
+            }
         }
         catch (Exception error) when (ExceptionPolicy.IsRecoverable(error))
         {
+            settlement.EndIfUnattached();
             // The caller can fall back to inline reads while a late release is still outstanding.
             if (!wire.Task.IsCompleted)
             {
@@ -384,30 +400,40 @@ sealed class StreamReadFilterCache : IDisposable
         return await FinishReleaseAsync(entry, wire.Task).ConfigureAwait(false);
     }
 
-    async Task<bool> FinishReleaseAsync(Entry entry, Task<ReadOnlyMemory<byte>?> wire)
+    static ReleaseResult DecodeRelease(ReadOnlyMemory<byte>? response)
     {
-        var response = await wire.ConfigureAwait(false);
-
         if (response is not { } reply)
         {
-            RestoreVictim(entry);
-            return false;
+            return ReleaseResult.StillRegistered;
         }
-
 
         try
         {
-            if (!StreamWireHelpers.ReadOptionalPayload(reply, "RELEASE_READ_FILTER").IsEmpty)
-            {
-                return false;
-            }
+            return StreamWireHelpers.ReadOptionalPayload(reply, "RELEASE_READ_FILTER").IsEmpty
+                ? ReleaseResult.Released : ReleaseResult.Uncertain;
         }
         catch (StreamException error) when (error.ErrorEffect == 0)
         {
-            RestoreVictim(entry);
-            return false;
+            return ReleaseResult.StillRegistered;
         }
         catch (FitzException)
+        {
+            return ReleaseResult.Uncertain;
+        }
+    }
+
+    enum ReleaseResult { Uncertain, StillRegistered, Released }
+
+    async Task<bool> FinishReleaseAsync(Entry entry, Task<ReleaseResult> wire)
+    {
+        var result = await wire.ConfigureAwait(false);
+
+        if (result == ReleaseResult.StillRegistered)
+        {
+            RestoreVictim(entry);
+        }
+
+        if (result != ReleaseResult.Released)
         {
             return false;
         }

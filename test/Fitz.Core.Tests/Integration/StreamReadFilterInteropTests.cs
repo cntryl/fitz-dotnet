@@ -41,7 +41,9 @@ public sealed class StreamReadFilterInteropTests
         }
 
         var filter = new StreamFilterSet { Clauses = [new StreamFilterClause { Kind = StreamFilterClauseKind.NotEquals, Value = "known-v1" }] };
-        var encoded = StreamReadFilterEncoding.Create(filter, FitzLimits.MaxFrameSize - FrameCodec.MaxHeaderSize);
+        var (encoding, credit) = StreamReadFilterEncoding.TryCreate(filter, connection, FitzLimits.MaxFrameSize - FrameCodec.MaxHeaderSize);
+        using var filterCredit = credit;
+        var encoded = Assert.IsType<StreamReadFilterEncoding>(encoding);
         var handle = StreamReadFilterHandle.Read(await connection.RequestAsync(
             MessageTypes.StreamRegisterReadFilter, encoded.Registration, ct));
         var offset = tail.NextOffset;

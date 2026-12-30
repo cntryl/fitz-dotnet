@@ -1,6 +1,8 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Text;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Protocol;
 
@@ -18,18 +20,49 @@ struct BinaryBufferWriter : IDisposable
 
     byte[]? _buffer;
     int _position;
-    readonly int _limit;
+    readonly int _maxPayload;
+    readonly BufferBudget? _budget;
+    readonly bool _control;
+    BufferBudget.Credit _credit;
 
     /// <summary>Creates a writer over a pooled buffer.</summary>
     public BinaryBufferWriter() : this(int.MaxValue)
     {
     }
 
-    internal BinaryBufferWriter(int limit)
+    internal BinaryBufferWriter(int maxPayload, BufferBudget? budget = null, bool control = false)
     {
-        _limit = limit;
-        _buffer = ArrayPool<byte>.Shared.Rent(InitialCapacity);
+        _maxPayload = maxPayload;
+        _budget = budget;
+        _control = control;
         _position = 0;
+        _buffer = Rent(InitialCapacity, out _credit);
+    }
+
+    byte[] Rent(int capacity, out BufferBudget.Credit credit)
+    {
+        // Round explicitly so the pool's normal bucket is covered before renting.
+        if (_budget is not null && capacity <= 1 << 20)
+            capacity = (int)BitOperations.RoundUpToPowerOf2((uint)capacity);
+
+        credit = _budget?.Take(capacity, _control) ?? default;
+
+        try
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(capacity);
+
+            if (_budget is null || buffer.Length == capacity)
+                return buffer;
+
+
+            ArrayPool<byte>.Shared.Return(buffer);
+            return new byte[capacity];
+        }
+        catch
+        {
+            credit.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Writes one byte.</summary>
@@ -56,6 +89,8 @@ struct BinaryBufferWriter : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(_buffer!.AsSpan(_position, 4), value);
         _position += 4;
     }
+
+    internal void FinishLengthPrefixed(int prefix) => BinaryPrimitives.WriteUInt32BigEndian(_buffer!.AsSpan(prefix, sizeof(uint)), (uint)(_position - prefix - sizeof(uint)));
 
     /// <summary>Writes a big-endian 64-bit unsigned integer.</summary>
     /// <param name="value">Value to write.</param>
@@ -157,6 +192,7 @@ struct BinaryBufferWriter : IDisposable
         if (buffer is not null)
         {
             ReturnCleared(buffer, _position);
+            _credit.Dispose();
         }
     }
 
@@ -174,14 +210,13 @@ struct BinaryBufferWriter : IDisposable
     {
         ThrowIfDisposed();
         var buffer = _buffer!;
+        var length = _position + needed;
 
-        if (needed > _limit - (long)_position)
-        {
-            throw ProtocolException.BeforeSend("The request exceeds the negotiated frame limit.");
-        }
+        if (length > _maxPayload)
+            throw ProtocolException.BeforeSend($"Encoded payload length {length} exceeds the frame payload limit {_maxPayload}.");
 
 
-        var required = _position + (int)needed;
+        var required = (int)length;
 
         if (required <= buffer.Length)
         {
@@ -190,10 +225,12 @@ struct BinaryBufferWriter : IDisposable
 
 
         var doubled = buffer.Length <= int.MaxValue / 2 ? buffer.Length * 2 : int.MaxValue;
-        var newSize = Math.Min(_limit, Math.Max(doubled, required));
-        var newBuffer = ArrayPool<byte>.Shared.Rent(newSize);
+        var newSize = Math.Min(_maxPayload, Math.Max(doubled, required));
+        var newBuffer = Rent(newSize, out var credit);
         buffer.AsSpan(0, _position).CopyTo(newBuffer);
         ReturnCleared(buffer, _position);
+        _credit.Dispose();
+        _credit = credit;
         _buffer = newBuffer;
     }
 

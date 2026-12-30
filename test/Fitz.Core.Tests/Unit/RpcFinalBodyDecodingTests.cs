@@ -1,7 +1,9 @@
 using System.Runtime.ExceptionServices;
 using System.Text;
+using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Domains.Rpc;
 using Cntryl.Fitz.Protocol;
+using Cntryl.Fitz.Runtime;
 
 namespace Cntryl.Fitz.Core.Tests.Unit;
 
@@ -45,7 +47,7 @@ public sealed class RpcFinalBodyDecodingTests
         malformed.Add(unknownEffect);
 
         // Act
-        var decoded = malformed.Select(RpcWire.TryDecodeTerminalError);
+        var decoded = malformed.Select(static body => RpcWire.TryDecodeTerminalError(body));
 
         // Assert
         Assert.All(decoded, static error => Assert.Null(error));
@@ -68,6 +70,73 @@ public sealed class RpcFinalBodyDecodingTests
         Assert.Equal(FitzErrorCodes.RpcTimeout, error.DomainCode);
         Assert.Equal((byte)6, error.ErrorClass);
         Assert.Equal((byte)2, error.ErrorEffect);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task ShouldReturnTerminalErrorCreditGivenPausedCallWhenObservedOrEnded(bool observe, bool cancel)
+    {
+        // Arrange
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        await using var transport = new TestQueuedTransport();
+        await using var connection = new FitzConnection(new ClientConfig(transport.Url), () => transport);
+        using var rpc = new RpcClient(connection);
+        var terminalBody = RpcWire.EncodeTerminalError(FitzErrorCodes.RpcTimeout, "worker timed out", errorClass: 6, effect: 2);
+        transport.AfterSend = count =>
+        {
+            var request = FrameCodec.DecodeStrict(transport.SentFrames[count - 1]);
+
+            if (request.MessageType == MessageTypes.RpcRequest)
+            {
+                Reply(transport, request, 0, "accepted"u8, isEnd: false);
+                Reply(transport, request, 1, terminalBody, isEnd: true);
+            }
+        };
+        await connection.ConnectAsync(deadline.Token);
+        var call = rpc.CallStreamingAsync("rpc://prod/app/test", "request"u8.ToArray(), ct: caller.Token);
+        var frames = call.GetAsyncEnumerator(deadline.Token);
+        Assert.True(await frames.MoveNextAsync());
+        Assert.Equal(RpcCancellationOutcome.NotRequested, await call.Cancellation.WaitAsync(deadline.Token));
+
+        // Act
+        var retained = connection.ReceiveBudget.Used;
+
+        if (cancel)
+        {
+            await caller.CancelAsync();
+            Assert.Equal(0, connection.ReceiveBudget.Used);
+        }
+
+        var error = observe ? await Record.ExceptionAsync(() => frames.MoveNextAsync().AsTask()) : null;
+        await frames.DisposeAsync();
+
+        // Assert
+        Assert.Equal(BufferBudget.FrameCharge(2 * terminalBody.Length), retained);
+        Assert.Equal(0, connection.ReceiveBudget.Used);
+
+        if (observe)
+        {
+            Assert.Equal("worker timed out", Assert.IsType<RpcException>(error).Message);
+        }
+    }
+
+    static void Reply(
+        TestQueuedTransport transport,
+        Frame request,
+        ulong sequence,
+        ReadOnlySpan<byte> body,
+        bool isEnd
+    )
+    {
+        using var writer = new BinaryBufferWriter();
+        writer.WriteBytes(request.Payload.Span[..16]);
+        writer.WriteU64(sequence);
+        writer.WriteU8(isEnd ? (byte)1 : (byte)0);
+        writer.WriteLengthPrefixed(body);
+        transport.QueueIncomingFrame(FrameCodec.Encode(MessageTypes.RpcResponse, writer.WrittenSpan));
     }
 
     // The harness delivers on the calling thread, so other tests' exceptions are left out.

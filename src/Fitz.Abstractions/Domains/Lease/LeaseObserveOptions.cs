@@ -43,4 +43,10 @@ public sealed record LeaseObserveOptions
     /// Maximum duration of one complete paginated LIST pass. Defaults to 30 seconds.
     /// </summary>
     public TimeSpan ListTimeout { get; init; } = DefaultListTimeout;
+
+    /// <summary>Maximum estimated bytes of routes awaiting reconciliation. Defaults to 4 MiB.</summary>
+    public long MaxPendingRouteBytes { get; init; } = 4L * 1024 * 1024;
+
+    /// <summary>Maximum estimated bytes per inventory snapshot. Defaults to 64 MiB.</summary>
+    public long MaxSnapshotBytes { get; init; } = 64L * 1024 * 1024;
 }

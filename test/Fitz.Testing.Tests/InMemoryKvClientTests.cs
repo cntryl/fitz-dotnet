@@ -22,6 +22,31 @@ public sealed class InMemoryKvClientTests
     }
 
     [Fact]
+    public async Task ShouldBoundAndClearHistoryGivenEvictionAndOversizedRecord()
+    {
+        // Arrange
+        var client = new InMemoryKvClient(new InMemoryKvClientOptions
+        {
+            OperationHistoryCapacity = 1,
+            MaxOperationHistoryBytes = 256,
+        });
+        await using var transaction = await client.BeginAsync(Route);
+
+        // Act
+        await transaction.PutAsync("small"u8.ToArray(), new byte[1]);
+        await transaction.PutAsync("large"u8.ToArray(), new byte[512]);
+        var retained = client.Operations;
+        var dropped = client.DroppedOperationCount;
+        client.ClearOperations();
+
+        // Assert
+        Assert.Equal(KvTestOperation.Put, Assert.Single(retained).Operation);
+        Assert.Equal(2, dropped);
+        Assert.Empty(client.Operations);
+        Assert.Equal(0, client.DroppedOperationCount);
+    }
+
+    [Fact]
     public async Task ShouldExposeOwnWritesAndPersistOnlyCommittedChangesGivenTransactionLifecycle()
     {
         // Arrange

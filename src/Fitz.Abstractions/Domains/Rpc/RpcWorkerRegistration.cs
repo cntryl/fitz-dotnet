@@ -1,3 +1,5 @@
+using Cntryl.Fitz.Abstractions;
+
 namespace Cntryl.Fitz;
 
 /// <summary>

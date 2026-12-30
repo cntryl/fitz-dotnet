@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 
 namespace Cntryl.Fitz.Runtime;
@@ -7,21 +8,22 @@ namespace Cntryl.Fitz.Runtime;
 /// A reusable async enumerable channel for server-sent subscription notifications.
 /// Bridges between Multiplexer notification handlers and consumer async enumeration.
 /// </summary>
-sealed class SubscriptionChannel<T>
+sealed class SubscriptionChannel<T> : IDisposable
 {
-    readonly Channel<T> _channel;
+    readonly BufferedChannel<T> _channel;
     // Makes ending the channel and posting to it one order, so the first outcome is the only one.
     readonly Lock _gate = new();
+    BufferedError? _terminalError;
     bool _ended;
 
-    internal SubscriptionChannel(int capacity = SubscriptionRegistration<T>.DefaultCapacity)
+    internal SubscriptionChannel(int capacity = SubscriptionRegistration<T>.DefaultCapacity, BufferBudget? budget = null)
     {
-        _channel = Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
+        _channel = new BufferedChannel<T>(Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
         {
             SingleReader = false,
             SingleWriter = true,
             FullMode = BoundedChannelFullMode.Wait,
-        });
+        }), budget, reclaimFrom: 2);
     }
 
     /// <summary>
@@ -31,20 +33,28 @@ sealed class SubscriptionChannel<T>
     /// <param name="isLast">Whether the channel ends with this notification.</param>
     internal void PostNotification(T notification, bool isLast = false)
     {
+        BufferBudget.Credit credit = default;
+        PostNotification(notification, isLast, ref credit);
+    }
+
+    internal bool PostNotification(T notification, bool isLast, ref BufferBudget.Credit credit)
+    {
         lock (_gate)
         {
             if (_ended)
-                return;
+                return false;
 
-            var accepted = _channel.Writer.TryWrite(notification);
+            var accepted = _channel.TryWrite(notification, credit.Bytes, ref credit);
             _ended = isLast || !accepted;
 
             if (_ended)
             {
-                _channel.Writer.TryComplete(accepted
+                _channel.Complete(accepted
                     ? null
                     : new SubscriptionBackpressureException("The local RPC response buffer is full"));
             }
+
+            return accepted;
         }
     }
 
@@ -54,25 +64,30 @@ sealed class SubscriptionChannel<T>
     internal async IAsyncEnumerable<T> GetEnumerableAsync(
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        while (await _channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+        while (await _channel.WaitToReadAsync(ct).ConfigureAwait(false))
         {
-            while (_channel.Reader.TryRead(out var notification))
+            while (_channel.TryRead(out var notification, out var credit))
             {
+                credit.Dispose();
                 yield return notification;
             }
         }
+
+        ThrowTerminalError();
     }
 
     internal async ValueTask<SubscriptionReadResult<T>> ReadAsync(CancellationToken ct = default)
     {
-        while (await _channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+        while (await _channel.WaitToReadAsync(ct).ConfigureAwait(false))
         {
-            if (_channel.Reader.TryRead(out var notification))
+            if (_channel.TryRead(out var notification, out var credit))
             {
+                credit.Dispose();
                 return new SubscriptionReadResult<T>(true, notification);
             }
         }
 
+        ThrowTerminalError();
         return new SubscriptionReadResult<T>(false, default!);
     }
 
@@ -80,9 +95,20 @@ sealed class SubscriptionChannel<T>
     /// Closes the channel and completes all pending enumerations.
     /// Called by subscription cleanup (on disconnect or explicit unsubscribe).
     /// </summary>
-    internal void Dispose() => Complete();
+    public void Dispose()
+    {
+        Complete();
+        _channel.Discard();
+        TakeTerminalError()?.Dispose();
+    }
 
     internal void Complete(Exception? error = null)
+    {
+        BufferBudget.Credit credit = default;
+        Complete(error, ref credit);
+    }
+
+    internal void Complete(Exception? error, ref BufferBudget.Credit credit)
     {
         lock (_gate)
         {
@@ -90,7 +116,50 @@ sealed class SubscriptionChannel<T>
                 return;
 
             _ended = true;
-            _channel.Writer.TryComplete(error);
+
+            if (error is not null && credit.Bytes != 0)
+            {
+                // Finish the data queue first. The caller observes this error after its accepted prefix.
+                _terminalError = new BufferedError(error, credit);
+                credit = default;
+                error = null;
+            }
+
+            _channel.Complete(error);
+        }
+    }
+
+    void ThrowTerminalError()
+    {
+        _channel.ThrowIfLost();
+        using var error = TakeTerminalError();
+
+        if (error is not null)
+        {
+            ExceptionDispatchInfo.Throw(error.Exception);
+        }
+    }
+
+    BufferedError? TakeTerminalError()
+    {
+        lock (_gate)
+        {
+            var error = _terminalError;
+            _terminalError = null;
+            return error;
+        }
+    }
+
+    sealed class BufferedError(Exception error, BufferBudget.Credit credit) : IDisposable
+    {
+        internal Exception Exception => error;
+
+        ~BufferedError() => credit.Dispose();
+
+        public void Dispose()
+        {
+            credit.Dispose();
+            GC.SuppressFinalize(this);
         }
     }
 }

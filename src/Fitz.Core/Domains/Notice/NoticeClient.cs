@@ -14,6 +14,7 @@ namespace Cntryl.Fitz.Domains.Notice;
 /// </remarks>
 sealed class NoticeClient : INoticeClient, IAsyncDisposable
 {
+    readonly FitzConnection? _connection;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask> _send;
     readonly Func<ushort, ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _request;
     readonly Func<ushort, ReadOnlyMemory<byte>, byte, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>? _requestWithFlags;
@@ -32,6 +33,7 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
             connection.RequestWithFlagsAsync,
             connection.Time)
     {
+        _connection = connection;
         _observability = connection.Observability;
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
@@ -101,10 +103,20 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
         }
 
 
-        using var writer = new BinaryBufferWriter();
+        using var admission = _connection?.AdmitOneWay(control: false, ct);
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         writer.WriteLengthPrefixed(body.Span);
-        await _send(MessageTypes.NoticePublish, writer.WrittenMemory, ct).ConfigureAwait(false);
+
+        if (_connection is null)
+        {
+            await _send(MessageTypes.NoticePublish, writer.WrittenMemory, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await _connection.SendInSessionAsync(MessageTypes.NoticePublish, writer.WrittenMemory, correlate: false, ct,
+                oneWay: admission).ConfigureAwait(false);
+        }
     }
 
     /// <inheritdoc />
@@ -132,7 +144,7 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
             throw new InvalidOperationException("Request support with frame flags is required for acknowledged notice publish");
         }
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         writer.WriteLengthPrefixed(body.Span);
         var response = await _requestWithFlags(
@@ -203,7 +215,7 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
             throw new InvalidOperationException("Request support is required for notice subscriptions");
         }
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
 
         var response = await session.RequestAsync(_request, MessageTypes.NoticeSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
@@ -239,7 +251,7 @@ sealed class NoticeClient : INoticeClient, IAsyncDisposable
             throw new InvalidOperationException("Request support is required for notice unsubscription");
         }
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
         writer.WriteU64(subscriptionId);
 
         var response = await session.RequestAsync(_request, MessageTypes.NoticeUnsubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);

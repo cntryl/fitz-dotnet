@@ -36,7 +36,10 @@ public interface ILeaseInventoryObserver : IAsyncDisposable
     /// Steady-state changes applied to <see cref="View"/> after the initial bootstrap. Full
     /// relists (the post-bootstrap drain, periodic reconciliation, and reconnect rebootstrap) are
     /// not individually reported here. This stream is bounded and drops its oldest pending entry
-    /// when full; read <see cref="View"/> for the authoritative snapshot.
+    /// when full; read <see cref="View"/> for the authoritative snapshot. A relist that follows more
+    /// changes than <see cref="LeaseObserveOptions.MaxPendingRouteBytes"/> can track does report its
+    /// differences. The stream ends with <see cref="SubscriptionBackpressureException"/> if the
+    /// client's receive buffer cannot hold even the latest change.
     /// </summary>
     IAsyncEnumerable<LeaseInventoryUpdate> Updates { get; }
 }

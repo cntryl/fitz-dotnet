@@ -82,7 +82,22 @@ sealed class SessionRequestContext : IDisposable
         if (_connection is null)
             return await RequestAsync(type, payload, ct, extraResponseTime).ConfigureAwait(false);
 
-        var request = new AbandonableRequest(_connection, type, payload.ToArray(), extraResponseTime, (sent, late) =>
+        ct.ThrowIfCancellationRequested();
+        var credit = _connection.ReserveSendCopy(payload.Length);
+        byte[] copy;
+
+        try
+        {
+            copy = payload.ToArray();
+        }
+        catch
+        {
+            credit.Dispose();
+            throw;
+        }
+
+
+        var request = new AbandonableRequest(_connection, type, copy, extraResponseTime, credit, (sent, late) =>
         {
             // The caller has already left, so nothing else uses this context.
             _session = late.Closed;

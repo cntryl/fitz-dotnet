@@ -1,3 +1,4 @@
+using Cntryl.Fitz.Connection;
 using Cntryl.Fitz.Protocol;
 
 namespace Cntryl.Fitz.Domains.Rpc;
@@ -6,7 +7,12 @@ namespace Cntryl.Fitz.Domains.Rpc;
 // send that starts afterwards fails, because the response stream no longer exists.
 sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
 {
+    const string RetryTimeoutMessage = "Timed out waiting to send the final RPC response.";
+    static readonly TimeSpan FirstRetryDelay = TimeSpan.FromMilliseconds(10);
+    static readonly TimeSpan LongestRetryDelay = TimeSpan.FromMilliseconds(250);
+
     readonly RpcSessionSend _send;
+    readonly FitzConnection? _connection;
     readonly byte[] _correlationId;
     readonly CancellationToken _connectionClosed;
     readonly SemaphoreSlim _sendGate = new(1, 1);
@@ -21,10 +27,12 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
     internal RpcResponseWriter(
         RpcSessionSend send,
         byte[] correlationId,
-        CancellationToken connectionClosed
+        CancellationToken connectionClosed,
+        FitzConnection? connection = null
     )
     {
         _send = send;
+        _connection = connection;
         _correlationId = correlationId;
         _connectionClosed = connectionClosed;
         _closingToken = _closing.Token;
@@ -32,6 +40,7 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
 
     public async ValueTask SendAsync(ReadOnlyMemory<byte> body, bool isEnd = false, CancellationToken ct = default)
     {
+        using var admission = _connection?.AdmitOneWay(isEnd, ct);
         using var linked = _connectionClosed.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(ct, _connectionClosed) : null;
         var sendToken = linked?.Token ?? ct;
@@ -44,7 +53,7 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
                 throw new InvalidOperationException("The RPC response stream has already ended.");
             }
 
-            await SendFrameAsync(body, isEnd, sendToken).ConfigureAwait(false);
+            await SendFrameAsync(body, isEnd, admission, sendToken).ConfigureAwait(false);
         }
         finally
         {
@@ -53,16 +62,78 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
     }
 
     // Ends the response unless the handler already did. Sends the handler left running go first.
+    // Without this frame the caller waits for its own timeout, so retry if send admission is full.
     internal async ValueTask<bool> TryEndAsync(ReadOnlyMemory<byte> body)
     {
-        await _sendGate.EnterAsync(this, _closingToken, _connectionClosed).ConfigureAwait(false);
+        try
+        {
+            return await TryEndOnceAsync(body, _connectionClosed).ConfigureAwait(false);
+        }
+        catch (RequestQueueFullException) when (_connection is not null)
+        {
+        }
+
+        var time = _connection.Time;
+        var started = time.GetTimestamp();
+
+        if (!_connection.TerminalReplyWaits.TryTake(1, control: false, out var waiting))
+            throw new RequestQueueFullException("Too many RPC replies are waiting for the Fitz send queue.");
+
+        using var credit = waiting;
+        var timeout = _connection.Timeout;
+        using var deadline = timeout == Timeout.InfiniteTimeSpan ? null : new CancellationTokenSource(timeout, time);
+        using var linked = deadline is null ? null : CancellationTokenSource.CreateLinkedTokenSource(_connectionClosed, deadline.Token);
+        var retryToken = linked?.Token ?? _connectionClosed;
+
+        for (var delay = FirstRetryDelay; ; delay = delay * 2 < LongestRetryDelay ? delay * 2 : LongestRetryDelay)
+        {
+            try
+            {
+                await Task.Delay(delay, time, retryToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (deadline?.IsCancellationRequested == true && !_connectionClosed.IsCancellationRequested)
+            {
+                throw new RequestQueueFullException(RetryTimeoutMessage, error);
+            }
+
+            if (deadline is not null && time.GetElapsedTime(started) >= timeout)
+                throw new RequestQueueFullException(RetryTimeoutMessage);
+
+            try
+            {
+                return await TryEndOnceAsync(body, retryToken, deadline is null ? null : started).ConfigureAwait(false);
+            }
+            catch (RequestQueueFullException) when (!retryToken.IsCancellationRequested &&
+                (deadline is null || time.GetElapsedTime(started) < timeout))
+            {
+            }
+        }
+    }
+
+    async ValueTask<bool> TryEndOnceAsync(ReadOnlyMemory<byte> body, CancellationToken admissionToken, long? retryStarted = null)
+    {
+        using var admission = _connection?.AdmitOneWay(control: true, _connectionClosed);
+
+        try
+        {
+            await _sendGate.EnterAsync(this, _closingToken, admissionToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (retryStarted.HasValue && admissionToken.IsCancellationRequested &&
+            !_connectionClosed.IsCancellationRequested)
+        {
+            throw new RequestQueueFullException(RetryTimeoutMessage, error);
+        }
 
         try
         {
             if (_ended)
                 return false;
 
-            await SendFrameAsync(body, isEnd: true, _connectionClosed).ConfigureAwait(false);
+            if (retryStarted is { } started && _connection!.Time.GetElapsedTime(started) >= _connection.Timeout)
+                throw new RequestQueueFullException(RetryTimeoutMessage);
+
+            // The retry deadline bounds admission. The owning session governs the write after that.
+            await SendFrameAsync(body, isEnd: true, admission, _connectionClosed).ConfigureAwait(false);
             return true;
         }
         finally
@@ -72,15 +143,24 @@ sealed class RpcResponseWriter : IRpcResponseWriter, IAsyncDisposable
     }
 
     // Callers hold the send gate.
-    async ValueTask SendFrameAsync(ReadOnlyMemory<byte> body, bool isEnd, CancellationToken ct)
+    async ValueTask SendFrameAsync(ReadOnlyMemory<byte> body, bool isEnd, FitzConnection.OneWayAdmission? admission, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(isEnd) ?? new BinaryBufferWriter();
         writer.WriteBytes(_correlationId);
         writer.WriteU64(_sequence);
         writer.WriteU8(isEnd ? RpcWire.ResponseFlagStreamEnd : (byte)0);
         writer.WriteLengthPrefixed(body.Span);
 
-        await _send(MessageTypes.RpcResponse, writer.WrittenMemory, _connectionClosed, ct).ConfigureAwait(false);
+        if (_connection is null)
+        {
+            await _send(MessageTypes.RpcResponse, writer.WrittenMemory, _connectionClosed, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await _connection.SendInSessionAsync(MessageTypes.RpcResponse, writer.WrittenMemory, correlate: false, ct,
+                _connectionClosed, oneWay: admission).ConfigureAwait(false);
+        }
+
         _sequence++;
         _ended = isEnd;
     }

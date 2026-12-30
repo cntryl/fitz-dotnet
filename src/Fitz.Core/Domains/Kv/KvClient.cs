@@ -44,7 +44,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
     {
         _connection = connection;
         _observability = connection.Observability;
-        _handleContext = new HandleContext(_time, _observability);
+        _handleContext = new HandleContext(_time, _observability, Connection: connection);
         _connectionBinding = _subscriptions.AttachTo(connection);
     }
 
@@ -102,7 +102,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
         if (durability is not KvDurability.Buffered and not KvDurability.Sync)
             throw new ArgumentOutOfRangeException(nameof(durability), durability, "Unknown persistence policy");
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(selector);
         writer.WriteU8((byte)durability);
 
@@ -143,7 +143,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown KV transaction mode");
         }
 
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(route);
         writer.WriteU8((byte)mode);
 
@@ -324,7 +324,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
 
     async Task<ulong> SubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
         var response = await session.RequestAsync(_request, MessageTypes.KvSubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
         var reader = ReadSubscriptionResponse(response, "SUBSCRIBE", expectedBytes: 8);
@@ -338,7 +338,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
         CancellationToken ct
     )
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter() ?? new BinaryBufferWriter();
         writer.WriteU32((uint)count);
 
         for (var index = start; index < start + count; index++)
@@ -381,7 +381,7 @@ sealed class KvClient : IKvClient, IAsyncDisposable
 
     async Task UnsubscribeWireCoreAsync(string pattern, SubscriptionSession session, CancellationToken ct)
     {
-        using var writer = new BinaryBufferWriter();
+        using var writer = _connection?.CreateWriter(control: true) ?? new BinaryBufferWriter();
         writer.WriteString(pattern);
         var response = await session.RequestAsync(_request, MessageTypes.KvUnsubscribe, writer.WrittenMemory, ct).ConfigureAwait(false);
         ReadSubscriptionResponse(response, "UNSUBSCRIBE", expectedBytes: 0);

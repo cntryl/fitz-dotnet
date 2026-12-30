@@ -382,7 +382,7 @@ public sealed class RpcSessionAndSchedulingTests
                 send: (kind, payload, _) =>
                 {
                     if (kind == MessageTypes.RpcResponse &&
-                        RpcWire.TryDecodeTerminalError(payload[ResponseBodyOffset..])?.DomainCode == FitzErrorCodes.RpcBackpressure)
+                        RpcWire.TryDecodeTerminalError(payload.AsSpan(ResponseBodyOffset))?.DomainCode == FitzErrorCodes.RpcBackpressure)
                     {
                         Interlocked.Increment(ref _rejections);
                     }
