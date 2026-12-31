@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.7.4
 
 - Bound SDK send and receive buffers to 64 MiB each by default, with connection options for both limits.
 - Release Stream sequence state on local withdrawal and detach paused RPC calls on disconnect. Accepted RPC replies remain readable.
